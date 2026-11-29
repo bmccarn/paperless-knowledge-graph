@@ -205,8 +205,9 @@ def _table_entries(original_quote, certified_ranges):
         if len(unit_columns) > 1:
             continue
         column_units = [_label_unit(heading) for heading in headings]
-        excluded = {i for i, heading in enumerate(headings) if _COMPARATOR.search(heading)}
+        excluded = set()
         if unit_columns:
+            excluded = {i for i, heading in enumerate(headings) if _COMPARATOR.search(heading)}
             roles = [heading[:heading.rindex(unit)].rstrip(' (') if unit else heading
                      for heading, unit in zip(headings, column_units)]
             roles = [' '.join(role.casefold().split()) for role in roles]
@@ -307,7 +308,7 @@ _AUXILIARY_TAIL = re.compile(
 _PREP_TAIL = re.compile(
     r"\b(?:with|for|from|at|in|on|of|under|over|through|into|after|before|despite|given|using)(?:[ \t]+|[ \t]*(?:\r\n|\r|\n)[ \t]*)$", re.I)
 _OBJ_DETERMINER = re.compile(r"^[ \t]+(?:the|an?|my|your|his|her|its|our|their|this|that|these|those)\b", re.I)
-_LEADING_COMPARATOR = re.compile(r"(?<![<>!=])(?P<op>[<>]=?)[ \t]*(?:(?:" + _CURRENCY_PREFIX + r")[ \t]*)?$")
+_LEADING_COMPARATOR = re.compile(r"(?<![-<>!=])(?P<op>[<>]=?)[ \t]*(?:(?:" + _CURRENCY_PREFIX + r")[ \t]*)?$")
 
 
 def signed_changes(text, *, clipped=False):

@@ -309,8 +309,8 @@ class StructuralQuantityTests(unittest.IsolatedAsyncioTestCase):
             for claim in ("5.75 kg", "16 cm", "2.25 cm", "9 kg"):
                 self.assertFalse(values_match(claim, refs), (claim, comparator))
         table = "| Reading (kg) | Limit (kg) |\n| --- | --- |\n| 8 | <0.50 |\n| 9 | 5 |"
-        self.assertTrue(values_match("8 kg", references(table)))
-        self.assertFalse(values_match("5 kg", references(table)))
+        self.assertTrue(values_match("8 kg and 5 kg and < 0.50 kg", references(table)))
+        self.assertFalse(values_match("0.50 kg", references(table)))
 
     def test_tags_code_and_partial_comparator_syntax_block_table_inheritance(self):
         for markup in ("<pre>", "</pre>", "<table>", "<span>", "<a href='x'>", "<tag/>",
@@ -431,6 +431,18 @@ class StructuralQuantityTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(values_match("The fee decreased by 19%.", references(phrase)), phrase)
         self.assertTrue(values_match("The carrier will lower rates by 19%.", references("Adjustment: -19%.")))
         self.assertTrue(values_match("The adjustments lower the fee by 19%.", references("Adjustment: -19%.")))
+        # Sentence-aligned quotes and bound continuations keep verbal reductions; mid-clause crops stay clipped.
+        doc = "Summary of changes. The fee decreased by 19%."
+        span, = evidence_spans(pack(doc), citation_safe=True)
+        sent_ref = validate_reference({'span_id': span['span_id'], 'evidence_id': span['evidence_id'],
+                                       'document_id': span['document_id'], 'quote': 'The fee decreased by 19%.'}, [span])
+        self.assertTrue(values_match("The fee decreased by 19%.", [sent_ref]))
+        neg_doc = "The fee did not\ndecrease by 19%."
+        neg_span, = evidence_spans(pack(neg_doc), citation_safe=True)
+        neg_ref = validate_reference({'span_id': neg_span['span_id'], 'evidence_id': neg_span['evidence_id'],
+                                      'document_id': neg_span['document_id'], 'quote': 'decrease by 19%.'}, [neg_span])
+        self.assertFalse(values_match("The fee decreased by 19%.", [neg_ref]))
+
         # S8: Verbal reduction keeps literal magnitude so noun-form claim passes while explicit negative still fails.
         refs = references("The fee decreased by 19%.")
         self.assertTrue(values_match("The fee reduction was 19%.", refs))
@@ -457,9 +469,16 @@ class StructuralQuantityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(values_match("HbA1c was <5.7%.", bound_refs))
         for bad in ("HbA1c was 5.7%.", "HbA1c was > 5.7%.", "HbA1c was <= 5.7%."):
             self.assertFalse(values_match(bad, bound_refs), bad)
-        # Comparator column (< 0.50 in Limit) still never supports < 0.50 kg.
-        limit_only = "| Reading (kg) | Limit (kg) |\n| --- | --- |\n| 8 | <0.50 |"
-        self.assertFalse(values_match("The reading was < 0.50 kg.", references(limit_only)))
+        # Tables without a Units column keep explicit comparator-named columns (e.g., Limit (USD)).
+        plan_limits = "| Plan | Limit (USD) |\n| --- | --- |\n| Pro | 100 |"
+        self.assertTrue(values_match("The Pro limit is 100 USD.", references(plan_limits)))
+        # In a Units-column table, comparator columns (Limit) never inherit Units even with an operator.
+        limit_with_units = "| Metric | Reading | Limit | Units |\n| --- | --- | --- | --- |\n| Mass | 8 | <0.50 | kg |"
+        self.assertTrue(values_match("The reading was 8 kg.", references(limit_with_units)))
+        self.assertFalse(values_match("The limit was < 0.50 kg.", references(limit_with_units)))
+        # Arrow syntax "->" is not misread as ">" comparator.
+        gt_table = "| Test | Result | Units |\n| --- | --- | --- |\n| Level | > 5 | % |"
+        self.assertFalse(values_match("x -> 5%", references(gt_table)))
 
         # S7: Blank Units cell does not block an independent explicit-unit column.
         blank_unit = "| Item | Reading | Units | Cost (EUR) |\n| --- | --- | --- | --- |\n| Frame | 11 |  | 47 |"

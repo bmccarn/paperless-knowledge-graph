@@ -791,8 +791,13 @@ def value_mismatches(text: str, references: list[dict], *, date_order: str = "md
     numeric_text = without_dates(scalar_text, scalar_dates)
     original_sources = [presentation_text(source, list_markers=ref.get("source_list_markers", []), field_leaders=ref.get("source_field_leaders", []))
                        for source, ref in zip(sources, references)]
-    verbal_sources = [source_quantities.signed_changes(
-                          source, clipped=bool(ref.get("date_context_before") or ref.get("source_start_clipped")))
+    def quote_start_clipped(ref):
+        if ref.get("source_start_clipped"):
+            return True
+        before = ref.get("date_context_before", "")
+        return bool(before) and not re.search(r"[.!?;]\s*$", before)
+
+    verbal_sources = [source_quantities.signed_changes(source, clipped=quote_start_clipped(ref))
                       for source, ref in zip(original_sources, references)]
     mismatches = {}
     if missing_dates:

@@ -90,6 +90,19 @@ class _TimedFinalization:
         return await _timed_call("repair", self.target.repair_answer(*args, **kwargs))
 
 
+async def _gather_owned(*operations):
+    async def run():
+        tasks = [asyncio.create_task(operation) for operation in operations]
+        try:
+            return await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    return await owned_call(run())
+
+
 def _is_rate_limited(e: Exception) -> bool:
     return isinstance(e, RateLimitError) or "429" in str(e) or "rate" in str(e).lower()
 
@@ -590,8 +603,9 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                     "source_date_order": settings.source_date_order}
         cache_key = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         cached = await cache_get(query_cache, cache_key)
+        from_cache = self._cacheable_answer(cached, mode, request_identity=cache_key)
         wrote_candidate = False
-        if self._cacheable_answer(cached, mode, request_identity=cache_key):
+        if from_cache:
             if self.question_pipeline:
                 cached = question_presentation({**cached, 'sources': restored_sources(cached)})
             cached["cached"] = True
@@ -603,15 +617,36 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         result["source_dates"] = await source_dates(graph_store,
             [s["document_id"] for s in result.get("sources", []) if type(s.get("document_id")) is int])
         # Cache hits and fresh candidates both require a live check after all I/O.
-        valid = False
+        valid = None
+        write_task = None
         try:
             if wrote_candidate:
-                await cache_set(query_cache, cache_key, result)
+                write_task = asyncio.create_task(cache_set(query_cache, cache_key, result))
+                await asyncio.shield(write_task)
             valid = await self._check_delivery_snapshot(result)
             return result
         finally:
-            if wrote_candidate and not valid:
-                await cache_set(query_cache, cache_key, None, ttl=0)
+            if write_task is not None:
+                while not write_task.done():
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if write_task.done() and not write_task.cancelled():
+                    write_task.exception()
+            if (wrote_candidate and valid is not True) or (from_cache and valid is False):
+                evict_task = asyncio.create_task(cache_set(query_cache, cache_key, None, ttl=0))
+                while not evict_task.done():
+                    try:
+                        await asyncio.shield(evict_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if evict_task.done() and not evict_task.cancelled():
+                    evict_task.exception()
 
     async def _fresh_query(self, question, conversation_history, mode, evaluated_at, cache_key):
         is_broad = mode != "quick" and self._is_broad_query(question)
@@ -736,11 +771,23 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                       if type(i.get("document_id")) is int]
         if self.question_pipeline and restore_question_coverage(result) is not None:
             source_ids = list(dict.fromkeys(s['document_id'] for s in result['claim_ledger']['spans']))
-        incomplete = await embeddings_store.get_incomplete_document_ids(source_ids)
+        cited_ids = list(dict.fromkeys(
+            doc_id for doc_id in result.get("finalization", {}).get("cited_document_ids", [])
+            if type(doc_id) is int
+        ))
+        if cited_ids:
+            incomplete, open_feedback = await _gather_owned(
+                embeddings_store.get_incomplete_document_ids(source_ids),
+                embeddings_store.get_open_feedback_document_ids(cited_ids),
+            )
+            open_feedback = set(open_feedback) & set(cited_ids)
+        else:
+            incomplete = await embeddings_store.get_incomplete_document_ids(source_ids)
+            open_feedback = set()
         # Check generation after the datastore read, which may itself overlap a
         # mutation. No await separates this last observation and the verdict.
         generation_changed = await get_corpus_generation_async() != _REQUEST_GENERATION.get()
-        if generation_changed or incomplete:
+        if generation_changed or incomplete or open_feedback:
             # A completed audit of a changing/partially replaced snapshot is not
             # a completed request. Rejected candidate text must not be published.
             result["answer"] = "The document index changed or is awaiting repair. Please retry after indexing finishes so the answer can be checked against a consistent set of sources."
@@ -805,23 +852,13 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
     async def _retrieve(self, query_text: str) -> dict:
         """Hybrid retrieval: vector + keyword + entity search + graph."""
-        async def gather_lookups(*operations):
-            tasks = [asyncio.create_task(operation) for operation in operations]
-            try:
-                return await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        vector_results, keyword_results, entity_results, entity_kw_results, entity_names = await owned_call(gather_lookups(
+        vector_results, keyword_results, entity_results, entity_kw_results, entity_names = await _gather_owned(
             _timed_call("document_vector", self._cached_vector_search(query_text, limit=20)),
             _timed_call("document_keyword", embeddings_store.keyword_search(query_text, limit=15)),
             _timed_call("entity_vector", embeddings_store.entity_vector_search(query_text, limit=8)),
             _timed_call("entity_keyword", embeddings_store.entity_keyword_search(query_text, limit=8)),
             _timed_call("entity_extraction", self._extract_entities_from_query(query_text)),
-        ))
+        )
 
         async def lookup(name):
             cache_key = f"{_REQUEST_GENERATION.get()}:gs:{hashlib.md5(name.encode()).hexdigest()}"
@@ -834,10 +871,10 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
         # Keep name hits before document neighbors regardless of completion order.
         doc_ids = list(dict.fromkeys(r["document_id"] for r in vector_results[:8] if r.get("document_id")))
-        names, documents = await owned_call(gather_lookups(
+        names, documents = await _gather_owned(
             bounded_map(lookup, dict.fromkeys(entity_names)),
             bounded_map(graph_store.get_document_entities, doc_ids, return_exceptions=True),
-        ))
+        )
 
         graph_nodes = []
         seen_uuids = set()
@@ -1236,7 +1273,7 @@ CONTEXT ABOUT THE USER:
 
 INSTRUCTIONS:
 - Query mode: {mode}. {mode_instruction}
-- Build the answer from the canonical evidence pack first. Use the document context only as backup.
+- Build factual claims from original source passages in the canonical evidence pack; do not cite or rely on derived summaries as factual proof.
 - Answer the direct question first and stay within its scope. For a request to identify or list records, give the identifying names and documented terms needed to distinguish them; do not expand into every coverage, amount, administrative field, or historical record unless asked.
 - Every precise fact should be traceable to a specific source document/excerpt.
 - Distinguish document dates, generation dates, statement periods, service/specimen dates, effective dates, and expiration dates.

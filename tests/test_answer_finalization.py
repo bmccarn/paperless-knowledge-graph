@@ -29,8 +29,11 @@ class AnswerFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["claim_ledger"]["claims"], [])
         auditor.audit_answer_units.assert_not_awaited()
         repairer.repair_answer.assert_not_awaited()
-        await finalizer.finalize("What amount?", ABSTENTION + " The premium is $321.00 USD.", PACK)
-        auditor.audit_answer_units.assert_awaited()
+        for variant in (f" {ABSTENTION} ", f"\n{ABSTENTION}\n", ABSTENTION + " The premium is $321.00 USD."):
+            with self.subTest(variant=variant):
+                auditor.audit_answer_units.reset_mock()
+                await finalizer.finalize("What amount?", variant, PACK)
+                auditor.audit_answer_units.assert_awaited()
 
     async def test_supported_answer_keeps_its_value_and_resolvable_source(self):
         result = await AnswerFinalizer(SupportedAuditor()).finalize(

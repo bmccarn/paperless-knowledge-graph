@@ -1222,7 +1222,7 @@ class AnswerFinalizer:
         ledger = empty_ledger(candidate, observations)
         if mode == "quick" and observations is None:
             disposition = "unaudited"
-        elif isinstance(answer, str) and answer.strip() == ABSTENTION:
+        elif answer == ABSTENTION:
             disposition = "unsupported"
         else:
             try:

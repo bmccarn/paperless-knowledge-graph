@@ -122,6 +122,138 @@ class QueryLatencyTests(unittest.IsolatedAsyncioTestCase):
                     await self.engine._retrieve('question')
         self.assertEqual(len(finished), 4)
 
+    async def test_retrieval_cancellation_cancels_lookups_once_and_preserves_async_cleanup(self):
+        started = asyncio.Barrier(5)
+        all_started = asyncio.Event()
+        cleanup_cancelled = []
+        cleanup_finished = []
+        cleaning = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        async def wait_with_cleanup(*args, **kwargs):
+            try:
+                await started.wait()
+                all_started.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                try:
+                    await release_cleanup.wait()
+                    cleanup_finished.append(True)
+                except asyncio.CancelledError:
+                    cleanup_cancelled.append(True)
+                    raise
+        with (patch.object(self.engine, '_cached_vector_search', wait_with_cleanup),
+              patch.object(query.embeddings_store, 'keyword_search', wait_with_cleanup),
+              patch.object(query.embeddings_store, 'entity_vector_search', wait_with_cleanup),
+              patch.object(query.embeddings_store, 'entity_keyword_search', wait_with_cleanup),
+              patch.object(self.engine, '_extract_entities_from_query', wait_with_cleanup)):
+            task = asyncio.create_task(self.engine._retrieve('question'))
+            try:
+                await asyncio.wait_for(all_started.wait(), 1)
+                task.cancel()
+                await asyncio.wait_for(cleaning.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                release_cleanup.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+            finally:
+                release_cleanup.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(cleanup_cancelled, [])
+        self.assertEqual(len(cleanup_finished), 5)
+
+    async def test_delivery_checks_newly_opened_feedback_evicts_rejected_cache_hit_and_orders_cancel_eviction(self):
+        import threading
+        from app.cache import invalidate_on_sync
+        from tests.test_query_delivery import RetrievedEngine
+        from tests.test_answer_finalization import SupportedAuditor
+
+        # 1. Feedback opened after pack tagging rejects delivery and does not leave a cache entry.
+        invalidate_on_sync()
+        engine = RetrievedEngine()
+        flagged = set()
+        trigger_once = [True]
+        async def open_feedback(doc_ids):
+            return set(flagged) & set(doc_ids)
+        async def tag_pack(*args, **kwargs):
+            pack = await RetrievedEngine._build_evidence_pack(engine, *args, **kwargs)
+            for item in pack['items']:
+                item['feedback_open'] = False
+            if trigger_once[0]:
+                trigger_once[0] = False
+                flagged.add(101)
+            return pack
+        with (patch.object(engine, '_build_evidence_pack', side_effect=tag_pack),
+              patch.object(query, 'strands_orchestrator', SupportedAuditor()),
+              patch.object(query, 'source_dates', AsyncMock(return_value={})),
+              patch.object(query.embeddings_store, 'get_incomplete_document_ids', AsyncMock(return_value=set())),
+              patch.object(query.embeddings_store, 'get_open_feedback_document_ids', side_effect=open_feedback)):
+            rejected = await engine.query('Recorded amount?')
+            self.assertEqual(rejected['finalization']['disposition'], 'corpus_changed')
+            self.assertEqual(rejected['sources'], [])
+            flagged.clear()
+            fresh = await engine.query('Recorded amount?')
+            self.assertFalse(fresh['cached'])
+            self.assertEqual(fresh['finalization']['disposition'], 'supported')
+
+        # 2. A rejected cache hit is evicted so a later request recomputes fresh.
+        invalidate_on_sync()
+        engine = RetrievedEngine()
+        incomplete = set()
+        with (patch.object(query, 'strands_orchestrator', SupportedAuditor()),
+              patch.object(query, 'source_dates', AsyncMock(return_value={})),
+              patch.object(query.embeddings_store, 'get_open_feedback_document_ids', AsyncMock(return_value=set())),
+              patch.object(query.embeddings_store, 'get_incomplete_document_ids', side_effect=lambda ids: set(incomplete))):
+            first = await engine.query('Recorded amount?')
+            self.assertFalse(first['cached'])
+            incomplete.add(101)
+            rejected_hit = await engine.query('Recorded amount?')
+            self.assertTrue(rejected_hit['cached'])
+            self.assertEqual(rejected_hit['finalization']['disposition'], 'corpus_changed')
+            incomplete.clear()
+            recomputed = await engine.query('Recorded amount?')
+            self.assertFalse(recomputed['cached'])
+            self.assertEqual(recomputed['finalization']['disposition'], 'supported')
+
+        # 3. Cancelling during a threaded cache write waits for the write before evicting.
+        invalidate_on_sync()
+        engine = RetrievedEngine()
+        in_write = threading.Event()
+        release_write = threading.Event()
+        original_set = query.query_cache.set
+        def blocking_set(key, value, ttl=None):
+            if value is not None:
+                in_write.set()
+                release_write.wait(2)
+            return original_set(key, value, ttl=ttl)
+        with (patch.object(query.query_cache, 'set', side_effect=blocking_set),
+              patch.object(query, 'strands_orchestrator', SupportedAuditor()),
+              patch.object(query, 'source_dates', AsyncMock(return_value={})),
+              patch.object(query.embeddings_store, 'get_incomplete_document_ids', AsyncMock(return_value=set())),
+              patch.object(query.embeddings_store, 'get_open_feedback_document_ids', AsyncMock(return_value=set()))):
+            task = asyncio.create_task(engine.query('Recorded amount?'))
+            try:
+                await asyncio.to_thread(in_write.wait, 2)
+                self.assertTrue(in_write.is_set())
+                task.cancel()
+                await asyncio.sleep(0.02)
+                release_write.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            finally:
+                release_write.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            after_cancel = await engine.query('Recorded amount?')
+        self.assertFalse(after_cancel['cached'])
+
+    def test_final_prompt_requires_original_passages_not_derived_summaries(self):
+        prompt = self.engine._build_final_prompt('What amount?', 'strict', '', '', '', plan={'evaluated_at': '2026-09-04'})
+        self.assertIn('original source passages in the canonical evidence pack', prompt)
+        self.assertIn('derived summaries', prompt)
+
     async def test_verifier_reuses_boolean_feedback_flags_and_fills_incomplete_packs(self):
         from tests.test_answer_finalization import PACK, SupportedAuditor
         for flags, expected_calls in (([False, True], 0), ([False, None], 1), ([False, 'missing'], 1)):

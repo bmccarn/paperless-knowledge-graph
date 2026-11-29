@@ -117,8 +117,14 @@ class SourceAuditContractTests(unittest.IsolatedAsyncioTestCase):
                     return_value=json.dumps({'assessments': [{**row, 'references': refs}]}))) as call:
                 result = await AnswerFinalizer(self.auditor).finalize('Which record shows a refund?', claim, pack)
                 schema = call.await_args.kwargs['response_format']['json_schema']['schema']
+                prompt = call.await_args.kwargs['system_prompt']
                 fields = schema['properties']['assessments']['items']['properties']
+                self.assertIn('checked solely to rule out another occurrence', fields['references']['description'])
+                self.assertIn('directly contradicting it', fields['references']['description'])
                 self.assertIn('comparison_document_ids', fields['references']['description'])
+                self.assertIn('alternatives ruled out', fields['comparison_document_ids']['description'])
+                self.assertIn('documents checked solely to rule out another match belong only in comparison_document_ids', prompt)
+                self.assertIn('supplied originals in comparison_document_ids establish any first, latest or only scope', prompt)
                 audited = result['claim_ledger']['claims'][0]
                 self.assertEqual(audited['comparison_document_ids'], [17, 18])
                 self.assertEqual([ref['document_id'] for ref in audited['references']], [17] if refs else [])

@@ -67,7 +67,7 @@ def response_format(unit_ids, *, reference_schema=None):
                                    'items': {'type': 'string', 'minLength': 1, 'maxLength': MAX_ASSUMPTION_CHARS},
                                    'description': 'Any inference required to make the assertion true that the source does not establish. Empty only if none.'},
         'references': {'type': 'array',
-                       'description': 'Passages that directly establish or contradict an asserted fact. For a first, latest or only occurrence, cite the record of the occurrence. A record with no such occurrence, even one explicitly ruling it out, belongs only in comparison_document_ids unless the unit specifically asserts what that record says. Cite every side of an asserted change or contrast.',
+                       'description': 'Passages that directly establish or contradict an asserted fact. For a first, latest or only occurrence, cite the record of the occurrence and any passage directly contradicting it. A document checked solely to rule out another occurrence belongs only in comparison_document_ids unless the unit specifically asserts what that document says. Cite every side of an asserted change or contrast.',
                        'items': reference_schema if reference_schema is not None else
                       {'type': 'object', 'additionalProperties': False,
                        'required': ['span_id'], 'properties': {'span_id': {'type': 'string'}}}},

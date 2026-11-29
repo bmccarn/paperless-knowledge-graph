@@ -173,8 +173,13 @@ class StrandsQueryOrchestrator:
                 "The only valid temporal_scope/temporal_assertion pairs are historical/source_observation, "
                 "none/source_observation, none/none, documented/retrieved_comparison and current/present_world. "
                 "Every retrieved-record comparison uses documented/retrieved_comparison, even historical changes. "
-                "Include comparison_scope=retrieved_documents and comparison_document_ids listing the supplied "
-                "documents compared, including the cited documents. Use current for present-world assertions; "
+                "Set comparison_scope=retrieved_documents. In comparison_document_ids list all documents "
+                "compared, including those checked and ruled out. In references cite only passages establishing "
+                "the facts asserted or showing a conflict. For an only/latest match in the supplied records, "
+                "cite the matching observation; documents checked solely to rule out another match belong "
+                "only in comparison_document_ids. If the unit contrasts two observations, cite both. "
+                "A claim about what a particular original lacks still requires evidence for that absence. "
+                "Use current for present-world assertions; "
                 "historical for individual dated observations without a retrieved-record comparison; none otherwise. "
                 "Return only the complete JSON object required by the response schema, with no extra prose." +
                 (source_reading.verifier_note(scoped=scope_view is not None) if 'source_reading' in payload else '')),

@@ -15,18 +15,21 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
         self.engine = object.__new__(query.QueryEngine)
 
     async def test_subgraph_seeds_keep_first_match_order_then_document_neighbors(self):
-        ids = [f'entity-{n}' for n in range(20)]
+        ids = [f'entity-{n:02d}' for n in range(20)]
         nodes = [{'properties': {'uuid': uid}} for uid in ids]
         hits = {'first': nodes[:7], 'next': nodes[5:12], 'last': nodes[10:]}
-        neighbors = [n['properties'] for n in nodes[9:]]
+        doc_neighbors = {
+            1: [n['properties'] for n in reversed(nodes[9:15])],
+            2: [n['properties'] for n in reversed(nodes[14:])],
+        }
         with (
             patch.object(self.engine, '_extract_entities_from_query', AsyncMock(return_value=['first', 'next'])),
-            patch.object(self.engine, '_cached_vector_search', AsyncMock(return_value=[{'document_id': 1}])),
+            patch.object(self.engine, '_cached_vector_search', AsyncMock(return_value=[{'document_id': 1}, {'document_id': 2}])),
             patch.object(query.embeddings_store, 'keyword_search', AsyncMock(return_value=[])),
             patch.object(query.embeddings_store, 'entity_vector_search', AsyncMock(return_value=[])),
             patch.object(query.embeddings_store, 'entity_keyword_search', AsyncMock(return_value=[])),
             patch.object(query.graph_store, 'search_nodes', side_effect=lambda name, limit: hits[name]),
-            patch.object(query.graph_store, 'get_document_entities', AsyncMock(return_value=neighbors)),
+            patch.object(query.graph_store, 'get_document_entities', side_effect=lambda doc_id: doc_neighbors[doc_id]),
             patch.object(query.graph_store, 'get_subgraph', AsyncMock(return_value={})) as traverse,
             patch.object(query, 'cache_get', AsyncMock(return_value=None)),
             patch.object(query, 'cache_set', AsyncMock()),
@@ -37,10 +40,30 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
             await self.engine._expand_graph(list(hits))
             traverse.assert_awaited_once_with(ids[:15], depth=3)
 
+        # Document rank takes precedence over UUID sort, while neighbors within a doc break ties by UUID.
+        doc1 = [{'uuid': f'z-{n:02d}'} for n in range(10)]
+        doc2 = [{'uuid': f'a-{n:02d}'} for n in range(10)]
+        expected = [f'z-{n:02d}' for n in range(10)] + [f'a-{n:02d}' for n in range(5)]
+        for order1, order2 in ((doc1, doc2), (list(reversed(doc1)), list(reversed(doc2)))):
+            by_doc = {10: order1, 20: order2}
+            with (
+                patch.object(self.engine, '_extract_entities_from_query', AsyncMock(return_value=[])),
+                patch.object(self.engine, '_cached_vector_search', AsyncMock(return_value=[{'document_id': 10}, {'document_id': 20}])),
+                patch.object(query.embeddings_store, 'keyword_search', AsyncMock(return_value=[])),
+                patch.object(query.embeddings_store, 'entity_vector_search', AsyncMock(return_value=[])),
+                patch.object(query.embeddings_store, 'entity_keyword_search', AsyncMock(return_value=[])),
+                patch.object(query.graph_store, 'get_document_entities', side_effect=lambda doc_id: by_doc[doc_id]),
+                patch.object(query.graph_store, 'get_subgraph', AsyncMock(return_value={})) as traverse,
+                patch.object(query, 'cache_get', AsyncMock(return_value=None)),
+                patch.object(query, 'cache_set', AsyncMock()),
+            ):
+                await self.engine._retrieve('Find matching entities')
+                traverse.assert_awaited_once_with(expected, depth=3)
+
     def test_query_signals_match_whole_words_and_phrases(self):
         for text in ('value', 'available', 'returning', 'returned', 'policyholder'):
             self.assertFalse(self.engine._requires_latest_check(text), text)
-        for text in ('(VA)', 'file a return.', 'POLICY:'):
+        for text in ('(VA)', 'file a return.', 'POLICY:', 'Show my taxes', 'Find my prescriptions', 'My policies'):
             self.assertTrue(self.engine._requires_latest_check(text), text)
         for text in ('avoid', 'devoid', 'prior versions', 'replaced bystander'):
             self.assertFalse(self.engine._looks_superseded(text), text)
@@ -86,6 +109,8 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
         for question, domain, intent in (
             ('(VA) benefits', 'military', 'lookup'),
             ('The most recent W-2?', 'tax', 'current_state'),
+            ('Show my taxes', 'tax', 'lookup'),
+            ('Find my prescriptions', 'medical', 'lookup'),
             ('See the records over time.', 'general', 'timeline'),
             ('North vs. south?', 'general', 'compare'),
             ('List folders.', 'general', 'broad_inventory'),
@@ -93,6 +118,9 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(question=question):
                 plan = heuristic_plan(question, 'deep')
                 self.assertEqual((plan['domain'], plan['intent']), (domain, intent))
+        for question in ('Show my taxes', 'Find my prescriptions'):
+            with self.subTest(current_check=question):
+                self.assertTrue(heuristic_plan(question, 'deep')['requires_current'])
 
     async def test_empty_planner_keeps_heuristic_queries_and_reports_fallback(self):
         question = 'What does the policy cover?'

@@ -822,7 +822,7 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
             if doc_id:
                 try:
                     neighbors = await graph_store.get_document_entities(doc_id)
-                    for n in neighbors:
+                    for n in sorted(neighbors, key=lambda item: str(item.get("uuid") or "")):
                         uid = n.get("uuid", "")
                         if uid and uid not in seen_uuids:
                             seen_uuids.add(uid)
@@ -1859,11 +1859,12 @@ TEMPORAL AWARENESS — CRITICAL:
 
     def _requires_latest_check(self, question: str) -> bool:
         sensitive_terms = {
-            "insurance", "policy", "coverage", "premium", "deductible",
-            "medical", "health", "doctor", "diagnosis", "medication", "prescription",
-            "tax", "irs", "return", "w2", "1099", "mortgage", "loan", "balance",
-            "finance", "financial", "bank", "account", "contract", "legal", "lease",
-            "rating", "disability", "va",
+            "insurance", "policy", "policies", "coverage", "premium", "premiums", "deductible", "deductibles",
+            "medical", "health", "doctor", "doctors", "diagnosis", "diagnoses", "medication", "medications",
+            "prescription", "prescriptions", "tax", "taxes", "irs", "return", "returns", "w2", "w2s", "1099",
+            "1099s", "mortgage", "mortgages", "loan", "loans", "balance", "balances", "finance", "financial",
+            "bank", "banks", "account", "accounts", "contract", "contracts", "legal", "lease", "leases",
+            "rating", "ratings", "disability", "disabilities", "va",
         }
         return not sensitive_terms.isdisjoint(re.findall(r"\w+", question.lower()))
 

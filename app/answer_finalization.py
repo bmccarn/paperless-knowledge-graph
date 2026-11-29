@@ -727,6 +727,7 @@ def validate_reference(reference: Any, spans: list[dict], *, diagnostics: list |
             **({'source_context': span['source_context']} if span.get('source_context') else {}),
             "start": span["start"] + start,
             "date_context_before": date_context(span.get("date_context_before", "") + source[:start]),
+            **({"source_start_clipped": True} if not span.get("source_context") and span.get("chunk_index", 0) != 0 else {}),
             "end": span["start"] + end, "content_digest": span["content_digest"]}
 
 
@@ -790,8 +791,9 @@ def value_mismatches(text: str, references: list[dict], *, date_order: str = "md
     numeric_text = without_dates(scalar_text, scalar_dates)
     original_sources = [presentation_text(source, list_markers=ref.get("source_list_markers", []), field_leaders=ref.get("source_field_leaders", []))
                        for source, ref in zip(sources, references)]
-    numeric_sources = [source_quantities.signed_changes(source, clipped=bool(ref.get("date_context_before")))
-                       for source, ref in zip(original_sources, references)]
+    verbal_sources = [source_quantities.signed_changes(
+                          source, clipped=bool(ref.get("date_context_before") or ref.get("source_start_clipped")))
+                      for source, ref in zip(original_sources, references)]
     mismatches = {}
     if missing_dates:
         mismatches["dates"] = list(dict.fromkeys(missing_dates))[:30]
@@ -803,40 +805,49 @@ def value_mismatches(text: str, references: list[dict], *, date_order: str = "md
     glued = r"(\d{1,3}(?:,\d{3})+)(?=(?!(?:MM|BN|MN)\b)[A-Z]{2,}\b)"
     def source_numbers(value):
         return numbers(value) | {Decimal(n.replace(",", "")) for n in re.findall(r"(?<![\w.,+-])" + glued, value)}
-    missing_numbers = numbers(source_quantities.signed_changes(numeric_text)) - {
-        value for source in numeric_sources for value in source_numbers(source)}
-    source_has_verbal_change = numeric_sources != original_sources
+    literal_source_numbers = {value for source in original_sources for value in source_numbers(source)}
+    verbal_source_numbers = {value for source in verbal_sources for value in source_numbers(source)}
+    missing_numbers = numbers(source_quantities.signed_changes(numeric_text)) - (literal_source_numbers | verbal_source_numbers)
+    source_has_verbal_change = verbal_sources != original_sources
     if source_has_verbal_change:
-        # A verbal change can support another verbal change. An explicitly
-        # signed claim still needs a literal signed value in the cited source.
+        # A verbal change can support another verbal change or its literal magnitude.
+        # An explicitly signed claim still needs a literal signed value in the cited source.
         missing_numbers.update({n for n in numbers(numeric_text) if n < 0}
                                - {n for source in original_sources for n in numbers(source)})
     if missing_numbers:
         mismatches["values"] = sorted(str(value) for value in missing_numbers)[:30]
-    source_pairs = set()
+    literal_pairs = set()
+    compared_pairs = set()
     available_units = set()
-    for source, reference in zip(numeric_sources, references):
-        source_pairs.update((Decimal(n.replace(",", "")), unit) for unit, n in
-                            re.findall(r"(?<![\w.,+-])(USD|EUR|GBP|CAD|AUD|JPY|[$€£])\s*" + glued, source))
+    for source, reference in zip(original_sources, references):
+        literal_pairs.update((Decimal(n.replace(",", "")), unit) for unit, n in
+                             re.findall(r"(?<![\w.,+-])(USD|EUR|GBP|CAD|AUD|JPY|[$€£])\s*" + glued, source))
         if fields_by_evidence:
             fields = _slice_markers(fields_by_evidence.get(reference['evidence_id'], []),
                                     reference['start'], reference['end'])
-            source_pairs.update(source_quantities.field_quantities(reference['quote'], fields))
-        source_pairs.update(source_quantities.table_quantities(
+            literal_pairs.update(source_quantities.field_quantities(reference['quote'], fields))
+        literal_pairs.update(source_quantities.table_quantities(
             reference['quote'], reference.get('source_quantity_tables', [])))
+        compared_pairs.update(source_quantities.table_compared_quantities(
+            reference['quote'], reference.get('source_quantity_tables', [])))
+        literal_pairs.update(source_quantities.prose_quantities(source))
         available_units.update(source_quantities.unit_names(source))
     missing_units = source_quantities.unit_names(text) - source_quantities.source_currency_units(available_units)
     if missing_units:
         mismatches["units"] = sorted(missing_units)[:30]
     missing_quantities = set()
     if source_has_verbal_change:
-        literal_pairs = source_pairs.union(*(source_quantities.prose_quantities(s) for s in original_sources))
         missing_quantities.update({pair for pair in source_quantities.prose_quantities(text) if pair[0] < 0}
                                   - source_quantities.source_currency_quantities(literal_pairs))
-    for source in numeric_sources:
-        source_pairs.update(source_quantities.prose_quantities(source))
-    requested_pairs = source_quantities.prose_quantities(source_quantities.signed_changes(text))
-    missing_quantities.update(requested_pairs - source_quantities.source_currency_quantities(source_pairs))
+    verbal_pairs = set().union(*(source_quantities.prose_quantities(source) for source in verbal_sources)) if verbal_sources else set()
+    allowed_pairs = source_quantities.source_currency_quantities(literal_pairs | verbal_pairs)
+    allowed_compared = source_quantities.source_currency_compared_quantities(compared_pairs)
+    for op, amount, unit in source_quantities.prose_quantity_occurrences(source_quantities.signed_changes(text)):
+        if (amount, unit) in allowed_pairs:
+            continue
+        if op and (op, amount, unit) in allowed_compared:
+            continue
+        missing_quantities.add((amount, unit))
     if missing_quantities:
         mismatches["quantities"] = sorted(f"{amount} {unit}" for amount, unit in missing_quantities)[:30]
     return mismatches

@@ -418,3 +418,51 @@ class StructuralQuantityTests(unittest.IsolatedAsyncioTestCase):
             result = await AnswerFinalizer(auditor).finalize('What was measured?', 'The measured concentration is 4 mg/L.', pack(MEASURE))
         self.assertFalse(result['finalization']['answer_verified'])
         self.assertIn('semantic_predicate', result['claim_ledger']['claims'][0]['rejection_reasons'])
+
+    def test_multiline_negation_unbound_continuation_adjectival_lower_and_literal_magnitude(self):
+        # S1: Soft line break preserves negation before reduction verb.
+        self.assertFalse(values_match("The fee decreased by 19%.", references("The fee did not\ndecrease by 19%.")))
+        # S2: Unbound continuation start is treated as clipped.
+        self.assertFalse(values_match("The fee decreased by 19%.", references("decrease by 19%.", chunk_index=1)))
+        # S3: Comparative adjective "Lower" with another verb cannot supply -19%.
+        for phrase in ("Lower rates raise revenue by 19%.", "Reduced rates boost revenue by 19%.",
+                       "Even lower rates outpace inflation by 19%."):
+            self.assertFalse(values_match(phrase, references("Adjustment: -19%.")), phrase)
+            self.assertFalse(values_match("The fee decreased by 19%.", references(phrase)), phrase)
+        self.assertTrue(values_match("The carrier will lower rates by 19%.", references("Adjustment: -19%.")))
+        self.assertTrue(values_match("The adjustments lower the fee by 19%.", references("Adjustment: -19%.")))
+        # S8: Verbal reduction keeps literal magnitude so noun-form claim passes while explicit negative still fails.
+        refs = references("The fee decreased by 19%.")
+        self.assertTrue(values_match("The fee reduction was 19%.", refs))
+        self.assertTrue(values_match("The fee decreased by 19%.", refs))
+        self.assertFalse(values_match("The recorded balance was -19%.", refs))
+
+    def test_multiline_field_continuation_and_table_comparator_row_and_blank_unit_edge_cases(self):
+        # S4: Soft-wrapped field continuation prevents certifying an unqualified field.
+        fields = {}
+        span, = evidence_spans(pack("Service rate (EUR): 5\nper hour"), citation_safe=True, fields_by_evidence=fields)
+        ref = validate_reference({'span_id': span['span_id'], 'evidence_id': span['evidence_id'],
+                                  'document_id': span['document_id'], 'quote': span['content']}, [span])
+        self.assertTrue(bool(value_mismatches("The rate was 5 EUR.", [ref], fields_by_evidence=fields)))
+
+        # S5: First-column Reference comparator cell does not block Result inheriting Units.
+        ref_first = "| Reference | Result | Units |\n| --- | --- | --- |\n| 1–7 kg | 8 | kg |"
+        self.assertTrue(values_match("The result was 8 kg.", references(ref_first)))
+        self.assertFalse(values_match("The result was 1 kg.", references(ref_first)))
+
+        # S6: Comparator-bound Result cell supports exact operator match only.
+        bound_table = "| Test | Result | Reference | Units |\n| --- | --- | --- | --- |\n| HbA1c | < 5.7 | < 5.7 | % |"
+        bound_refs = references(bound_table)
+        self.assertTrue(values_match("HbA1c was < 5.7%.", bound_refs))
+        self.assertTrue(values_match("HbA1c was <5.7%.", bound_refs))
+        for bad in ("HbA1c was 5.7%.", "HbA1c was > 5.7%.", "HbA1c was <= 5.7%."):
+            self.assertFalse(values_match(bad, bound_refs), bad)
+        # Comparator column (< 0.50 in Limit) still never supports < 0.50 kg.
+        limit_only = "| Reading (kg) | Limit (kg) |\n| --- | --- |\n| 8 | <0.50 |"
+        self.assertFalse(values_match("The reading was < 0.50 kg.", references(limit_only)))
+
+        # S7: Blank Units cell does not block an independent explicit-unit column.
+        blank_unit = "| Item | Reading | Units | Cost (EUR) |\n| --- | --- | --- | --- |\n| Frame | 11 |  | 47 |"
+        blank_refs = references(blank_unit)
+        self.assertTrue(values_match("Cost: 47 EUR.", blank_refs))
+        self.assertFalse(values_match("Reading: 11 EUR.", blank_refs))

@@ -23,12 +23,12 @@ def _owner_name():
 def _owner_context():
     return settings.owner_context or ""
 from app.embeddings import chunk_text, embeddings_store, table_header_chunks, query_embedding_scope
-from app.async_ownership import bounded_map
+from app.async_ownership import bounded_map, owned_call
 from app.paperless import paperless_client
 from app.graph import graph_store, source_dates
 from app.cache import (query_cache, vector_cache, graph_cache,
     cache_get, cache_set, get_corpus_generation_async)
-from app.answer_finalization import AnswerFinalizer, POLICY_VERSION, parse_date, evidence_spans, empty_ledger
+from app.answer_finalization import ABSTENTION, AnswerFinalizer, POLICY_VERSION, parse_date, evidence_spans, empty_ledger
 from app.timeline import restore_timeline
 from app.query_quality import (
     current_state_summary,
@@ -482,10 +482,12 @@ class QueryEngine:
     ):
         if evidence_pack is None:
             evidence_pack = await self._build_evidence_pack(question, context, sources, plan, mode, broad=broad)
-        doc_ids = list({i["document_id"] for i in evidence_pack.get("items", []) if type(i.get("document_id")) is int})
-        flagged = await embeddings_store.get_open_feedback_document_ids(doc_ids)
-        for item in evidence_pack.get("items", []):
-            item["feedback_open"] = item.get("document_id") in flagged
+        items = evidence_pack.get("items", [])
+        if any(type(item.get("feedback_open")) is not bool for item in items):
+            doc_ids = list({item["document_id"] for item in items if type(item.get("document_id")) is int})
+            flagged = await embeddings_store.get_open_feedback_document_ids(doc_ids)
+            for item in items:
+                item["feedback_open"] = item.get("document_id") in flagged
         timed_orchestrator = _TimedFinalization(strands_orchestrator)
         if self.question_pipeline:
             final = await finalize_question(timed_orchestrator, question, evidence_pack, plan, mode)
@@ -566,13 +568,7 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         timing_token = _REQUEST_TIMINGS.set(timings)
         started = time.monotonic()
         try:
-            async with query_embedding_scope():
-                result = await self._query(question, conversation_history, mode)
-            # Read before the final snapshot check, which must be the last await.
-            result["source_dates"] = await source_dates(graph_store,
-                [s["document_id"] for s in result.get("sources", []) if type(s.get("document_id")) is int])
-            await self._check_delivery_snapshot(result)
-            return result
+            return await self._query(question, conversation_history, mode)
         finally:
             logger.info("query_stage_timings %s", json.dumps({"request_id": uuid.uuid4().hex,
                 "mode": normalize_mode(mode), "seconds": timings,
@@ -594,12 +590,30 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                     "source_date_order": settings.source_date_order}
         cache_key = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         cached = await cache_get(query_cache, cache_key)
+        wrote_candidate = False
         if self._cacheable_answer(cached, mode, request_identity=cache_key):
             if self.question_pipeline:
                 cached = question_presentation({**cached, 'sources': restored_sources(cached)})
             cached["cached"] = True
-            return cached
+            result = cached
+        else:
+            async with query_embedding_scope():
+                result = await self._fresh_query(question, conversation_history, mode, evaluated_at, cache_key)
+            wrote_candidate = self._cacheable_answer(result, mode, request_identity=cache_key)
+        result["source_dates"] = await source_dates(graph_store,
+            [s["document_id"] for s in result.get("sources", []) if type(s.get("document_id")) is int])
+        # Cache hits and fresh candidates both require a live check after all I/O.
+        valid = False
+        try:
+            if wrote_candidate:
+                await cache_set(query_cache, cache_key, result)
+            valid = await self._check_delivery_snapshot(result)
+            return result
+        finally:
+            if wrote_candidate and not valid:
+                await cache_set(query_cache, cache_key, None, ttl=0)
 
+    async def _fresh_query(self, question, conversation_history, mode, evaluated_at, cache_key):
         is_broad = mode != "quick" and self._is_broad_query(question)
         plan, trace = await _timed_call("planning", self._build_query_plan(question, mode, conversation_history))
         plan["evaluated_at"] = evaluated_at
@@ -696,8 +710,6 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
             result = question_presentation(result)
         if metrics is not None:
             result['finalization']['pipeline_execution'] = metrics.report()
-        if await self._check_delivery_snapshot(result) and self._cacheable_answer(result, mode, request_identity=cache_key):
-            await cache_set(query_cache, cache_key, result)
         return result
 
     def _cacheable_answer(self, result, mode, *, request_identity=None):
@@ -793,36 +805,58 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
     async def _retrieve(self, query_text: str) -> dict:
         """Hybrid retrieval: vector + keyword + entity search + graph."""
-        # Wider retrieval: 20 vector, 15 keyword, 8 entity
-        vector_results = await _timed_call("document_vector", self._cached_vector_search(query_text, limit=20))
-        keyword_results = await _timed_call("document_keyword", embeddings_store.keyword_search(query_text, limit=15))
-        entity_results = await _timed_call("entity_vector", embeddings_store.entity_vector_search(query_text, limit=8))
-        entity_kw_results = await _timed_call("entity_keyword", embeddings_store.entity_keyword_search(query_text, limit=8))
-        entity_names = await _timed_call("entity_extraction", self._extract_entities_from_query(query_text))
+        async def gather_lookups(*operations):
+            tasks = [asyncio.create_task(operation) for operation in operations]
+            try:
+                return await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
-        graph_nodes = []
-        seen_uuids = set()
-        for name in entity_names:
+        vector_results, keyword_results, entity_results, entity_kw_results, entity_names = await owned_call(gather_lookups(
+            _timed_call("document_vector", self._cached_vector_search(query_text, limit=20)),
+            _timed_call("document_keyword", embeddings_store.keyword_search(query_text, limit=15)),
+            _timed_call("entity_vector", embeddings_store.entity_vector_search(query_text, limit=8)),
+            _timed_call("entity_keyword", embeddings_store.entity_keyword_search(query_text, limit=8)),
+            _timed_call("entity_extraction", self._extract_entities_from_query(query_text)),
+        ))
+
+        async def lookup(name):
             cache_key = f"{_REQUEST_GENERATION.get()}:gs:{hashlib.md5(name.encode()).hexdigest()}"
             cached = await cache_get(graph_cache, cache_key)
             if cached is not None:
-                results = cached
-            else:
-                results = await graph_store.search_nodes(name, limit=8)
-                await cache_set(graph_cache, cache_key, results)
+                return cached
+            results = await graph_store.search_nodes(name, limit=8)
+            await cache_set(graph_cache, cache_key, results)
+            return results
+
+        # Keep name hits before document neighbors regardless of completion order.
+        doc_ids = list(dict.fromkeys(r["document_id"] for r in vector_results[:8] if r.get("document_id")))
+        names, documents = await owned_call(gather_lookups(
+            bounded_map(lookup, dict.fromkeys(entity_names)),
+            bounded_map(graph_store.get_document_entities, doc_ids, return_exceptions=True),
+        ))
+
+        graph_nodes = []
+        seen_uuids = set()
+        for results in names:
             for r in results:
                 uid = r.get("properties", {}).get("uuid", "")
                 if uid and uid not in seen_uuids:
                     seen_uuids.add(uid)
                     graph_nodes.append(r)
 
+        neighbors_by_doc = {doc_id: rows for doc_id, rows in zip(doc_ids, documents)
+                            if not isinstance(rows, Exception)}
         # Expand entity connections from top 8 vector results (was 5)
         doc_entity_uuids = set()
         for r in vector_results[:8]:
             doc_id = r.get("document_id")
             if doc_id:
                 try:
-                    neighbors = await graph_store.get_document_entities(doc_id)
+                    neighbors = neighbors_by_doc.get(doc_id, ())
                     for n in neighbors:
                         uid = n.get("uuid", "")
                         if uid:
@@ -1174,9 +1208,9 @@ Respond in JSON: {{"draft_answer": "...", "confidence": 0.8, "follow_up_queries"
 
         mode_instruction = {
             "quick": "Answer concisely. Use the strongest available sources and avoid unnecessary expansion.",
-            "deep": "Answer comprehensively. Use all relevant details and cite the strongest sources.",
+            "deep": "Answer every requested part using the strongest sources.",
             "timeline": "Answer chronologically. Compare dates, revisions, current vs superseded records, and explain how the facts changed over time.",
-            "strict": "Answer only from source-backed evidence. Prefer exact excerpts, call out uncertainty, and do not include unsupported precise claims.",
+            "strict": "Answer only from source-backed evidence. Preserve the source's wording and precision.",
         }[mode]
 
         plan_section = ""
@@ -1204,32 +1238,31 @@ INSTRUCTIONS:
 - Query mode: {mode}. {mode_instruction}
 - Build the answer from the canonical evidence pack first. Use the document context only as backup.
 - Answer the direct question first and stay within its scope. For a request to identify or list records, give the identifying names and documented terms needed to distinguish them; do not expand into every coverage, amount, administrative field, or historical record unless asked.
-- Every precise fact should be traceable to a specific source document/excerpt. If exact evidence is missing, say that instead of guessing.
+- Every precise fact should be traceable to a specific source document/excerpt.
 - Distinguish document dates, generation dates, statement periods, service/specimen dates, effective dates, and expiration dates.
 - For questions about identity ("who am I"), cover ALL life domains: personal info, military service, education, medical/health, disability status, financial overview, property, family, employment, vehicles, pets — whatever the documents reveal.
 - For changing ratings, statuses and balances, report the value documented by each relevant dated source. A more recent source can provide a newer observation without proving an exhaustive or currently active state.
-- For "latest/current/last" answers, state the newest source-backed value found in the evidence. Do not claim that a newer document does not contain the requested fact unless the evidence explicitly shows that absence; use retrieval-limited phrasing when needed.
+- For "latest/current/last" answers, report the dated source-backed values. Include the comparison only if the relevant records support it.
 
 TEMPORAL AWARENESS — CRITICAL:
 - A document date or effective period establishes what that record states, not whether the real-world policy or obligation remains active. Report documented terms with their dates.
-- If a documented policy term ended before the evaluation date, say that the recorded term ended. Do not infer cancellation, renewal or replacement from dates alone.
+- Include ended terms only when relevant to the question. Do not infer cancellation, renewal or replacement from dates alone.
 - Distinguish an ended recorded contract term from evidence of cancellation, renewal or continuing service.
 - When payment amounts change, give the amount and effective date explicitly documented by the relevant notice.
 - For addresses: distinguish between current residence and previous addresses. Do not list bills from a previous address as current obligations unless there's evidence of ongoing service.
 - Overlapping dates do not prove that one policy replaced another. Only label a policy cancelled or superseded when the source explicitly supports that relationship.
-- Do not make negative absence claims (for example, "document X has no newer result") unless the source context explicitly proves that absence. Prefer "I did not find a newer source-backed value in the retrieved evidence."
+- Do not infer absence from retrieval or add a closing sentence about what else might exist.
 - Evaluation date (UTC): {plan.get("evaluated_at")}. A recent document date does not establish current status.
 - For a current-status question without explicit resolution evidence, answer with dated document observations only. Do not add a generic current-status disclaimer to the candidate; the final acceptance layer appends its own limitation to accepted documented facts.
 - Keep every changing-state statement tied to its source and recorded date or term. Identify the relevant subject with only the fields needed to distinguish it. Detached value or status labels can imply current validity even when a separate sentence is dated.
-- For a history question, compare the earliest relevant records, material intermediate changes, and latest documented observations for each relevant subject. Reserved historical sources are context opportunities, not proof of facts or archive completeness. Use their original text; report a coverage gap if the requested history cannot be established.
+- For a history question, compare the earliest relevant records, material intermediate changes, and latest documented observations for each relevant subject. Use their original text.
 - Write facts without inline citations or links; the source audit attaches authoritative citations after validation.
 - Include the specific dates, amounts, percentages, names, terms, identifiers, and statuses needed to answer the question. Do not include unrelated precise details just because they are source-backed.
-- Format monetary values ($1,234.56), dates (January 15, 2024), and percentages (100%) clearly
+- Preserve source spelling for identifiers, quantities and units. Keep values with the labels that explain them.
 - If relevant records conflict, describe the dated observations and the unresolved conflict. Do not choose an active record or invent supersession from chronology alone.
 - Reference knowledge graph relationships when they add context
-- Make each observation a self-contained sentence naming its subject or record and relevant date or term. Prefer concise source-observation bullets over detached key/value inventories; an amount, name or status must remain unambiguous if an adjacent observation is omitted.
-- Structure complex answers with unnumbered headings and bullet points. Do not add numeric section labels; reserve numbers for source-backed facts.
-- Describe a material limitation as a limitation of the retrieved evidence; do not claim that an item is absent from the entire archive.
+- Write one plain sentence per line, with no introduction, headings, detached field labels or conclusion. Name the record and its relevant date or term in each sentence. Group closely related fields together and keep distinct observations separate.
+- If no requested fact can be supported, return exactly this text alone: {ABSTENTION}
 - When multiple documents corroborate the same fact, preserve its meaning; the source audit supplies the validated references.
 
 	Question: {question}

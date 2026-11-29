@@ -30,6 +30,16 @@ def with_cache_control(model_class):
     OpenAI-compatible requests; the gateway forwards a part's cache_control to Anthropic."""
     class CacheControlOpenAIModel(model_class):
         @classmethod
+        def format_request_messages(cls, messages, *args, **kwargs):
+            formatted = super().format_request_messages(messages, *args, **kwargs)
+            if (formatted and formatted[0]['role'] == 'system' and messages
+                    and any('cache_control' in block for block in messages[-1]['content'])):
+                # A separate breakpoint lets different source packs reuse the audit instructions.
+                formatted[0]['content'] = [{'type': 'text', 'text': formatted[0]['content'],
+                                            'cache_control': {'type': 'ephemeral'}}]
+            return formatted
+
+        @classmethod
         def format_request_message_content(cls, content, **kwargs):
             formatted = super().format_request_message_content(content, **kwargs)
             if 'cache_control' in content:

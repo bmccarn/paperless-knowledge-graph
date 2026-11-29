@@ -1222,6 +1222,8 @@ class AnswerFinalizer:
         ledger = empty_ledger(candidate, observations)
         if mode == "quick" and observations is None:
             disposition = "unaudited"
+        elif isinstance(answer, str) and answer.strip() == ABSTENTION:
+            disposition = "unsupported"
         else:
             try:
                 for attempt in range(2 if self.repairer else 1):

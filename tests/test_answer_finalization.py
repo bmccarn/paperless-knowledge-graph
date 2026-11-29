@@ -2,7 +2,7 @@ import unittest
 import asyncio
 import copy
 
-from app.answer_finalization import AnswerFinalizer, answer_units, value_mismatches, values_match
+from app.answer_finalization import ABSTENTION, AnswerFinalizer, answer_units, value_mismatches, values_match
 
 
 PACK = {"items": [{"id": "policy-jan-v1", "document_id": 101, "chunk_index": 0,
@@ -18,6 +18,20 @@ class SupportedAuditor:
 
 
 class AnswerFinalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_the_exact_abstention_skips_audit(self):
+        from unittest.mock import AsyncMock
+        auditor = AsyncMock(wraps=SupportedAuditor())
+        repairer = AsyncMock()
+        finalizer = AnswerFinalizer(auditor, repairer)
+        result = await finalizer.finalize("What amount?", ABSTENTION, PACK)
+        self.assertEqual(result["answer"], ABSTENTION)
+        self.assertFalse(result["finalization"]["answer_verified"])
+        self.assertEqual(result["claim_ledger"]["claims"], [])
+        auditor.audit_answer_units.assert_not_awaited()
+        repairer.repair_answer.assert_not_awaited()
+        await finalizer.finalize("What amount?", ABSTENTION + " The premium is $321.00 USD.", PACK)
+        auditor.audit_answer_units.assert_awaited()
+
     async def test_supported_answer_keeps_its_value_and_resolvable_source(self):
         result = await AnswerFinalizer(SupportedAuditor()).finalize(
             "What premium is recorded?", "The recorded monthly premium is $321.00 USD.", PACK,

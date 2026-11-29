@@ -123,7 +123,8 @@ class SourceAuditContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('directly contradicting it', fields['references']['description'])
                 self.assertIn('comparison_document_ids', fields['references']['description'])
                 self.assertIn('alternatives ruled out', fields['comparison_document_ids']['description'])
-                self.assertIn('documents checked solely to rule out another match belong only in comparison_document_ids', prompt)
+                self.assertIn('documents checked solely to rule out another match belong only in comparison_document_ids unless the unit specifically asserts what that document states or lacks', prompt)
+                self.assertIn('cite the matching observation and any passage directly contradicting it', prompt)
                 self.assertIn('supplied originals in comparison_document_ids establish any first, latest or only scope', prompt)
                 audited = result['claim_ledger']['claims'][0]
                 self.assertEqual(audited['comparison_document_ids'], [17, 18])

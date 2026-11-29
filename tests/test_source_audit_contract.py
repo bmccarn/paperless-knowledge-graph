@@ -104,6 +104,33 @@ class SourceAuditContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result['finalization']['answer_verified'], (change, claim))
             self.assertEqual(count, 2 if 'references' in change else 1)
 
+    async def test_compared_documents_are_not_citations_for_a_scoped_only_match(self):
+        other = 'Vendor Example acknowledged receipt of a shipment.'
+        pack = {'items': [*PACK['items'], {**PACK['items'][0], 'id': 'shipping', 'document_id': 18,
+                                           'content': other, 'source_content': other}]}
+        claim = 'Among the supplied records, only the July 2, 2024 receipt records a $125 refund.'
+        row = self.row(temporal_scope='documented', temporal_assertion='retrieved_comparison',
+                       comparison_scope='retrieved_documents', comparison_document_ids=[17, 18])
+        row['checks']['comparison'] = 'supported'
+        for refs in (row['references'], []):
+            with self.subTest(refs=refs), patch.object(self.auditor, '_text_agent', AsyncMock(
+                    return_value=json.dumps({'assessments': [{**row, 'references': refs}]}))) as call:
+                result = await AnswerFinalizer(self.auditor).finalize('Which record shows a refund?', claim, pack)
+                schema = call.await_args.kwargs['response_format']['json_schema']['schema']
+                prompt = call.await_args.kwargs['system_prompt']
+                fields = schema['properties']['assessments']['items']['properties']
+                self.assertIn('checked solely to rule out another occurrence', fields['references']['description'])
+                self.assertIn('directly contradicting it', fields['references']['description'])
+                self.assertIn('comparison_document_ids', fields['references']['description'])
+                self.assertIn('alternatives ruled out', fields['comparison_document_ids']['description'])
+                self.assertIn('documents checked solely to rule out another match belong only in comparison_document_ids unless the unit specifically asserts what that document states or lacks', prompt)
+                self.assertIn('cite the matching observation and any passage directly contradicting it', prompt)
+                self.assertIn('supplied originals in comparison_document_ids establish any first, latest or only scope', prompt)
+                audited = result['claim_ledger']['claims'][0]
+                self.assertEqual(audited['comparison_document_ids'], [17, 18])
+                self.assertEqual([ref['document_id'] for ref in audited['references']], [17] if refs else [])
+                self.assertEqual(result['finalization']['answer_verified'], bool(refs))
+
     async def test_completed_and_existing_state_observations_remain_eligible(self):
         for text in (CLAIM, 'The equipment record states current capacity of 400 units and selects a custodian update.'):
             pack = {'items': [{**PACK['items'][0], 'content': text, 'source_content': text}]}

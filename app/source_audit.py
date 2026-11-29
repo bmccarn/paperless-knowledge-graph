@@ -66,14 +66,17 @@ def response_format(unit_ids, *, reference_schema=None):
         'unresolved_assumptions': {'type': 'array', 'maxItems': MAX_ASSUMPTIONS,
                                    'items': {'type': 'string', 'minLength': 1, 'maxLength': MAX_ASSUMPTION_CHARS},
                                    'description': 'Any inference required to make the assertion true that the source does not establish. Empty only if none.'},
-        'references': {'type': 'array', 'items': reference_schema if reference_schema is not None else
+        'references': {'type': 'array',
+                       'description': 'Passages that directly establish or contradict an asserted fact. For a first, latest or only occurrence, cite the record of the occurrence and any passage directly contradicting it. A document checked solely to rule out another occurrence belongs only in comparison_document_ids unless the unit specifically asserts what that document says. Cite every side of an asserted change or contrast.',
+                       'items': reference_schema if reference_schema is not None else
                       {'type': 'object', 'additionalProperties': False,
                        'required': ['span_id'], 'properties': {'span_id': {'type': 'string'}}}},
         'temporal_scope': {'type': 'string', 'enum': list(SCOPES)},
         'temporal_assertion': {'type': 'string', 'enum': list(ASSERTIONS),
                                'description': 'source_observation reports what an original records, with or without a date; none is a non-temporal assertion without source-report framing. Neither proves present-world validity.'},
         'comparison_scope': {'type': ['string', 'null'], 'enum': ['retrieved_documents', None]},
-        'comparison_document_ids': {'type': 'array', 'items': {'type': 'integer'}},
+        'comparison_document_ids': {'type': 'array', 'items': {'type': 'integer'},
+                                    'description': 'Documents examined for this retrieved comparison, including cited documents and alternatives ruled out. Empty for other assertions.'},
         'status': {'type': 'string', 'enum': list(VERDICTS)},
     }
     return {'type': 'json_schema', 'json_schema': {

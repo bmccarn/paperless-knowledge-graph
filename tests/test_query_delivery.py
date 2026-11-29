@@ -358,10 +358,10 @@ class QueryDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 invalidate_on_sync()
                 original_set = query_module.cache_set
                 write_started, resume = asyncio.Event(), asyncio.Event()
-                async def delayed_set(cache, key, value):
+                async def delayed_set(cache, key, value, **kwargs):
                     write_started.set()
                     await resume.wait()
-                    await original_set(cache, key, value)
+                    await original_set(cache, key, value, **kwargs)
                 async def deliver():
                     if streaming:
                         return [event async for event in self.engine.query_stream("Recorded premium?")][-1]

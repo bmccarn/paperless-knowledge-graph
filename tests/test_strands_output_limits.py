@@ -138,9 +138,12 @@ class StrandsOutputLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(prompt.index('"source_spans"'), prompt.index('"expected_unit_ids"'))
             self.assertLess(prompt.index('"source_spans"'), prompt.index('"units"'))
             prompts.append(prompt.encode('utf-8'))
-            # One cache breakpoint, at the end of the shared sources and nowhere else.
+            # The candidate-specific suffix stays outside the shared source prefix.
             self.assertEqual([block.get('cache_control') for block in content], [{'type': 'ephemeral'}, None])
             self.assertEqual(content[0]['text'].encode('utf-8'), prefix)
+            system = request['messages'][0]
+            self.assertEqual(system['role'], 'system')
+            self.assertEqual(system['content'][0]['cache_control'], {'type': 'ephemeral'})
         self.assertNotEqual(prompts[0], prompts[1])
         self.assertEqual(self.requests[0]['messages'][0], self.requests[1]['messages'][0])
         self.assertEqual(self.requests[0]['response_format'], self.requests[1]['response_format'])
@@ -150,6 +153,7 @@ class StrandsOutputLimitTests(unittest.IsolatedAsyncioTestCase):
             await self.orchestrator.audit_answer_units('What is recorded?', [{'id': 'u1', 'text': QUOTE}],
                                                        evidence_spans(PACK), {'evaluated_at': '2026-01-01'})
         self.assertEqual([block.get('cache_control') for block in self.requests[0]['messages'][-1]['content']], [None])
+        self.assertIsInstance(self.requests[0]['messages'][0]['content'], str)
 
     @contextmanager
     def public_queries(self):

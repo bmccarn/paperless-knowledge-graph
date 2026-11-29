@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from app.answer_finalization import parse_date, current_state
 from typing import Any
@@ -39,10 +40,14 @@ def normalize_mode(mode: str | None) -> str:
     return mode if mode in {"quick", "deep", "timeline", "strict"} else "deep"
 
 
+def _has_term(text: str, term: str) -> bool:
+    return re.search(rf"\b{re.escape(term)}\b", text) is not None
+
+
 def classify_domain(question: str) -> str:
     q = question.lower()
     matches = [
-        (domain, sum(1 for term in terms if term in q))
+        (domain, sum(1 for term in terms if _has_term(q, term)))
         for domain, terms in DOMAIN_TERMS.items()
     ]
     matches = [(domain, score) for domain, score in matches if score > 0]
@@ -58,13 +63,13 @@ def classify_domain(question: str) -> str:
 
 def classify_intent(question: str, mode: str) -> str:
     q = question.lower()
-    if mode == "timeline" or any(term in q for term in TIMELINE_TERMS):
+    if mode == "timeline" or any(_has_term(q, term) for term in TIMELINE_TERMS):
         return "timeline"
-    if any(term in q for term in CURRENT_TERMS):
+    if any(_has_term(q, term) for term in CURRENT_TERMS):
         return "current_state"
-    if any(term in q for term in ("compare", "difference", "versus", " vs ", "between")):
+    if any(_has_term(q, term) for term in ("compare", "difference", "versus", "vs", "between")):
         return "compare"
-    if any(term in q for term in ("all", "list", "inventory", "documents", "referenced")):
+    if any(_has_term(q, term) for term in ("all", "list", "inventory", "documents", "referenced")):
         return "broad_inventory"
     return "lookup"
 
@@ -73,7 +78,7 @@ def requires_current_check(question: str, domain: str, intent: str) -> bool:
     q = question.lower()
     if intent in {"current_state", "timeline"}:
         return True
-    if any(term in q for term in CURRENT_TERMS):
+    if any(_has_term(q, term) for term in CURRENT_TERMS):
         return True
     return domain in {"insurance", "tax", "mortgage", "medical", "vehicle", "legal", "financial", "military"}
 
@@ -128,7 +133,7 @@ def heuristic_plan(question: str, mode: str) -> dict[str, Any]:
 
 def merge_agent_plan(question: str, mode: str, agent_plan: dict[str, Any] | None) -> dict[str, Any]:
     plan = heuristic_plan(question, mode)
-    if not isinstance(agent_plan, dict):
+    if not isinstance(agent_plan, dict) or not agent_plan:
         return plan
 
     for key in ("intent", "domain", "reasoning"):

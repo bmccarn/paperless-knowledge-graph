@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from collections import Counter, defaultdict
 from typing import Any
 
-from openai import AsyncOpenAI, RateLimitError
+from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
 from app.config import settings
 
@@ -91,7 +91,7 @@ class _TimedFinalization:
 
 
 def _is_rate_limited(e: Exception) -> bool:
-    return isinstance(e, RateLimitError) or "429" in str(e) or "rate" in str(e).lower()
+    return isinstance(e, RateLimitError) or (isinstance(e, APIStatusError) and e.status_code == 429)
 
 
 class QueryEngine:
@@ -205,7 +205,7 @@ class QueryEngine:
             plan = merge_agent_plan(aspects['resolved_question'], mode, agent_plan)
             # Preserve every emitted proposal before the legacy eight-query helper.
             raw_queries = agent_plan.get('subqueries', []) if isinstance(agent_plan, dict) else []
-            if isinstance(raw_queries, list):
+            if plan['planner'] == 'strands' and isinstance(raw_queries, list):
                 plan['subqueries'] = [{'role': 'primary', 'query': aspects['resolved_question']}] + [
                     {'role': str(q.get('role') or 'planned'), 'query': q['query']}
                     if isinstance(q, dict) else {'role': 'planned', 'query': q}
@@ -410,7 +410,7 @@ class QueryEngine:
             q_lower = question.lower()
             injected = []
             if any(s in q_lower for s in ["mortgage", "payment", "bill", "obligation", "financial"]):
-                injected.append("mortgage current monthly payment amount payment change notice 2025 2026")
+                injected.append("mortgage current monthly payment amount payment change notice")
             if injected:
                 follow_up_queries = injected + [q for q in follow_up_queries if q not in injected]
                 follow_up_queries = follow_up_queries[:7]
@@ -521,15 +521,15 @@ class QueryEngine:
     def _is_broad_query(self, question: str) -> bool:
         """Detect if a query needs decomposition for wider retrieval."""
         broad_signals = [
-            "all ", "every ", "complete list", "comprehensive", "everything",
-            "all the", "all my", "all of my", "each ", "full list",
+            "all", "every", "complete list", "comprehensive", "everything",
+            "all the", "all my", "all of my", "each", "full list",
             "recurring", "obligations", "summary of", "overview of",
             "what do i owe", "what do i pay", "what are my", "how much do i",
-            "compare", "comparison", "breakdown of", "total ",
+            "compare", "comparison", "breakdown of", "total",
         ]
-        q_lower = question.lower()
-        matches = sum(1 for s in broad_signals if s in q_lower)
-        multi_category = any(w in q_lower for w in [" and ", " including ", ", ", " or "])
+        q_lower = " ".join(question.lower().split())
+        matches = sum(1 for signal in broad_signals if re.search(rf"\b{signal}\b", q_lower))
+        multi_category = ", " in q_lower or bool(re.search(r"\b(?:and|including|or)\b", q_lower))
         return matches >= 1 and (multi_category or matches >= 2)
 
     async def _decompose_query(self, question: str) -> list[str]:
@@ -817,7 +817,6 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                     graph_nodes.append(r)
 
         # Expand entity connections from top 8 vector results (was 5)
-        doc_entity_uuids = set()
         for r in vector_results[:8]:
             doc_id = r.get("document_id")
             if doc_id:
@@ -825,25 +824,23 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                     neighbors = await graph_store.get_document_entities(doc_id)
                     for n in neighbors:
                         uid = n.get("uuid", "")
-                        if uid:
-                            doc_entity_uuids.add(uid)
-                            if uid not in seen_uuids:
-                                seen_uuids.add(uid)
-                                graph_nodes.append({"labels": n.get("labels", []), "properties": n})
+                        if uid and uid not in seen_uuids:
+                            seen_uuids.add(uid)
+                            graph_nodes.append({"labels": n.get("labels", []), "properties": n})
                 except Exception:
                     pass
 
         # Wider subgraph: top 15 UUIDs, depth 3
-        all_uuids = list(seen_uuids | doc_entity_uuids)
+        seeds = [node["properties"]["uuid"] for node in graph_nodes[:15]]
         subgraph = {}
-        if all_uuids:
+        if seeds:
             try:
-                sg_key = f"{_REQUEST_GENERATION.get()}:sg:{hashlib.md5(':'.join(sorted(all_uuids[:15])).encode()).hexdigest()}"
+                sg_key = f"{_REQUEST_GENERATION.get()}:sg:{hashlib.md5(':'.join(sorted(seeds)).encode()).hexdigest()}"
                 cached = await cache_get(graph_cache, sg_key)
                 if cached is not None:
                     subgraph = cached
                 else:
-                    subgraph = await graph_store.get_subgraph(all_uuids[:15], depth=3)
+                    subgraph = await graph_store.get_subgraph(seeds, depth=3)
                     await cache_set(graph_cache, sg_key, subgraph)
             except Exception as e:
                 logger.warning(f"Subgraph traversal failed: {e}")
@@ -1051,7 +1048,7 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         if any(s in q_lower for s in org_signals):
             types.extend(["Organization"])
 
-        is_broad = any(w in q_lower for w in ["all", "every", "everything", "comprehensive", "complete"])
+        is_broad = re.search(r"\b(?:all|every|everything|comprehensive|complete)\b", q_lower)
         if is_broad and len(set(types)) < 3:
             types.extend(["FinancialItem", "InsurancePolicy", "Contract", "MedicalResult"])
 
@@ -1136,10 +1133,11 @@ Respond in JSON: {{"draft_answer": "...", "confidence": 0.8, "follow_up_queries"
                     graph_nodes.append(r)
 
         subgraph = {}
-        if seen_uuids:
+        if graph_nodes:
             try:
                 # Deeper traversal: 15 seeds, depth 3
-                subgraph = await graph_store.get_subgraph(list(seen_uuids)[:15], depth=3)
+                seeds = [node["properties"]["uuid"] for node in graph_nodes[:15]]
+                subgraph = await graph_store.get_subgraph(seeds, depth=3)
             except Exception as e:
                 logger.warning(f"Graph expansion failed: {e}")
 
@@ -1860,15 +1858,14 @@ TEMPORAL AWARENESS — CRITICAL:
         }
 
     def _requires_latest_check(self, question: str) -> bool:
-        sensitive_terms = (
+        sensitive_terms = {
             "insurance", "policy", "coverage", "premium", "deductible",
             "medical", "health", "doctor", "diagnosis", "medication", "prescription",
             "tax", "irs", "return", "w2", "1099", "mortgage", "loan", "balance",
             "finance", "financial", "bank", "account", "contract", "legal", "lease",
             "rating", "disability", "va",
-        )
-        q = question.lower()
-        return any(term in q for term in sensitive_terms)
+        }
+        return not sensitive_terms.isdisjoint(re.findall(r"\w+", question.lower()))
 
     def _latest_check_query(self, question: str) -> str:
         return f"{question} latest current final most recent updated revised declaration statement policy"
@@ -2006,8 +2003,8 @@ TEMPORAL AWARENESS — CRITICAL:
         return 0.0
 
     def _looks_superseded(self, content: str) -> bool:
-        terms = ("superseded", "replaced by", "cancelled", "canceled", "expired", "void", "prior version")
-        return any(term in content for term in terms)
+        return bool(re.search(r"\b(?:superseded|replaced\s+by|cancelled|canceled|expired|void|prior\s+version)\b",
+                              content, re.IGNORECASE))
 
     async def _extract_entities_from_query(self, question: str) -> list[str]:
         try:

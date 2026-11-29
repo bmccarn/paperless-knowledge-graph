@@ -2,26 +2,27 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from app.answer_finalization import parse_date, current_state
 from typing import Any
 
 
 DOMAIN_TERMS: dict[str, tuple[str, ...]] = {
-    "insurance": ("insurance", "policy", "coverage", "premium", "deductible", "carrier", "declaration"),
-    "tax": ("tax", "irs", "return", "w-2", "w2", "1099", "k-1", "schedule"),
-    "mortgage": ("mortgage", "loan", "escrow", "servicer", "statement", "home loan"),
-    "medical": ("medical", "doctor", "diagnosis", "medication", "lab", "provider", "prescription", "health"),
-    "vehicle": ("vehicle", "auto", "car", "truck", "vin", "registration", "title"),
-    "legal": ("contract", "legal", "lease", "agreement", "settlement"),
-    "financial": ("bank", "account", "balance", "statement", "finance", "financial", "invoice"),
-    "military": ("military", "va", "veteran", "disability", "rating", "orders", "dd-214", "service"),
-    "property": ("property", "deed", "home", "house", "address", "utility"),
+    "insurance": ("insurance", "policy", "policies", "coverage", "premium", "premiums", "deductible", "deductibles", "carrier", "carriers", "declaration", "declarations"),
+    "tax": ("tax", "taxes", "irs", "return", "returns", "w-2", "w-2s", "w2", "w2s", "1099", "1099s", "k-1", "k-1s", "schedule", "schedules"),
+    "mortgage": ("mortgage", "mortgages", "loan", "loans", "escrow", "servicer", "servicers", "statement", "statements", "home loan", "home loans"),
+    "medical": ("medical", "doctor", "doctors", "diagnosis", "diagnoses", "medication", "medications", "lab", "labs", "provider", "providers", "prescription", "prescriptions", "health"),
+    "vehicle": ("vehicle", "vehicles", "auto", "car", "cars", "truck", "trucks", "vin", "vins", "registration", "registrations", "title", "titles"),
+    "legal": ("contract", "contracts", "legal", "lease", "leases", "agreement", "agreements", "settlement", "settlements"),
+    "financial": ("bank", "banks", "account", "accounts", "balance", "balances", "statement", "statements", "finance", "financial", "invoice", "invoices"),
+    "military": ("military", "va", "veteran", "veterans", "disability", "disabilities", "rating", "ratings", "orders", "dd-214", "service"),
+    "property": ("property", "properties", "deed", "deeds", "home", "homes", "house", "houses", "address", "addresses", "utility", "utilities"),
 }
 
 CURRENT_TERMS = (
     "current", "latest", "most recent", "active", "now", "today", "final", "updated", "newest",
-    "what do i have", "what is my", "coverage", "balance", "premium", "status",
+    "what do i have", "what is my", "coverage", "balance", "balances", "premium", "premiums", "status",
 )
 
 TIMELINE_TERMS = (
@@ -39,10 +40,14 @@ def normalize_mode(mode: str | None) -> str:
     return mode if mode in {"quick", "deep", "timeline", "strict"} else "deep"
 
 
+def _has_term(text: str, term: str) -> bool:
+    return re.search(rf"\b{re.escape(term)}\b", text) is not None
+
+
 def classify_domain(question: str) -> str:
     q = question.lower()
     matches = [
-        (domain, sum(1 for term in terms if term in q))
+        (domain, sum(1 for term in terms if _has_term(q, term)))
         for domain, terms in DOMAIN_TERMS.items()
     ]
     matches = [(domain, score) for domain, score in matches if score > 0]
@@ -58,13 +63,13 @@ def classify_domain(question: str) -> str:
 
 def classify_intent(question: str, mode: str) -> str:
     q = question.lower()
-    if mode == "timeline" or any(term in q for term in TIMELINE_TERMS):
+    if mode == "timeline" or any(_has_term(q, term) for term in TIMELINE_TERMS):
         return "timeline"
-    if any(term in q for term in CURRENT_TERMS):
+    if any(_has_term(q, term) for term in CURRENT_TERMS):
         return "current_state"
-    if any(term in q for term in ("compare", "difference", "versus", " vs ", "between")):
+    if any(_has_term(q, term) for term in ("compare", "difference", "differences", "versus", "vs", "between")):
         return "compare"
-    if any(term in q for term in ("all", "list", "inventory", "documents", "referenced")):
+    if any(_has_term(q, term) for term in ("all", "list", "inventory", "documents", "referenced")):
         return "broad_inventory"
     return "lookup"
 
@@ -73,7 +78,7 @@ def requires_current_check(question: str, domain: str, intent: str) -> bool:
     q = question.lower()
     if intent in {"current_state", "timeline"}:
         return True
-    if any(term in q for term in CURRENT_TERMS):
+    if any(_has_term(q, term) for term in CURRENT_TERMS):
         return True
     return domain in {"insurance", "tax", "mortgage", "medical", "vehicle", "legal", "financial", "military"}
 
@@ -128,7 +133,7 @@ def heuristic_plan(question: str, mode: str) -> dict[str, Any]:
 
 def merge_agent_plan(question: str, mode: str, agent_plan: dict[str, Any] | None) -> dict[str, Any]:
     plan = heuristic_plan(question, mode)
-    if not isinstance(agent_plan, dict):
+    if not isinstance(agent_plan, dict) or not agent_plan:
         return plan
 
     for key in ("intent", "domain", "reasoning"):

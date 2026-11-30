@@ -391,5 +391,19 @@ export function familyLabel(families: number, names: readonly (readonly [string,
   return shown.length > 1 ? `${name} +${shown.length - 1}` : name;
 }
 
+/**
+ * An entity's relationships that the map draws: each one whose neighbor shares a drawn pair with the entity and whose
+ * family the pair shows. The map filters merged pairs, so its pairs decide, not the relationship's own records.
+ */
+export function drawnRelationships<T extends { family: string; neighbor: { id: string } }>(rows: T[], node: number, map: Pick<OverviewMap, "nodes" | "links">): T[] {
+  const shown = new Map<string, number>();
+  for (const { source, target, families } of map.links)
+    if (source === node || target === node) shown.set(map.nodes[source === node ? target : source].id, families);
+  return rows.filter(row => {
+    const bit = OVERVIEW_FAMILIES.indexOf(row.family);
+    return ((shown.get(row.neighbor.id) ?? 0) & (1 << (bit < 0 ? OVERVIEW_FAMILIES.length - 1 : bit))) !== 0;
+  });
+}
+
 /** "Person, organization, financial item": the three most common kinds of a group, in words. */
 export const mainKinds = (kinds: KindCount[], words: (label: string) => string) => kinds.slice(0, 3).map(kind => words(kind.label)).join(", ");

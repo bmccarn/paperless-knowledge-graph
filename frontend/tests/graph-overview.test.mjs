@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrangeOverview, BRIDGES, bridgeLinks, familyLabel, GROUP_MIN, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks } from "../.test-build/graph-overview.js";
+import { arrangeOverview, BRIDGES, bridgeLinks, drawnRelationships, familyLabel, GROUP_MIN, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks } from "../.test-build/graph-overview.js";
 import { FAMILIES } from "../.test-build/graph-layout.js";
 
 const ALL = ["parties", "money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"];
@@ -168,4 +168,15 @@ test("a pair is labelled by its first family, with a count of the others", () =>
   assert.equal(familyLabel(1 << 1, FAMILIES), "Money and accounts");
   assert.equal(familyLabel((1 << 0) | (1 << 2) | (1 << 9), FAMILIES), "Parties and roles +2");
   assert.equal(familyLabel(0, FAMILIES), "");
+});
+
+test("the inspector lists the relationships behind the drawn lines: the pair decides, by its shown families", () => {
+  const nodes = ["a", "b", "c", "owner"].map(id => ({ id }));
+  // a-b is drawn for parties and money (a filter hid its coverage); a-c is not drawn; a-owner never is.
+  const map = { nodes, links: [{ source: 0, target: 1, weight: 2, support: 1, families: 0b11 }] };
+  const row = (family, neighbor, key) => ({ key, family, neighbor: { id: neighbor } });
+  const rows = [row("parties", "b", "1"), row("money", "b", "2"), row("coverage", "b", "3"), row("parties", "c", "4"), row("parties", "owner", "5")];
+  assert.deepEqual(drawnRelationships(rows, 0, map).map(link => link.key), ["1", "2"], "two relationships between the same entities, both listed");
+  assert.deepEqual(drawnRelationships(rows, 1, map), [], "seen from b, a's rows name a, not b");
+  assert.deepEqual(drawnRelationships([row("unmapped", "b", "6")], 0, { nodes, links: [{ ...map.links[0], families: 1 << 9 }] }).map(link => link.key), ["6"], "an unknown family counts as other");
 });

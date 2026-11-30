@@ -13,10 +13,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { getGraphNodeSummary, getGraphOverview } from "@/lib/api";
 import { kindColor, nodeKind, nodeLabelText, NODE_LABELS, type Kind } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
-import { defaultFilters, filterLinks, filterUrl, parseFilters, type GraphFilters } from "@/lib/graph-filters";
+import { defaultFilters, filterUrl, parseFilters, type GraphFilters } from "@/lib/graph-filters";
 import { plural, rankLinks } from "@/lib/graph-inspector";
 import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
-import { bridgeLinks, mainKinds, overviewLinks, readOverview, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { bridgeLinks, drawnRelationships, mainKinds, overviewLinks, readOverview, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -222,15 +222,15 @@ function GroupPanel({ map, group, onClose, onSelectNode, onOpen }: {
   );
 }
 
-function EntityPanel({ map, node, links, filters, onClose, onSelectGroup, onOpen, onSelectLink }: {
-  map: OverviewMap; node: number; links: ReturnType<typeof useSummary>; filters: GraphFilters; onClose: () => void; onSelectGroup: (group: number) => void;
+function EntityPanel({ map, node, links, onClose, onSelectGroup, onOpen, onSelectLink }: {
+  map: OverviewMap; node: number; links: ReturnType<typeof useSummary>; onClose: () => void; onSelectGroup: (group: number) => void;
   onOpen: (node: number, view: GraphView) => void; onSelectLink: (key: string) => void;
 }) {
   const entity = map.nodes[node];
   const group = map.groupOf[node];
   const [all, setAll] = useState(false);
-  // The links the map draws under the same filters: never the owner's.
-  const rows = links.summary ? rankLinks(links.summary, filterLinks(drawableLinks(links.summary), links.summary.documents, filters, undefined, "overview")) : [];
+  // The relationships behind the lines the map draws under the current filters; never the owner's.
+  const rows = links.summary ? rankLinks(links.summary, drawnRelationships(drawableLinks(links.summary), node, map)) : [];
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: entity">
       <KindShape label={entity.label} className="label-13 text-fg-muted" />
@@ -473,7 +473,7 @@ export function OverviewPage() {
     const inspector = selectedGroup >= 0
       ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
       : selectedNode >= 0
-        ? <EntityPanel map={map} node={selectedNode} links={links} filters={filters} onClose={() => navigate({ selection: null })} onOpen={open}
+        ? <EntityPanel map={map} node={selectedNode} links={links} onClose={() => navigate({ selection: null })} onOpen={open}
             onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} />
         : selectedLink
           ? <LinkInspector summary={links.summary!} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />

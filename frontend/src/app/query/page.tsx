@@ -178,6 +178,19 @@ interface Conversation {
   messages?: Message[];
 }
 
+// Unsent composer text by conversation ID, in this tab only. The key "" is the unsaved new conversation.
+const DRAFTS = "ask-drafts";
+function readDrafts(): Record<string, string> {
+  try { return JSON.parse(sessionStorage.getItem(DRAFTS) || "{}"); } catch { return {}; }
+}
+/** Saves or, for empty text, removes a draft; with `onlyIf`, only while the stored draft still equals it. */
+function writeDraft(id: string, text: string, onlyIf?: string) {
+  const drafts = readDrafts();
+  if (onlyIf !== undefined && drafts[id] !== onlyIf) return;
+  if (text) drafts[id] = text; else delete drafts[id];
+  try { sessionStorage.setItem(DRAFTS, JSON.stringify(drafts)); } catch { /* storage unavailable: the text stays on screen */ }
+}
+
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
@@ -268,7 +281,8 @@ function QueryContent() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [input, setInput] = useState(initialQuery);
+  // The page renders only in the browser (useSearchParams under Suspense), so tab storage is readable on the first render.
+  const [input, setInput] = useState(() => selectedConversation ? "" : initialDraft || readDrafts()[""] || "");
   const [loading, setLoading] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showHistoryDesktop, setShowHistoryDesktop] = useState(true);
@@ -346,25 +360,32 @@ function QueryContent() {
     return () => clearInterval(timer);
   }, [loading]);
 
-  const handleNewConversation = () => {
+  const updateInput = (text: string) => {
+    setInput(text);
+    writeDraft(activeConversation.current ?? "", text);
+  };
+
+  const showNewConversation = (draft: string) => {
     invalidateView();
     activeConversation.current = null;
     setActiveConvId(null);
     setMessages([]);
-    setInput("");
+    updateInput(draft);
     setFollowUpSuggestions([]);
     setShowHistory(false);
     textareaRef.current?.focus();
   };
+  const handleNewConversation = () => showNewConversation("");
 
   const handleSubmit = async (question?: string, mode: QueryMode = queryMode) => {
-    const q = question || input.trim();
+    // Composer text stays, and stays saved, until the server accepts it.
+    const text = input;
+    const q = question || text.trim();
     if (!q || busy.current) return;
     const version = ++viewVersion.current;
     const isCurrent = () => version === viewVersion.current;
     busy.current = true;
     setLoading(true);
-    setInput("");
     clearStream();
     setFollowUpSuggestions([]);
 
@@ -373,9 +394,12 @@ function QueryContent() {
       try {
         const conv = await createConversation();
         if (!isCurrent()) return;
-        convId = conv.id;
+        convId = conv.id as string;
         activeConversation.current = convId;
         setActiveConvId(convId);
+        // The new conversation's composer text now belongs to the saved conversation.
+        writeDraft(convId, readDrafts()[""] ?? "");
+        writeDraft("", "");
       } catch (e) {
         console.error("Failed to create conversation:", e);
       }
@@ -385,7 +409,6 @@ function QueryContent() {
     const userMsg: Message = { role: "user", content: q, timestamp: Date.now() };
     const newMessages = [...messages, userMsg];
     setMessages(newMessages);
-    setLoading(true);
 
     const startTime = Date.now();
     let completed = false;
@@ -397,7 +420,15 @@ function QueryContent() {
     const snapshot = (): Message => ({ ...acc, timestamp: Date.now(), queryTime: Date.now() - startTime });
 
     try {
-      for await (const event of postQueryStream(q, convId || undefined, selectedModel || undefined, mode)) {
+      // Without a saved conversation the question is not sent; the failure below offers Retry.
+      if (!convId) throw new Error("The conversation could not be saved");
+      const submitted = convId;
+      const accepted = () => {
+        if (question) return;
+        writeDraft(submitted, "", text);
+        if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
+      };
+      for await (const event of postQueryStream(q, convId, selectedModel || undefined, mode, accepted)) {
         if (!isCurrent()) return;
         switch (event.type) {
           case "status":
@@ -489,6 +520,7 @@ function QueryContent() {
         url.searchParams.delete("draft");
         window.history.replaceState(null, "", url);
         setInput(draft);
+        writeDraft("", draft);
         textareaRef.current?.focus();
         return;
       }
@@ -515,6 +547,8 @@ function QueryContent() {
     activeConversation.current = conv.id;
     setActiveConvId(conv.id);
     setMessages([]);
+    // Shown before the request, so a failed open keeps the draft.
+    setInput(readDrafts()[conv.id] ?? "");
     busy.current = true;
     setLoading(true);
     setStatusMessage("Loading conversation...");
@@ -554,7 +588,8 @@ function QueryContent() {
 
   const handleDeleteConversation = async (id: string) => {
     await deleteConversation(id);
-    if (activeConversation.current === id) handleNewConversation();
+    writeDraft(id, "");
+    if (activeConversation.current === id) showNewConversation(readDrafts()[""] ?? "");
     await loadConversations();
   };
 
@@ -653,8 +688,9 @@ function QueryContent() {
               <div className="py-8 md:py-12 space-y-6">
                 <p className="page-title">Ask a question about your documents.</p>
                 <div className="flex flex-col items-start gap-2">
+                  {/* Calling updateInput here makes the React Compiler lint flag handleSubmit's Date.now() calls as render-time. */}
                   {["What are my current insurance policies?", "What tax documents do I have for this year?", "Show home-related documents by date."].map(question =>
-                    <Button key={question} variant="outline" className="h-auto min-h-11 whitespace-normal text-left justify-start" onClick={() => { setInput(question); textareaRef.current?.focus(); }}>{question}</Button>)}
+                    <Button key={question} variant="outline" className="h-auto min-h-11 whitespace-normal text-left justify-start" onClick={() => { setInput(question); writeDraft(activeConversation.current ?? "", question); textareaRef.current?.focus(); }}>{question}</Button>)}
                 </div>
               </div>
             )}
@@ -760,7 +796,7 @@ function QueryContent() {
                 ref={textareaRef}
                 id="question"
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => updateInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder="Ask a question..."
                 disabled={loading}

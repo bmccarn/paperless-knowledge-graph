@@ -242,3 +242,188 @@ test("on a phone the model selector shares the composer row, so the composer is 
   for (const phone of ["390", "390-long"])
     assert.ok(heights[phone].height <= heights[1440].height + heights[1440].line, JSON.stringify(heights));
 });
+
+async function draftPage(t, context) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  const composer = page.getByRole("textbox", { name: "Ask a question", exact: true });
+  // The composer is disabled while a conversation loads or a question is sent.
+  const ready = () => page.waitForFunction(() => document.getElementById("question") && !document.getElementById("question").disabled);
+  const open = async title => { await page.locator("aside, main").getByRole("button", { name: title, exact: true }).first().click(); await ready(); };
+  return { page, composer, ready, open };
+}
+async function savedConversations(context, ...titles) {
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const ids = [];
+  for (const title of titles) ids.push((await (await context.request.post(`${base}/api/conversations`, { data: { title } })).json()).id);
+  return ids;
+}
+function writes(context) {
+  const seen = [];
+  context.on("request", request => { if (request.method() !== "GET") seen.push(`${request.method()} ${new URL(request.url()).pathname}`); });
+  return seen;
+}
+
+test("unsent drafts stay with their conversation in this tab across switching, navigation, refresh and delete", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await savedConversations(context, "Draft A", "Draft B");
+  const sent = writes(context);
+  const { page, composer, ready, open } = await draftPage(t, context);
+  const drafts = { fresh: "New conversation draft\nsecond line\n\n  indented", A: "Draft for A\nline two", B: "Draft for B\n\nline three" };
+  await page.goto(`${base}/query`);
+  await ready();
+  await composer.fill(drafts.fresh);
+  await open("Draft A");
+  assert.equal(await composer.inputValue(), "", "A conversation without a draft opens empty");
+  await composer.fill(drafts.A);
+  await open("Draft B");
+  await composer.fill(drafts.B);
+  await open("Draft A");
+  assert.equal(await composer.inputValue(), drafts.A);
+  await page.getByRole("link", { name: "Documents", exact: true }).first().click();
+  await page.waitForURL("**/documents");
+  await page.getByRole("link", { name: "Ask", exact: true }).first().click();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), drafts.fresh, "The first render of plain Ask restores the new-conversation draft");
+  await page.reload();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), drafts.fresh, "Refresh restores the new-conversation draft");
+  await open("Draft B");
+  assert.equal(await composer.inputValue(), drafts.B);
+  await page.reload();
+  await open("Draft A");
+  assert.equal(await composer.inputValue(), drafts.A);
+
+  // A failed open still shows the draft, and the next open restores it.
+  let failures = 1;
+  await page.route("**/api/conversations/*", route => failures-- > 0 && route.request().method() === "GET" ? route.fulfill({ status: 503, json: {} }) : route.fallback());
+  await open("Draft B");
+  assert.equal(await composer.inputValue(), drafts.B, "A failed open keeps the draft");
+  await open("Draft A");
+  await open("Draft B");
+  assert.equal(await composer.inputValue(), drafts.B);
+
+  await page.getByRole("button", { name: "New conversation", exact: true }).first().click();
+  assert.equal(await composer.inputValue(), "", "New conversation starts a fresh composer");
+  await page.reload();
+  await ready();
+  assert.equal(await composer.inputValue(), "");
+  await open("Draft B");
+  assert.equal(await composer.inputValue(), drafts.B, "New conversation keeps saved conversations' drafts");
+
+  assert.deepEqual(sent, [], "Typing and switching sent nothing to the server");
+  await page.getByRole("button", { name: "Delete Draft A", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete conversation", exact: true }).click();
+  await page.getByRole("alertdialog").waitFor({ state: "hidden" });
+  const stored = await page.evaluate(() => JSON.stringify(sessionStorage));
+  assert.ok(!stored.includes("Draft for A"), "Deleting a conversation removes its draft");
+  assert.ok(stored.includes("Draft for B"));
+  if (artifacts) await page.screenshot({ path: `${artifacts}/tab-drafts.png` });
+});
+
+test("another tab and another browser context open a saved conversation with an empty draft", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  const [id] = await savedConversations(context, "Shared conversation");
+  const sent = writes(context);
+  const first = await draftPage(t, context);
+  await first.page.goto(`${base}/query?conversation=${id}`);
+  await first.ready();
+  await first.composer.fill("First tab draft\nkept here");
+  // The app opens no saved conversation in a new tab, so a new tab gets the link directly.
+  const second = await draftPage(t, context);
+  await second.page.goto(`${base}/query?conversation=${id}`);
+  await second.composer.waitFor();
+  assert.equal(await second.composer.inputValue(), "", "The first render of the second tab has no copied draft");
+  await second.ready();
+  assert.equal(await second.composer.inputValue(), "");
+  await second.composer.fill("Second tab draft");
+  await first.page.goto(`${base}/query?conversation=${id}`);
+  await first.ready();
+  assert.equal(await first.composer.inputValue(), "First tab draft\nkept here", "Explicitly opening the conversation restores this tab's draft");
+  await second.page.reload();
+  await second.open("Shared conversation");
+  assert.equal(await second.composer.inputValue(), "Second tab draft");
+
+  const other = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => other.close());
+  const third = await draftPage(t, other);
+  await third.page.goto(`${base}/query?conversation=${id}`);
+  await third.ready();
+  assert.equal(await third.composer.inputValue(), "");
+  await third.composer.fill("Independent draft");
+  await third.open("Shared conversation");
+  assert.equal(await third.composer.inputValue(), "Independent draft");
+  assert.deepEqual(sent, [], "No draft reached the server");
+});
+
+test("a rejected Send keeps its draft and an accepted Send clears only that draft", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await savedConversations(context);
+  let streams = 0;
+  context.on("request", request => { if (request.method() === "POST" && new URL(request.url()).pathname === "/api/query/stream") streams++; });
+  const { page, composer, ready } = await draftPage(t, context);
+  const send = () => page.getByRole("button", { name: "Send question", exact: true }).click();
+  await page.goto(`${base}/query`);
+  await ready();
+  const question = "Rejected question\nwith two lines";
+
+  await page.route("**/api/conversations", route => route.request().method() === "POST" ? route.fulfill({ status: 500, json: {} }) : route.fallback());
+  await composer.fill(question);
+  await send();
+  await ready();
+  assert.equal(await composer.inputValue(), question, "A failed conversation creation keeps the text");
+  assert.equal(streams, 0, "A failed conversation creation sends no question");
+  await page.unroute("**/api/conversations");
+
+  let reject = true;
+  await page.route("**/api/query/stream", route => reject
+    ? route.fulfill({ status: 503, json: { detail: "busy" } })
+    : route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ type: "complete", answer: "Synthetic accepted answer", sources: [], follow_up_suggestions: ["Synthetic follow-up?"] })}\n\n` }));
+  await send();
+  await page.getByText("The answer failed. Your question was not answered.").waitFor();
+  await ready();
+  assert.equal(await composer.inputValue(), question, "A rejected Send keeps the text");
+  await page.reload();
+  await ready();
+  assert.equal(await composer.inputValue(), "", "Plain Ask is the new conversation after refresh");
+
+  reject = false;
+  await composer.fill(question);
+  await send();
+  await page.getByText("Synthetic accepted answer").waitFor();
+  await ready();
+  assert.equal(await composer.inputValue(), "", "Acceptance clears the submitted draft");
+  await composer.fill("Unrelated text\nstill typing");
+  await page.getByRole("button", { name: "Synthetic follow-up?", exact: true }).click();
+  await page.getByText("Synthetic accepted answer").nth(1).waitFor();
+  await ready();
+  assert.equal(await composer.inputValue(), "Unrelated text\nstill typing", "A suggestion keeps unrelated composer text");
+  await page.reload();
+  await ready();
+  // The rejected Send's conversation keeps its draft; the accepted one keeps only the unrelated text.
+  const drafts = await page.evaluate(() => Object.values(JSON.parse(sessionStorage.getItem("ask-drafts"))));
+  assert.deepEqual(drafts.sort(), [question, "Unrelated text\nstill typing"].sort());
+});
+
+test("a draft link fills the composer once and a returning draft never sends", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await savedConversations(context);
+  const sent = writes(context);
+  const { page, composer, ready } = await draftPage(t, context);
+  await page.goto(`${base}/query?draft=${encodeURIComponent("Linked draft question")}`);
+  await ready();
+  assert.equal(await composer.inputValue(), "Linked draft question");
+  assert.equal(new URL(page.url()).searchParams.has("draft"), false);
+  await composer.press("End");
+  await composer.press("Shift+Enter");
+  await composer.pressSequentially("more");
+  await page.reload();
+  await ready();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await composer.inputValue(), "Linked draft question\nmore");
+  assert.deepEqual(sent, [], "A draft link and a returning draft send nothing");
+});

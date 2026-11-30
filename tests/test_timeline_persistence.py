@@ -25,8 +25,8 @@ class TimelineHTTPTests(unittest.IsolatedAsyncioTestCase):
             pack('The service request was dated January 3, 2024.'),mode='timeline')
         payload={**persistence.final_payload(),**result,'mode':'timeline'}
         with patch('tests.test_query_persistence.final_payload',return_value=payload):
-            ordinary=await self.client.post('/query',json={'question':'History?','conversation_id':'ordinary','mode':'timeline'})
-            stream=await self.client.post('/query/stream',json={'question':'History?','conversation_id':'stream','mode':'timeline'})
+            ordinary=await self.client.post('/query',json={'question':'History?','conversation_id': str(uuid.uuid4()),'mode':'timeline'})
+            stream=await self.client.post('/query/stream',json={'question':'History?','conversation_id': str(uuid.uuid4()),'mode':'timeline'})
         terminal=next(json.loads(line[6:]) for line in stream.text.splitlines()
                       if line.startswith('data: ') and json.loads(line[6:]).get('type')=='complete')
         self.assertEqual(ordinary.json()['timeline_events'],terminal['timeline_events'])

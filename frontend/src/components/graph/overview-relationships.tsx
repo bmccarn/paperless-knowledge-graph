@@ -59,7 +59,9 @@ function Paging({ state, noun }: { state: ReturnType<typeof useRelationshipPages
     {error && (
       <Alert variant="destructive" className="mt-3">
         <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-          {relationships.length ? `More ${noun} did not load.` : `The ${noun} did not load.`} {error}
+          {relationships.length && total !== null
+            ? `More ${noun} did not load: ${relationships.length.toLocaleString("en-US")} loaded, ${(total - relationships.length).toLocaleString("en-US")} remaining.`
+            : `The ${noun} did not load.`} {error}
           <Button size="xs" variant="outline" onClick={retry}>Retry</Button>
         </AlertDescription>
       </Alert>
@@ -87,7 +89,7 @@ export function EntityRelationships({ entity, params, onSelectPair }: {
   return (
     <section aria-label="Relationships" className="mt-6">
       <h3 className="mb-2 label-13 font-semibold text-fg">
-        Relationships{state.total !== null && !state.error && <> <span className="ml-1 font-normal tabular-nums text-fg-muted">{state.total.toLocaleString("en-US")}</span></>}
+        Relationships{state.total !== null && <> <span className="ml-1 font-normal tabular-nums text-fg-muted">{state.total.toLocaleString("en-US")}</span></>}
       </h3>
       {!state.loading && !state.error && state.total === 0 && <p className="label-13 text-fg-muted">No relationship matches the filters.</p>}
       <ul aria-label="Relationships by neighbor">
@@ -151,7 +153,7 @@ export function PairPanel({ a, b, params, onClose, onSelectNode }: {
             <button type="button" className="text-left underline-offset-4 hover:underline" onClick={() => onSelectNode(id)}>{name(id)}</button>
           </span>))}
       </h2>
-      {state.total !== null && !state.error && (
+      {state.total !== null && (
         <p className="mt-2 copy-14 tabular-nums text-fg-muted">
           {state.total ? `${state.total.toLocaleString("en-US")} ${state.total === 1 ? "relationship matches" : "relationships match"} the filters. Each type and direction counts once, however many documents support it.`
             : "No relationship between them matches the filters."}

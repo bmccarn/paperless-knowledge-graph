@@ -305,6 +305,17 @@ try {
   denied = false;
   await relationships.getByRole('button', { name: 'Retry' }).click();
   await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  // A later page that fails keeps the loaded rows and the outstanding count; Retry loads the same page once.
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).waitFor();
+  denied = true;
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).click();
+  await relationships.getByText('More relationships did not load: 2 loaded, 5 remaining.', { exact: false }).waitFor();
+  await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 2);
+  denied = false;
+  await relationships.getByRole('button', { name: 'Retry' }).click();
+  await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).waitFor();
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 4);
   for (const pattern of ['**/api/graph/overview', '**/api/graph/relationships?*', '**/api/graph/link?*']) await page.unroute(pattern);
 
   // Timings on large synthetic archives, reported for the thresholds (worker 1.5 s, 30 fps, response 1.5 MB).

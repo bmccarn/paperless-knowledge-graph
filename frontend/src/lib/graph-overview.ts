@@ -368,5 +368,28 @@ export function bridgeLinks(links: OverviewLink[], groupOf: Int32Array, selected
   return [...shown].sort((p, q) => p - q);
 }
 
+/** A selection on the map: a group, an entity, or the pair of entities of a selected link. */
+export type OverviewSelection = { group: number } | { node: number } | { pair: [number, number] };
+
+/** The links a selection relates to, as indexes into `links`; the map fades every other line. Null without a selection. */
+export function relatedLinks(links: OverviewLink[], groupOf: Int32Array, selection: OverviewSelection | null): Set<number> | null {
+  if (!selection) return null;
+  const related = new Set<number>();
+  links.forEach(({ source, target }, index) => {
+    if ("group" in selection ? groupOf[source] === selection.group || groupOf[target] === selection.group
+      : "node" in selection ? source === selection.node || target === selection.node
+        : (source === selection.pair[0] && target === selection.pair[1]) || (source === selection.pair[1] && target === selection.pair[0])) related.add(index);
+  });
+  return related;
+}
+
+/** A merged pair's label on the map: its first family's name, and "+N" for its other families. */
+export function familyLabel(families: number, names: readonly (readonly [string, string])[]): string {
+  const shown = OVERVIEW_FAMILIES.filter((_, bit) => families & (1 << bit));
+  if (!shown.length) return "";
+  const name = names.find(([key]) => key === shown[0])?.[1] ?? shown[0];
+  return shown.length > 1 ? `${name} +${shown.length - 1}` : name;
+}
+
 /** "Person, organization, financial item": the three most common kinds of a group, in words. */
 export const mainKinds = (kinds: KindCount[], words: (label: string) => string) => kinds.slice(0, 3).map(kind => words(kind.label)).join(", ");

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrangeOverview, BRIDGES, bridgeLinks, GROUP_MIN, nameBox, overviewLinks, packCircles, propagateLabels } from "../.test-build/graph-overview.js";
+import { arrangeOverview, BRIDGES, bridgeLinks, familyLabel, GROUP_MIN, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks } from "../.test-build/graph-overview.js";
+import { FAMILIES } from "../.test-build/graph-layout.js";
 
 const ALL = ["parties", "money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"];
 const filters = (change = {}) => ({ families: ALL, support: "all", minDocs: 1, ...change });
@@ -149,4 +150,21 @@ test("map zoom draws the strongest links between groups, and every link of a sel
   assert.deepEqual(bridgeLinks(links, groupOf, 0, 0), [1, 2, 3, 6], "a selected group shows all of its links to other groups and the band");
   assert.deepEqual(bridgeLinks(links, groupOf, 3, 1), [2, 5]);
   assert.equal(BRIDGES, 16);
+});
+
+test("a selection relates the links of its group, its entity or its pair; nothing fades without one", () => {
+  const groupOf = Int32Array.from([0, 0, 1, 1, -1]);
+  const link = (source, target) => ({ source, target, weight: 1, support: 0, families: 1 });
+  const links = [link(0, 1), link(1, 2), link(2, 3), link(3, 4), link(0, 3)];
+  assert.equal(relatedLinks(links, groupOf, null), null);
+  assert.deepEqual([...relatedLinks(links, groupOf, { group: 0 })], [0, 1, 4], "inside the group and out of it");
+  assert.deepEqual([...relatedLinks(links, groupOf, { node: 3 })], [2, 3, 4]);
+  assert.deepEqual([...relatedLinks(links, groupOf, { pair: [3, 0] })], [4], "a pair in either order");
+  assert.deepEqual([...relatedLinks(links, groupOf, { node: 9 })], [], "an entity without links relates none");
+});
+
+test("a pair is labelled by its first family, with a count of the others", () => {
+  assert.equal(familyLabel(1 << 1, FAMILIES), "Money and accounts");
+  assert.equal(familyLabel((1 << 0) | (1 << 2) | (1 << 9), FAMILIES), "Parties and roles +2");
+  assert.equal(familyLabel(0, FAMILIES), "");
 });

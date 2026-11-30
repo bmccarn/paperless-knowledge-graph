@@ -10,15 +10,17 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getGraphOverview } from "@/lib/api";
+import { getGraphNodeSummary, getGraphOverview } from "@/lib/api";
 import { kindColor, nodeKind, nodeLabelText, NODE_LABELS, type Kind } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
 import { defaultFilters, filterUrl, parseFilters, type GraphFilters } from "@/lib/graph-filters";
-import { plural } from "@/lib/graph-inspector";
+import { plural, rankLinks } from "@/lib/graph-inspector";
+import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
 import { bridgeLinks, mainKinds, overviewLinks, readOverview, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
-import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, type GraphView } from "@/lib/graph-url-state";
+import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
+import { LinkInspector, LinkRow } from "./entity-inspector";
 import { filterChips, GraphFilterChips, GraphFiltersSheet } from "./graph-filters";
 import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
@@ -100,6 +102,24 @@ function useOverviewMap(filters: GraphFilters) {
     error: load?.attempt === attempt && load.error ? { step: "load" as const, message: load.error } : current?.error ? { step: "arrange" as const, message: current.error } : null,
     retry: () => setAttempt(value => value + 1),
   };
+}
+
+type Summary = { id: string; attempt: number; summary?: NodeSummary; error?: string };
+
+/** The selected entity's links and their documents, fetched on selection; the map holds merged pairs only. */
+function useSummary(id: string | null) {
+  const [attempt, setAttempt] = useState(0);
+  const [loaded, setLoaded] = useState<Summary | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    getGraphNodeSummary(id).then(
+      summary => { if (active) setLoaded({ id, attempt, summary }); },
+      error => { if (active) setLoaded({ id, attempt, error: errMsg(error, "Request failed.") }); });
+    return () => { active = false; };
+  }, [id, attempt]);
+  const current = id && loaded?.id === id && loaded.attempt === attempt ? loaded : null;
+  return { summary: current?.summary ?? null, error: current?.error ?? null, retry: () => setAttempt(value => value + 1) };
 }
 
 /** A group's kinds as one bar of kind colors; the text beside it names them, so color is never the only signal. */
@@ -202,11 +222,14 @@ function GroupPanel({ map, group, onClose, onSelectNode, onOpen }: {
   );
 }
 
-function EntityPanel({ map, node, onClose, onSelectGroup, onOpen }: {
-  map: OverviewMap; node: number; onClose: () => void; onSelectGroup: (group: number) => void; onOpen: (node: number, view: GraphView) => void;
+function EntityPanel({ map, node, links, onClose, onSelectGroup, onOpen, onSelectLink }: {
+  map: OverviewMap; node: number; links: ReturnType<typeof useSummary>; onClose: () => void; onSelectGroup: (group: number) => void;
+  onOpen: (node: number, view: GraphView) => void; onSelectLink: (key: string) => void;
 }) {
   const entity = map.nodes[node];
   const group = map.groupOf[node];
+  const [all, setAll] = useState(false);
+  const rows = links.summary ? rankLinks(links.summary, drawableLinks(links.summary)) : [];
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: entity">
       <KindShape label={entity.label} className="label-13 text-fg-muted" />
@@ -222,6 +245,28 @@ function EntityPanel({ map, node, onClose, onSelectGroup, onOpen }: {
         <Button onClick={() => onOpen(node, "focus")}>Open in Focus</Button>
         {exploreListed && <Button variant="outline" onClick={() => onOpen(node, "explore")}>Explore from here</Button>}
       </div>
+      <h3 className="mt-6 mb-2 label-13 font-semibold text-fg">Links</h3>
+      {links.error ? (
+        <Alert>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            The links of this entity did not load.
+            <Button size="xs" variant="outline" onClick={links.retry}>Retry</Button>
+          </AlertDescription>
+        </Alert>
+      ) : !links.summary ? (
+        <p role="status" className="flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading links</p>
+      ) : rows.length ? (
+        <>
+          <ul aria-label={`Links of ${nameOf(map, node)}`}>
+            {rows.slice(0, all ? undefined : TOP_ENTITIES).map(link => <LinkRow key={link.key} link={link} onSelectLink={onSelectLink} onFocusRow={() => {}} />)}
+          </ul>
+          {rows.length > TOP_ENTITIES && (
+            <Button variant="link" size="xs" className="mt-1 px-0" aria-expanded={all} onClick={() => setAll(value => !value)}>
+              {all ? "Show fewer" : `Show all ${rows.length}`}
+            </Button>
+          )}
+        </>
+      ) : <p className="label-13 text-fg-muted">No links to other entities.</p>}
     </div>
   );
 }
@@ -346,13 +391,31 @@ export function OverviewPage() {
   const index = useMemo(() => map ? new Map(map.nodes.map((node, at) => [node.id, at])) : null, [map]);
   const selectedGroup = map && state.selection?.startsWith("grp:") ? map.groups.findIndex(group => `grp:${group.id}` === state.selection) : -1;
   const selectedNodeAt = map && index && state.selection && !state.selection.startsWith("grp:") ? index.get(state.selection) ?? -1 : -1;
+  const drawnAt = (id: string) => {
+    const at = index?.get(id) ?? -1;
+    return map && at >= 0 && !Number.isNaN(map.positions[at * 2]) ? at : -1;
+  };
   const selectedNode = map && selectedNodeAt >= 0 && !Number.isNaN(map.positions[selectedNodeAt * 2]) ? selectedNodeAt : -1;
+  // A selected link: its inspector reads the summary of an end on the map; both ends on the map highlight the pair.
+  const linkKey = selectedNodeAt < 0 && state.selection && !state.selection.startsWith("grp:") ? parseLinkKey(state.selection) : null;
+  const linkEnds = linkKey ? [drawnAt(linkKey.source), drawnAt(linkKey.target)] : [-1, -1];
+  const linkFrom = linkKey ? (linkEnds[0] >= 0 ? linkKey.source : linkEnds[1] >= 0 ? linkKey.target : null) : null;
+  const links = useSummary(selectedNode >= 0 ? map!.nodes[selectedNode].id : linkFrom);
+  const selectedLink = linkFrom && links.summary?.focus.id === linkFrom ? links.summary.links.find(link => link.key === state.selection) ?? null : null;
+  const selectedPair: [number, number] | null = linkEnds[0] >= 0 && linkEnds[1] >= 0 ? [linkEnds[0], linkEnds[1]] : null;
   const selectGroup = useCallback((group: number | null) => {
     if (!map) return;
     navigate({ selection: group === null ? null : `grp:${map.groups[group].id}` });
   }, [map, navigate]);
   const selectNode = useCallback((node: number) => { if (map) navigate({ selection: map.nodes[node].id }); }, [map, navigate]);
   const open = useCallback((node: number, view: GraphView) => { if (map) navigate({ focus: map.nodes[node].id, view }); }, [map, navigate]);
+  // Following a link's end keeps the archive map open; an end the map does not draw (the owner, a filtered entity) opens in Focus.
+  const follow = (id: string) => {
+    const at = drawnAt(id);
+    if (at < 0) return navigate({ focus: id, view: "focus" });
+    navigate({ selection: id });
+    camera.current?.revealNode(at);
+  };
 
   const focusName = state.focus ? (index?.has(state.focus) ? nameOf(map!, index.get(state.focus)!) : state.focus) : null;
   const switcher = { views: SWITCHER_VIEWS, current: "overview" as const, focusName, onSwitch: (view: GraphView) => navigate({ view }) };
@@ -409,9 +472,11 @@ export function OverviewPage() {
     const inspector = selectedGroup >= 0
       ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
       : selectedNode >= 0
-        ? <EntityPanel map={map} node={selectedNode} onClose={() => navigate({ selection: null })} onOpen={open}
-            onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} />
-        : null;
+        ? <EntityPanel map={map} node={selectedNode} links={links} onClose={() => navigate({ selection: null })} onOpen={open}
+            onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} />
+        : selectedLink && links.summary
+          ? <LinkInspector summary={links.summary} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />
+          : null;
     body = (
       <div className="flex min-h-0 flex-1">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -419,6 +484,7 @@ export function OverviewPage() {
             {list
               ? <GroupTable map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} />
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
+                  selectedPair={selectedPair} cameraKey={`${params.toString()}|${response.version}`}
                   onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onReady={onReady}
                   detail={detail} onDetail={setDetail} />}
             <div className="absolute right-4 top-3 rounded-md border border-border-strong bg-surface pl-2.5 pr-1">

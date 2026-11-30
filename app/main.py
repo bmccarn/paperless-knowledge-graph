@@ -548,7 +548,7 @@ app.add_middleware(
 
 class QueryRequest(BaseModel):
     question: str
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[uuid.UUID] = None
     model: Optional[str] = None
     mode: str = "strict"
 
@@ -1032,13 +1032,24 @@ def _answer_metadata(payload: dict) -> dict:
 QUERY_FAILED = "The query failed. Please try again."
 
 
+async def _existing_conversation_id(req: QueryRequest) -> Optional[str]:
+    """Reject an unknown conversation before the query spends model calls."""
+    if req.conversation_id is None:
+        return None
+    conv_id = str(req.conversation_id)
+    if not await conversations.conversation_exists(conv_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv_id
+
+
 @app.post("/query")
 async def query(req: QueryRequest):
+    conv_id = await _existing_conversation_id(req)
     try:
         # Get conversation history if conversation_id provided
         conv_history = None
-        if req.conversation_id:
-            conv_history = await conversations.get_conversation_history(req.conversation_id)
+        if conv_id:
+            conv_history = await conversations.get_conversation_history(conv_id)
 
         result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
         paperless_base = settings.effective_paperless_external_url
@@ -1047,10 +1058,10 @@ async def query(req: QueryRequest):
                 source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
 
         # Save to conversation if conversation_id provided
-        if req.conversation_id:
-            await conversations.add_message(req.conversation_id, "user", req.question)
+        if conv_id:
+            await conversations.add_message(conv_id, "user", req.question)
             await conversations.add_message(
-                req.conversation_id, "assistant", result["answer"],
+                conv_id, "assistant", result["answer"],
                 sources=result.get("sources"),
                 entities=result.get("entities_found"),
                 confidence=result.get("confidence"),
@@ -1072,10 +1083,11 @@ async def query_stream(req: QueryRequest):
     even if the client disconnects (e.g. mobile tab backgrounded).
     """
 
+    conv_id = await _existing_conversation_id(req)
     conv_history = None
-    if req.conversation_id:
-        conv_history = await conversations.get_conversation_history(req.conversation_id)
-        await conversations.add_message(req.conversation_id, "user", req.question)
+    if conv_id:
+        conv_history = await conversations.get_conversation_history(conv_id)
+        await conversations.add_message(conv_id, "user", req.question)
 
     queue: asyncio.Queue = asyncio.Queue()
 
@@ -1108,20 +1120,21 @@ async def query_stream(req: QueryRequest):
                     final_follow_ups = event.get("follow_up_suggestions")
                     final_metadata = _answer_metadata(event)
 
-                await queue.put(event)
-
-                if event.get("type") == "complete" and req.conversation_id:
+                # Save before queueing "complete": a failed save must not follow a delivered answer.
+                if event.get("type") == "complete" and conv_id:
                     full_answer = event.get("answer")
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
                     await conversations.add_message(
-                        req.conversation_id, "assistant", full_answer,
+                        conv_id, "assistant", full_answer,
                         sources=final_sources,
                         entities=final_entities,
                         confidence=final_confidence,
                         follow_ups=final_follow_ups,
                         metadata=final_metadata,
                     )
+
+                await queue.put(event)
         except Exception:
             logger.exception("Streaming query failed")
             await queue.put({"type": "error", "message": QUERY_FAILED})

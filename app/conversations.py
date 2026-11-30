@@ -311,6 +311,13 @@ async def add_message(
         }
 
 
+async def conversation_exists(conv_id: str) -> bool:
+    async with _pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1)", uuid.UUID(conv_id)
+        )
+
+
 async def get_conversation_history(conv_id: str, limit: int | None = 10) -> list[dict]:
     """Get recent model context; full saved conversations use get_conversation."""
     async with _pool.acquire() as conn:

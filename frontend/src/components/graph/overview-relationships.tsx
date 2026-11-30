@@ -87,7 +87,7 @@ export function EntityRelationships({ entity, params, onSelectPair }: {
   return (
     <section aria-label="Relationships" className="mt-6">
       <h3 className="mb-2 label-13 font-semibold text-fg">
-        Relationships{state.total !== null && !state.error && <span className="ml-2 font-normal tabular-nums text-fg-muted">{state.total.toLocaleString("en-US")}</span>}
+        Relationships{state.total !== null && !state.error && <> <span className="ml-1 font-normal tabular-nums text-fg-muted">{state.total.toLocaleString("en-US")}</span></>}
       </h3>
       {!state.loading && !state.error && state.total === 0 && <p className="label-13 text-fg-muted">No relationship matches the filters.</p>}
       <ul aria-label="Relationships by neighbor">
@@ -152,7 +152,7 @@ export function PairPanel({ a, b, params, onClose, onSelectNode }: {
       </h2>
       {state.total !== null && !state.error && (
         <p className="mt-2 copy-14 tabular-nums text-fg-muted">
-          {state.total ? `${plural(state.total, "relationship")} ${state.total === 1 ? "matches" : "match"} the filters. Each type and direction counts once, however many documents support it.`
+          {state.total ? `${state.total.toLocaleString("en-US")} ${state.total === 1 ? "relationship matches" : "relationships match"} the filters. Each type and direction counts once, however many documents support it.`
             : "No relationship between them matches the filters."}
         </p>
       )}

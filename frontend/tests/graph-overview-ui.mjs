@@ -222,7 +222,7 @@ try {
   // Individual relationships: two from A to B of different types, one from B to A and one from the owner. Three
   // documents support one of them, which still counts once. Pages hold two relationships, so A's list has two pages.
   const ids = ['rel-a', 'rel-b', 'rel-c', 'rel-d', 'rel-e', 'rel-owner'];
-  const names = { 'rel-a': 'Avery Holdings', 'rel-b': 'Brook Lending', 'rel-c': 'Cedar Title', 'rel-d': 'Dune Escrow', 'rel-e': 'Elm Appraisal', 'rel-owner': 'Rowan Vale' };
+  const entityNames = { 'rel-a': 'Avery Holdings', 'rel-b': 'Brook Lending', 'rel-c': 'Cedar Title', 'rel-d': 'Dune Escrow', 'rel-e': 'Elm Appraisal', 'rel-owner': 'Rowan Vale' };
   const rel = (source, type, target, family, state, records) => ({ key: `${source}~${type}~${target}`, source, target, type, family,
     support_state: state, stated_count: records.filter(record => !record.inferred).length, inferred_count: records.filter(record => record.inferred).length, records });
   const record = (doc_id, inferred = false) => ({ doc_id, inferred, confidence: 0.9 });
@@ -236,7 +236,7 @@ try {
   let denied = false;
   const requests = [];
   await page.route('**/api/graph/overview', route => route.fulfill({ json: { version: 'relationships', columns: ['id', 'label', 'name', 'evidence_doc_count', 'link_count'],
-    nodes: ids.map(id => [id, id === 'rel-owner' ? 'Person' : 'Organization', names[id], 3, 1]), link_columns: ['source', 'target', 'weight', 'support', 'families'],
+    nodes: ids.map(id => [id, id === 'rel-owner' ? 'Person' : 'Organization', entityNames[id], 3, 1]), link_columns: ['source', 'target', 'weight', 'support', 'families'],
     links: [[0, 1, 6, 1, 0b111], [0, 2, 1, 0, 1 << 9], [0, 3, 1, 0, 1 << 9], [0, 4, 1, 0, 1 << 9], [0, 5, 1, 0, 1 << 8]], owner: 5, unlinked: 0, truncated: false } }));
   await page.route('**/api/graph/relationships?*', route => {
     const query = new URL(route.request().url()).searchParams;
@@ -248,14 +248,14 @@ try {
     const page = matches.filter(item => item.key > (query.get('after') ?? '')).slice(0, Math.min(2, Number(query.get('limit'))));
     route.fulfill({ json: { version: 'v', total: matches.length, relationships: page, owner: 'rel-owner',
       next: page.length && page.at(-1).key < matches.at(-1).key ? page.at(-1).key : null,
-      nodes: Object.fromEntries(page.flatMap(ends).map(id => [id, { label: 'Organization', name: names[id] }])),
+      nodes: Object.fromEntries(page.flatMap(ends).map(id => [id, { label: 'Organization', name: entityNames[id] }])),
       documents: Object.fromEntries(page.flatMap(item => item.records).map(({ doc_id }) => [doc_id, { title: `Synthetic letter ${doc_id}`, date: '2026-03-04', doc_type: 'letter' }])) } });
   });
   await page.route('**/api/graph/link?*', route => {
     const query = new URL(route.request().url()).searchParams;
     const item = archive.find(entry => entry.key === `${query.get('source')}~${query.get('type')}~${query.get('target')}`);
     route.fulfill({ json: { records: item.records.map(({ doc_id, inferred, confidence }) => ({ doc_id, inferred, confidence,
-      quotes: [`${names[item.source]} and ${names[item.target]} appear in letter ${doc_id}.`], rationale: inferred ? 'Read from the payment terms.' : null })) } });
+      quotes: [`${entityNames[item.source]} and ${entityNames[item.target]} appear in letter ${doc_id}.`], rationale: inferred ? 'Read from the payment terms.' : null })) } });
   });
   await page.goto(`${base}/graph?view=overview&sel=rel-a`);
   await page.getByRole('status').filter({ hasText: '7 relationships match the filters.' }).waitFor();

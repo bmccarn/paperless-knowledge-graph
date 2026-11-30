@@ -166,7 +166,7 @@ function OverviewLegend({ map, detail }: { map: OverviewMap; detail: boolean }) 
 function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: { total: number | null; failed: boolean } | null) {
   const drawn = map.groups.reduce((sum, group) => sum + group.members.length, 0) + map.small.reduce((sum, set) => sum + set.length, 0);
   const parts = [`Map of the archive: ${count(drawn)} ${drawn === 1 ? "entity" : "entities"} in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}.`];
-  if (relationships?.total != null) parts.push(`${plural(relationships.total, "relationship")} ${relationships.total === 1 ? "matches" : "match"} the filters.`);
+  if (relationships?.total != null) parts.push(`${count(relationships.total)} ${relationships.total === 1 ? "relationship matches" : "relationships match"} the filters.`);
   else if (relationships?.failed) parts.push("The relationship count did not load.");
   if (response.truncated) parts.push(`The map shows the ${count(response.nodes.length)} most linked entities.`);
   const only = [response.unlinked && `${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents`,

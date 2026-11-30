@@ -38,16 +38,25 @@ async function newPage(viewport = { width: 1440, height: 900 }) {
   return page;
 }
 const caption = page => page.getByRole('status').filter({ hasText: /^Explore from / }).first();
-/** Wait for the caption, then for the camera and the painted texts to stay still. */
-async function settle(page, text) {
+/** Wait for the caption, optional painted label, then for the camera, canvas size and painted positions to stay still. */
+async function settle(page, text, expectedLabel = null) {
   await caption(page).filter({ hasText: text }).waitFor({ state: 'attached' });
-  await page.waitForFunction(() => {
-    const zoom = document.querySelector('canvas')?.__zoom;
-    if (!zoom || zoom.k === 1 || !Object.keys(window.__frame).length) return false;
-    const signature = JSON.stringify([zoom, Object.keys(window.__frame).sort()]);
+  await page.evaluate(() => { window.__still = null; });
+  await page.waitForFunction(label => {
+    const canvas = document.querySelector('canvas');
+    const zoom = canvas?.__zoom;
+    const entries = Object.entries(window.__frame);
+    if (!zoom || zoom.k === 1 || !entries.length) return false;
+    if (label && !window.__frame[label]) return false;
+    const signature = JSON.stringify([
+      zoom,
+      canvas.width,
+      canvas.height,
+      entries.sort(([a], [b]) => a.localeCompare(b)).map(([k, p]) => [k, Math.round(p.x), Math.round(p.y)]),
+    ]);
     if (window.__still?.signature !== signature) window.__still = { signature, since: Date.now() };
     return Date.now() - window.__still.since > 400;
-  });
+  }, expectedLabel);
   return page.evaluate(() => window.__frame);
 }
 const params = page => new URL(page.url()).searchParams;
@@ -84,13 +93,13 @@ try {
   const length = await page.evaluate(() => history.length);
   await clickAt(page, frame['2021 Mazda CX-5']);
   await page.waitForURL(url => url.searchParams.get('sel') === 'ex-car');
-  frame = await settle(page, '9 entities');
-  assert.ok(frame['+8'], 'the car has 8 entities not in view');
   await inspector(page).getByRole('button', { name: 'Show 6 more links from here' }).waitFor();
+  frame = await settle(page, '9 entities', '+8');
+  assert.ok(frame['+8'], 'the car has 8 entities not in view');
   // clickAt parks the pointer: a hovered node's handle would replace the selected node's.
   await clickAt(page, frame['+8']);
   await page.waitForURL(url => url.searchParams.get('x') === 'ex-car');
-  frame = await settle(page, 'Explore from Policy KT-9030 (auto): 15 entities, 21 links, 2 hops.');
+  frame = await settle(page, 'Explore from Policy KT-9030 (auto): 15 entities, 21 links, 2 hops.', '+2');
   assert.equal(await page.evaluate(() => history.length), length + 1, 'an expansion is one history entry');
   for (const name of ['Car loan CL-7710', 'Bayline Auto Body', 'Tidewater Credit Union', 'DMV, Calder Bay office', 'Recall notice, 2025']) assert.ok(frame[name], name);
   assert.equal(frame['Northshore Mazda'], undefined, 'at most 6 new entities');
@@ -133,10 +142,10 @@ try {
 
   // A hop-3 node offers Open in Focus instead of expanding, on its handle, in the inspector and on +.
   await page.goto(`${root}&x=ex-car,ex-loan&sel=ex-servicer`);
-  frame = await settle(page, ': 18 entities, 24 links, 3 hops.');
+  await inspector(page).getByRole('button', { name: 'Open in Focus' }).waitFor();
+  frame = await settle(page, ': 18 entities, 24 links, 3 hops.', 'Open in Focus');
   assert.ok(frame['Open in Focus'], 'the handle reads Open in Focus');
   assert.equal(await inspector(page).getByRole('button', { name: /^Show / }).count(), 0);
-  await inspector(page).getByRole('button', { name: 'Open in Focus' }).waitFor();
   await page.keyboard.press('+');
   await page.waitForURL(url => url.searchParams.get('focus') === 'ex-servicer');
   assert.equal(params(page).has('view'), false);

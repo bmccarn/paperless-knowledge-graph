@@ -97,7 +97,8 @@ export function EntityRelationships({ entity, params, onSelectPair }: {
               className="grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2.5 rounded-md px-2 py-1.5 text-left hover:bg-raised">
               <KindShape label={state.nodes[other]?.label ?? ""} bare />
               <span className="truncate label-13 text-fg">{nodeName(state.nodes, other)}</span>
-              <span className="label-12 tabular-nums text-fg-muted">{plural(items.length, "relationship")}</span>
+              {/* Until the last page arrives, a later page can add to a neighbor's count. */}
+              <span className="label-12 tabular-nums text-fg-muted">{plural(items.length, "relationship")}{state.more ? " loaded" : ""}</span>
               <span className="col-start-2 truncate label-12 text-fg-subtle">{items.map(item => typeWords(item.type)).join(" · ")}</span>
             </button>
           </li>))}

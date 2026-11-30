@@ -262,6 +262,7 @@ try {
   const inspected = page.getByRole('region', { name: 'Inspector: entity' });
   const relationships = inspected.getByRole('region', { name: 'Relationships' });
   await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByText('1 relationship loaded').first().waitFor();
   await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).click();
   await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).click();
   await relationships.getByRole('button', { name: 'Load more (6 of 7)' }).click();

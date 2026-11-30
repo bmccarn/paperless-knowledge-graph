@@ -5,6 +5,7 @@ import copy
 import json
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import patch
 
 import httpx
@@ -40,13 +41,16 @@ class TerminalEngine:
         self.behavior = behavior
         self.started = asyncio.Event()
         self.release = asyncio.Event()
+        self.calls = 0
 
     async def query(self, *_args, **_kwargs):
+        self.calls += 1
         if self.behavior == "error":
             raise RuntimeError(f"Synthetic generation failure at {GATEWAY}")
         return copy.deepcopy(final_payload())
 
     async def query_stream(self, *_args, **_kwargs):
+        self.calls += 1
         self.started.set()
         yield {"type": "answer_chunk", "content": "UNVERIFIED DRAFT 999 USD"}
         if self.behavior == "disconnect":
@@ -63,11 +67,18 @@ class SavedMessages:
     def __init__(self):
         self.messages = []
         self.saved_assistant = asyncio.Event()
+        self.unknown = set()
+        self.fail_assistant = False
+
+    async def conversation_exists(self, conversation_id):
+        return conversation_id not in self.unknown
 
     async def get_conversation_history(self, *_args):
         return []
 
     async def add_message(self, conversation_id, role, content, **metadata):
+        if role == "assistant" and self.fail_assistant:
+            raise RuntimeError("Synthetic save failure")
         self.messages.append({"conversation_id": conversation_id, "role": role, "content": content, **copy.deepcopy(metadata)})
         if role == "assistant":
             self.saved_assistant.set()
@@ -89,9 +100,9 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.storage_patch.stop()
 
     async def test_ordinary_and_sse_persist_identical_complete_metadata(self):
-        ordinary = await self.client.post("/query", json={"question": "Synthetic question", "conversation_id": "ordinary", "mode": "strict"})
+        ordinary = await self.client.post("/query", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict"})
         self.assertEqual(ordinary.status_code, 200, ordinary.text)
-        stream = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": "stream", "mode": "strict"})
+        stream = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict"})
         self.assertEqual(stream.status_code, 200, stream.text)
         events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
         terminal = next(event for event in events if event["type"] == "complete")
@@ -139,7 +150,7 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_error_does_not_persist_draft_as_assistant(self):
         self.engine.behavior = "error"
         with self.assertLogs("app.main", "ERROR") as logs:
-            response = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": "error"})
+            response = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
         self.assertIn('"type": "error"', response.text)
         self.assertNotIn(GATEWAY, response.text)
         self.assertIn(GATEWAY, str(logs.records[0].exc_info[1]))
@@ -148,7 +159,7 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_query_error_hides_exception_text_and_saves_nothing(self):
         self.engine.behavior = "error"
         with self.assertLogs("app.main", "ERROR") as logs:
-            response = await self.client.post("/query", json={"question": "Synthetic question", "conversation_id": "error"})
+            response = await self.client.post("/query", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
         self.assertEqual(response.status_code, 500)
         self.assertNotIn(GATEWAY, response.text)
         self.assertIn(GATEWAY, str(logs.records[0].exc_info[1]))
@@ -217,14 +228,47 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
                                  {'reason': 'formatted_observation', 'item_index': 0})
                 self.assertNotIn('PRIVATE REPAIR CONTENT', json.dumps(row))
 
+    async def test_malformed_conversation_id_is_rejected_before_the_engine_runs(self):
+        for path in ("/query", "/query/stream"):
+            response = await self.client.post(path, json={"question": "Synthetic question", "conversation_id": "x"})
+            self.assertEqual(response.status_code, 422, (path, response.text))
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual(self.saved.messages, [])
+
+    async def test_unknown_conversation_returns_404_before_the_engine_runs(self):
+        missing = str(uuid.uuid4())
+        self.saved.unknown.add(missing)
+        for path in ("/query", "/query/stream"):
+            response = await self.client.post(path, json={"question": "Synthetic question", "conversation_id": missing})
+            self.assertEqual(response.status_code, 404, (path, response.text))
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual(self.saved.messages, [])
+
+    async def test_query_without_conversation_runs_and_saves_nothing(self):
+        ordinary = await self.client.post("/query", json={"question": "Synthetic question"})
+        self.assertEqual(ordinary.status_code, 200, ordinary.text)
+        stream = await self.client.post("/query/stream", json={"question": "Synthetic question"})
+        self.assertIn('"type": "complete"', stream.text)
+        self.assertEqual(self.engine.calls, 2)
+        self.assertEqual(self.saved.messages, [])
+
+    async def test_stream_save_failure_emits_error_and_never_complete(self):
+        self.saved.fail_assistant = True
+        with self.assertLogs("app.main", "ERROR"):
+            response = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
+        types = [json.loads(line[6:])["type"] for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(types[-1], "error")
+        self.assertNotIn("complete", types)
+
     async def test_complete_without_answer_does_not_promote_accumulated_draft(self):
         self.engine.behavior = "missing_answer"
-        await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": "missing-answer"})
+        response = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
         self.assertFalse(any(message["role"] == "assistant" for message in self.saved.messages))
+        self.assertNotIn('"type": "complete"', response.text)
 
     async def test_disconnect_preserves_background_completion_and_only_saves_terminal_answer(self):
         self.engine.behavior = "disconnect"
-        request_body = json.dumps({"question": "Synthetic question", "conversation_id": "disconnected"}).encode()
+        request_body = json.dumps({"question": "Synthetic question", "conversation_id": str(uuid.uuid4())}).encode()
         request_sent = False
 
         async def receive():

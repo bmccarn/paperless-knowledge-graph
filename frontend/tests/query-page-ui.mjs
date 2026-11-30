@@ -114,6 +114,35 @@ test("Ask controls expose their labels and one selected mode", async t => {
   assert.equal(await page.getByRole("textbox", { name: "Ask a question", exact: true }).evaluate(el => getComputedStyle(el).fontSize), "16px");
 });
 
+for (const theme of ["dark", "light"]) test(`${theme} empty Ask fetches only its two visible faces; answers and logs load theirs`, async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await context.addInitScript(theme => localStorage.setItem("theme", theme), theme);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  const fonts = [];
+  page.on("request", request => { if (request.resourceType() === "font") fonts.push(request.url()); });
+  const loaded = () => page.evaluate(async () => {
+    await document.fonts.ready;
+    return [...document.fonts].filter(font => font.status === "loaded").map(font => `${font.family.replace(/["']/g, "")} ${font.style}`).sort();
+  });
+  await page.goto(`${base}/query`);
+  await page.waitForLoadState("networkidle");
+  assert.deepEqual(await loaded(), ["Geist normal", "GeistSerifRegular normal"]);
+  assert.equal(fonts.length, 2, `empty Ask requested ${fonts.join(", ")}`);
+  const input = page.getByPlaceholder("Ask a question...");
+  await input.fill("What does the policy say? margin-claims");
+  await input.press("Enter");
+  await page.getByRole("article", { name: "Answer" }).last().getByRole("note", { name: "Claim 3 source" }).locator("q").waitFor();
+  assert.deepEqual(await loaded(), ["Geist normal", "GeistSerifRegular normal", "Source Serif 4 italic", "Source Serif 4 normal"]);
+  await page.goto(`${base}/debug`);
+  const log = page.getByRole("region", { name: "Log output", exact: true });
+  await log.getByText(/\S/).first().waitFor();
+  assert.ok((await loaded()).includes("Geist Mono normal"), "the log did not load Geist Mono");
+  assert.match(await log.evaluate(element => getComputedStyle(element).fontFamily), /^["']?Geist Mono/);
+});
+
 for (const width of [1440, 390]) test(`conversation delete confirms, cancels, restores focus and reports failure at ${width}px`, async t => {
   const context = await browser.newContext({ viewport: { width, height: 844 } });
   t.after(() => context.close());

@@ -83,13 +83,15 @@ test("failed recovery from an old conversation cannot overwrite a new pending qu
   const input = page.getByPlaceholder("Ask a question...");
   await input.fill("OLD_QUESTION"); await input.press("Enter");
   await recoveryStarted.promise;
-  await page.getByRole("button", { name: "New conversation", exact: true }).click();
+  // The sidebar lists the new conversation under the same default title; the header button comes first.
+  await page.getByRole("button", { name: "New conversation", exact: true }).first().click();
   await input.fill("NEW_QUESTION"); await input.press("Enter");
   await nextStarted.promise;
   const response = page.waitForResponse(`**/api/conversations/${oldId}`);
   recovery.resolve(); await (await response).finished(); await rendered(page);
   assert.equal(await page.getByText("OLD_QUESTION", { exact: true }).count(), 0);
-  assert.equal(await page.getByText("NEW_QUESTION", { exact: true }).count(), 1);
+  // The composer also keeps the text until the server accepts it, so count the transcript heading.
+  assert.equal(await page.getByRole("heading", { name: "NEW_QUESTION", exact: true }).count(), 1);
   assert.equal(await input.isDisabled(), true);
   assert.notEqual(oldId, newId);
   next.resolve(); await page.getByText("NEW_ANSWER", { exact: true }).waitFor();

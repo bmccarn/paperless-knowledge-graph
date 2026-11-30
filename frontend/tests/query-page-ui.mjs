@@ -441,14 +441,16 @@ test("a slow earlier conversation list cannot hide a conversation created by Sen
   let release, first = true;
   const held = new Promise(resolve => { release = resolve; });
   t.after(release);
-  let stale;
+  let delivered;
+  const staleDelivered = new Promise(resolve => { delivered = resolve; });
   await page.route("**/api/conversations?*", async route => {
     if (!first) return route.fallback();
     first = false;
     // Capture the empty list now and deliver it after the Send's refresh.
-    stale = await route.fetch();
+    const stale = await route.fetch();
     await held;
     await route.fulfill({ response: stale }).catch(() => {});
+    delivered();
   });
   await page.route("**/api/query/stream", route => route.fulfill({ status: 503, json: {} }));
   await page.goto(`${base}/query`);
@@ -458,8 +460,9 @@ test("a slow earlier conversation list cannot hide a conversation created by Sen
   const items = page.getByRole("list", { name: "Saved conversations" }).getByRole("listitem");
   await items.first().waitFor();
   release();
-  await page.waitForLoadState("networkidle");
-  await page.waitForTimeout(200);
+  await staleDelivered;
+  // Let the page handle the stale response before counting.
+  await page.evaluate(() => new Promise(requestAnimationFrame));
   assert.equal(await items.count(), 1, "The slow first list must not replace the newer one");
   assert.equal(await composer.inputValue(), "Question saved before rejection");
 });

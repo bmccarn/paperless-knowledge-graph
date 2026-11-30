@@ -142,7 +142,7 @@ try {
   await settle();
   assert.ok(same(zoomed, await frame()), 'clearing the entity restores the lines as they were');
 
-  // 4. By keyboard, from the list: a group, an entity, its links, a link, and the entity at its other end.
+  // 4. By keyboard, from the list: a group, an entity, its links and a link; its other end is followed after step 5.
   await page.getByRole('button', { name: 'Show as list' }).click();
   await page.getByRole('table', { name: 'Groups of the archive' }).getByRole('button', { name: 'Harbor Mutual Insurance', exact: true }).focus();
   await page.keyboard.press('Enter');
@@ -157,15 +157,9 @@ try {
   await link.getByRole('heading', { name: /Harbor Mutual Insurance\s+covers\s+Vehicle 1014|Vehicle 1014\s+covers\s+Harbor Mutual Insurance/ }).waitFor();
   assert.ok(new URL(page.url()).searchParams.get('sel').includes('~COVERS~'));
   await link.getByRole('article').first().waitFor();
-  await link.getByRole('button', { name: 'Harbor Mutual Insurance', exact: true }).focus();
-  await page.keyboard.press('Enter');
-  await page.waitForURL(url => url.searchParams.get('sel') === 'nb-money-0');
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'overview', 'following a link keeps the archive map');
-  await entity.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
-  await page.getByRole('button', { name: 'Show as list' }).click();
 
   // 5. A link's source document, then Back: the same map position, selection and filters.
-  await entity.getByRole('list', { name: 'Links of Harbor Mutual Insurance' }).getByRole('button').first().click();
+  await page.getByRole('button', { name: 'Show as list' }).click();
   await link.getByRole('article').first().waitFor();
   // Leaving the list drew a new map at the fit view; a camera of its own shows that Back restores it.
   const left = await frame();
@@ -204,6 +198,15 @@ try {
   await link.getByRole('button', { name: 'Retry' }).click();
   await link.getByRole('article').first().waitFor();
   await page.unroute('**/api/graph/node/**');
+
+  // Following the link's other end, by keyboard.
+  await link.getByRole('button', { name: 'Harbor Mutual Insurance', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await page.waitForURL(url => url.searchParams.get('sel') === 'nb-money-0');
+  assert.equal(new URL(page.url()).searchParams.get('view'), 'overview', 'following a link keeps the archive map');
+  await entity.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
+  // The inspector lists only the links the map draws: Harbor Mutual Insurance links only to the hidden owner.
+  await entity.getByText('No links to other entities.', { exact: true }).waitFor();
 
   // 6. Explicit links to the other views still open them.
   await page.goto(`${base}/graph?view=overview&sel=grp:nb-money-0`);

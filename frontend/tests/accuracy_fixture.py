@@ -414,10 +414,55 @@ def overview_archive():
 
 OVERVIEW = overview_archive()
 
+
+def overview_relationships():
+    """GET /graph/relationships for OVERVIEW: one directed relationship per family of each pair, keyed and sorted as the
+    route keys them, with document records drawn from the fixture's documents."""
+    types = {'parties': 'EMPLOYED_BY', 'money': 'PAID_TO', 'coverage': 'COVERS', 'health': 'DIAGNOSED_WITH',
+             'service': 'SERVICED_BY', 'places': 'LOCATED_AT', 'time': 'SCHEDULED_ON', 'doclinks': 'REFERENCES',
+             'loose': 'RELATED_TO', 'other': 'ASSOCIATED_WITH'}
+    families = list(types)
+    ids = sorted(doc['paperless_id'] for doc in DOCS)
+    items = []
+    for source, target, weight, support, mask in OVERVIEW['links']:
+        for bit, family in enumerate(families):
+            if mask & (1 << bit):
+                a, b = OVERVIEW['nodes'][source][0], OVERVIEW['nodes'][target][0]
+                docs = [ids[(source + target + n) % len(ids)] for n in range(weight)]
+                flags = [support == 2 or (support == 1 and n % 2 == 1) for n in range(len(docs))]
+                stated = flags.count(False)
+                state = 'inferred' if support == 2 else 'mixed' if stated and len(flags) > stated else 'supported'
+                items.append({'key': f'{a}~{types[family]}~{b}', 'source': a, 'target': b, 'type': types[family], 'family': family,
+                              'support_state': state, 'stated_count': stated, 'inferred_count': len(flags) - stated,
+                              'records': [{'doc_id': doc, 'inferred': flag, 'confidence': 0.9} for doc, flag in zip(docs, flags)]})
+    return sorted(items, key=lambda item: item['key'])
+
+
+def relationship_page(get):
+    owner = OVERVIEW['nodes'][OVERVIEW['owner']][0]
+    families = get('families', None)
+    entity, neighbor, support, min_docs = get('entity'), get('neighbor'), get('support', 'all'), int(get('min_docs', '1'))
+    matches = [item for item in RELATIONSHIPS
+               if not (get('owner') == 'hide' and owner in (item['source'], item['target']))
+               and (families is None or item['family'] in families.split(','))
+               and (not entity or entity in (item['source'], item['target']))
+               and (not neighbor or neighbor in (item['source'], item['target']))
+               and (support == 'all' or (item['support_state'] == 'inferred') == (support == 'inferred'))
+               and (min_docs <= 1 or len(item['records']) >= min_docs)]
+    limit = int(get('limit', '500'))
+    page = [item for item in matches if item['key'] > get('after', '')][:limit]
+    names = {row[0]: {'label': row[1], 'name': row[2]} for row in OVERVIEW['nodes']}
+    docs = sorted({record['doc_id'] for item in page for record in item['records']})
+    return {'version': OVERVIEW['version'], 'total': len(matches), 'relationships': page,
+            'next': page[-1]['key'] if page and page[-1]['key'] < matches[-1]['key'] else None, 'owner': owner,
+            'nodes': {end: names[end] for item in page for end in (item['source'], item['target'])},
+            'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in docs}}
+
 LOCK = threading.RLock()
 NOW = '2026-09-04T12:00:00+00:00'
 clock_tick = 0
 DOCS = [dict(node['props']) for node in NODES if 'Document' in node['labels']]
+RELATIONSHIPS = overview_relationships()
 DOCS[0].update(title='January premium statement', doc_type='insurance')
 DOCS.extend({'paperless_id': 9000 + index, 'title': f'Synthetic archive {index:03d}',
              'doc_type': 'invoice' if index % 2 == 0 else 'medical', 'date': '2026-09-01'}
@@ -823,6 +868,8 @@ class Handler(BaseHTTPRequestHandler):
                                    'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in documents}})
             if route == '/graph/overview':
                 return self.reply(OVERVIEW)
+            if route == '/graph/relationships':
+                return self.reply(relationship_page(get))
             if route == '/graph/paths':
                 max_len, k = int(get('max_len', '4')), int(get('k', '5'))
                 if not get('a') or not get('b') or not 2 <= max_len <= 4 or not 1 <= k <= 5:

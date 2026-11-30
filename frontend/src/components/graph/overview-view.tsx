@@ -10,12 +10,12 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getGraphOverview } from "@/lib/api";
+import { getGraphOverview, getGraphRelationships } from "@/lib/api";
 import { kindColor, nodeKind, nodeLabelText, NODE_LABELS, type Kind } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
-import { defaultFilters, filterUrl, parseFilters, type GraphFilters } from "@/lib/graph-filters";
+import { defaultFilters, filterUrl, ownerHidden, parseFilters, type GraphFilters } from "@/lib/graph-filters";
 import { plural } from "@/lib/graph-inspector";
-import { bridgeLinks, mainKinds, overviewLinks, readOverview, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { bridgeLinks, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -24,6 +24,7 @@ import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
 import type { OverviewCamera } from "./overview-canvas";
 import { Toggle } from "./path-view";
+import { EntityRelationships, PairPanel } from "./overview-relationships";
 import { ViewSheet, ViewSwitcher } from "./view-switcher";
 
 const OverviewCanvas = dynamic(() => import("./overview-canvas").then(module => module.OverviewCanvas), { ssr: false });
@@ -49,7 +50,7 @@ const exploreListed = GRAPH_VIEWS.some(view => view.id === "explore" && view.lis
  * the version covers node ids and pairs only, so a new fetch with new names or counts must arrange again.
  */
 const arranged = new WeakMap<OverviewResponse, Map<string, OverviewMap>>();
-const filterKey = ({ families, support, minDocs }: GraphFilters) => JSON.stringify([families, support, minDocs]);
+const filterKey = (filters: GraphFilters) => JSON.stringify([filters.families, filters.support, filters.minDocs, ownerHidden(filters, "overview")]);
 
 type Load = { attempt: number; response?: OverviewResponse; error?: string };
 type Arrange = { key: string; map?: OverviewMap; error?: string };
@@ -90,8 +91,8 @@ function useOverviewMap(filters: GraphFilters) {
       worker.terminate();
     };
     worker.onerror = event => { setArrange({ key, error: event.message || "The worker stopped." }); worker.terminate(); };
-    const [families, support, minDocs] = JSON.parse(shape);
-    worker.postMessage({ response, filters: { families, support, minDocs } } satisfies ArrangeRequest);
+    const [families, support, minDocs, hidden] = JSON.parse(shape);
+    worker.postMessage({ response, filters: { families, support, minDocs, owner: hidden ? "hide" : "show" } } satisfies ArrangeRequest);
     return () => worker.terminate();
   }, [response, key, shape]);
   const current = arrange?.key === key ? arrange : null;
@@ -100,6 +101,20 @@ function useOverviewMap(filters: GraphFilters) {
     error: load?.attempt === attempt && load.error ? { step: "load" as const, message: load.error } : current?.error ? { step: "arrange" as const, message: current.error } : null,
     retry: () => setAttempt(value => value + 1),
   };
+}
+
+/** The exact number of relationships that match the filters, from the paged route; null while loading or after a failure. */
+function useRelationshipTotal(params: Record<string, string>) {
+  const key = JSON.stringify(params);
+  const [result, setResult] = useState<{ key: string; total: number | null; failed: boolean } | null>(null);
+  useEffect(() => {
+    let active = true;
+    getGraphRelationships({ ...JSON.parse(key), limit: "1" }).then(
+      page => { if (active) setResult({ key, total: page.total, failed: false }); },
+      () => { if (active) setResult({ key, total: null, failed: true }); });
+    return () => { active = false; };
+  }, [key]);
+  return result?.key === key ? result : null;
 }
 
 /** A group's kinds as one bar of kind colors; the text beside it names them, so color is never the only signal. */
@@ -147,16 +162,18 @@ function OverviewLegend({ map, detail }: { map: OverviewMap; detail: boolean }) 
   );
 }
 
-/** "Map of the archive: …", with what the map leaves out. */
-function caption(map: OverviewMap, response: OverviewResponse) {
+/** "Map of the archive: …", with the relationships that match and what the map leaves out. */
+function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: { total: number | null; failed: boolean } | null) {
   const drawn = map.groups.reduce((sum, group) => sum + group.members.length, 0) + map.small.reduce((sum, set) => sum + set.length, 0);
   const parts = [`Map of the archive: ${count(drawn)} ${drawn === 1 ? "entity" : "entities"} in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}.`];
+  if (relationships?.total != null) parts.push(`${plural(relationships.total, "relationship")} ${relationships.total === 1 ? "matches" : "match"} the filters.`);
+  else if (relationships?.failed) parts.push("The relationship count did not load.");
   if (response.truncated) parts.push(`The map shows the ${count(response.nodes.length)} most linked entities.`);
   const only = [response.unlinked && `${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents`,
     map.ownerOnly && `${count(map.ownerOnly)} only to the owner`].filter(Boolean);
   if (only.length) parts.push(`${only.join(" and ")}.`);
   if (map.hidden) parts.push(`Your filters hide the links of ${plural(map.hidden, "entity", "entities")}.`);
-  if (response.owner !== null) parts.push("The owner is hidden.");
+  if (response.owner !== null && ownerOff) parts.push("The owner is hidden.");
   return { drawn, text: parts.join(" "), name: parts[0] };
 }
 
@@ -202,8 +219,9 @@ function GroupPanel({ map, group, onClose, onSelectNode, onOpen }: {
   );
 }
 
-function EntityPanel({ map, node, onClose, onSelectGroup, onOpen }: {
-  map: OverviewMap; node: number; onClose: () => void; onSelectGroup: (group: number) => void; onOpen: (node: number, view: GraphView) => void;
+function EntityPanel({ map, node, params, onClose, onSelectGroup, onSelectPair, onOpen }: {
+  map: OverviewMap; node: number; params: Record<string, string>; onClose: () => void; onSelectGroup: (group: number) => void;
+  onSelectPair: (a: string, b: string) => void; onOpen: (node: number, view: GraphView) => void;
 }) {
   const entity = map.nodes[node];
   const group = map.groupOf[node];
@@ -222,6 +240,7 @@ function EntityPanel({ map, node, onClose, onSelectGroup, onOpen }: {
         <Button onClick={() => onOpen(node, "focus")}>Open in Focus</Button>
         {exploreListed && <Button variant="outline" onClick={() => onOpen(node, "explore")}>Explore from here</Button>}
       </div>
+      <EntityRelationships entity={entity.id} params={params} onSelectPair={onSelectPair} />
     </div>
   );
 }
@@ -333,6 +352,9 @@ export function OverviewPage() {
     router.replace(filterUrl(new URLSearchParams(params), next), { scroll: false });
   });
   const { response, map, error, retry } = useOverviewMap(filters);
+  const ownerOff = ownerHidden(filters, "overview");
+  const query = useMemo(() => relationshipParams(filters), [filters]);
+  const relationships = useRelationshipTotal(query);
   const [list, setList] = useState(false);
   const [detail, setDetail] = useState(false);
   const camera = useRef<OverviewCamera | null>(null);
@@ -352,6 +374,9 @@ export function OverviewPage() {
     navigate({ selection: group === null ? null : `grp:${map.groups[group].id}` });
   }, [map, navigate]);
   const selectNode = useCallback((node: number) => { if (map) navigate({ selection: map.nodes[node].id }); }, [map, navigate]);
+  // A line's two ends, as `pair:<a>~<b>`; the pair panel reads its relationships from the server, so any two ids hold.
+  const pair = state.selection?.startsWith("pair:") ? state.selection.slice(5).split("~") : null;
+  const selectPair = useCallback((a: string, b: string) => navigate({ selection: `pair:${a}~${b}` }), [navigate]);
   const open = useCallback((node: number, view: GraphView) => { if (map) navigate({ focus: map.nodes[node].id, view }); }, [map, navigate]);
 
   const focusName = state.focus ? (index?.has(state.focus) ? nameOf(map!, index.get(state.focus)!) : state.focus) : null;
@@ -361,7 +386,7 @@ export function OverviewPage() {
   const total = response ? overviewLinks(pairs, response.owner, defaultFilters()).length : 0;
   const filterCount = useCallback((next: GraphFilters) => overviewLinks(pairs, response?.owner ?? null, next).length, [pairs, response]);
   const filterSheet = response && <GraphFiltersSheet filters={filters} view="overview" onChange={changeFilters} count={filterCount} />;
-  const text = map && response ? caption(map, response) : null;
+  const text = map && response ? caption(map, response, ownerOff, relationships) : null;
   const filtering = filterChips(filters).length > 0;
 
   let body;
@@ -380,7 +405,7 @@ export function OverviewPage() {
     <Message>
       <p role="status" className="flex items-center gap-2 copy-14 text-fg-muted">
         <Loader2 className="size-4 animate-spin" />
-        {response ? `Arranging ${count(response.nodes.length - (response.owner === null ? 0 : 1))} entities` : "Loading the archive map"}
+        {response ? `Arranging ${count(response.nodes.length - (response.owner !== null && ownerOff ? 1 : 0))} entities` : "Loading the archive map"}
       </p>
     </Message>);
   else if (!text!.drawn && filtering && total) body = (
@@ -391,11 +416,11 @@ export function OverviewPage() {
   else if (!text!.drawn) body = (
     <Message>
       <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
-        {response.nodes.length ? "Every link between entities runs through the owner." : "No links between entities yet."}
+        {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
       </p>
       <p className="max-w-sm text-balance copy-14 text-fg-muted">
-        {response.nodes.length
-          ? "The map leaves out the owner, so it has nothing to draw. Open the owner in Focus to see those links."
+        {response.nodes.length && ownerOff
+          ? "The owner is hidden, so the map has nothing to draw. Show the owner in Filters to see those links."
           : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
       </p>
       <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
@@ -406,10 +431,12 @@ export function OverviewPage() {
         ? `The archive in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}, largest first. The bar shows the kinds in each group.`
         : `No group has 4 or more entities yet. The archive has ${plural(map.small.length, "small group")} of 2 or 3 entities.`} />);
   else {
-    const inspector = selectedGroup >= 0
+    const inspector = pair?.length === 2
+      ? <PairPanel key={pair.join("~")} a={pair[0]} b={pair[1]} params={query} onClose={() => navigate({ selection: null })} onSelectNode={id => navigate({ selection: id })} />
+      : selectedGroup >= 0
       ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
       : selectedNode >= 0
-        ? <EntityPanel map={map} node={selectedNode} onClose={() => navigate({ selection: null })} onOpen={open}
+        ? <EntityPanel map={map} node={selectedNode} params={query} onClose={() => navigate({ selection: null })} onOpen={open} onSelectPair={selectPair}
             onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} />
         : null;
     body = (
@@ -419,7 +446,7 @@ export function OverviewPage() {
             {list
               ? <GroupTable map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} />
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
-                  onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onReady={onReady}
+                  onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onSelectPair={(a, b) => selectPair(map.nodes[a].id, map.nodes[b].id)} onReady={onReady}
                   detail={detail} onDetail={setDetail} />}
             <div className="absolute right-4 top-3 rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
               <Toggle on={list} label="Show as list" onClick={() => setList(!list)} />

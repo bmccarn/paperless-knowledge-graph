@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrangeOverview, BRIDGES, bridgeLinks, GROUP_MIN, nameBox, overviewLinks, packCircles, propagateLabels } from "../.test-build/graph-overview.js";
+import { arrangeOverview, BRIDGES, bridgeLinks, GROUP_MIN, lineNear, nameBox, overviewLinks, packCircles, propagateLabels, relationshipParams } from "../.test-build/graph-overview.js";
 
 const ALL = ["parties", "money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"];
-const filters = (change = {}) => ({ families: ALL, support: "all", minDocs: 1, ...change });
+const filters = (change = {}) => ({ families: ALL, support: "all", minDocs: 1, owner: null, ...change });
 
 /** A synthetic response: ids in index order, a hub star, a chain, a pair, an owner and its only-linked entity. */
 function response() {
@@ -35,8 +35,15 @@ test("the same response yields the same groups and positions", () => {
   assert.deepEqual(second.small, first.small);
 });
 
-test("groups have at least four entities, are named after their lead, and leave out the owner", () => {
+test("the map includes the owner by default", () => {
   const map = arrangeOverview(response(), filters());
+  assert.equal(map.ownerOnly, 0);
+  assert.ok(!Number.isNaN(map.positions[0]) && !Number.isNaN(map.positions[2 * 41]), "the owner and its only neighbor are drawn");
+  assert.deepEqual(arrangeOverview(response(), filters({ owner: "show" })).positions, map.positions);
+});
+
+test("groups have at least four entities, are named after their lead, and hiding the owner leaves it out", () => {
+  const map = arrangeOverview(response(), filters({ owner: "hide" }));
   assert.deepEqual(map.groups.map(group => [map.nodes[group.lead].name, group.members.length, group.links]), [["Harbor Mutual", 34, 33], ["Lease", 4, 3]]);
   // The lead has the most evidence documents; Lease and Rent tie on 6 and 2 links, so the smaller id leads.
   assert.equal(map.groups[1].id, map.nodes[map.groups[1].lead].id);
@@ -92,15 +99,16 @@ test("the family filter hides a pair only when none of its families is shown", (
   const links = [{ source: 1, target: 2, weight: 3, support: 0, families: 0b11 }, { source: 2, target: 3, weight: 1, support: 2, families: 0b100 },
     { source: 0, target: 3, weight: 0, support: 0, families: 1 }, { source: 4, target: 5, weight: 0, support: 0, families: 1 }];
   const keys = list => list.map(link => `${link.source}-${link.target}`);
-  assert.deepEqual(keys(overviewLinks(links, 0, filters())), ["1-2", "2-3", "4-5"], "the owner's pairs go; a pair without records stays");
+  assert.deepEqual(keys(overviewLinks(links, 0, filters())), ["1-2", "2-3", "0-3", "4-5"], "the owner's pairs stay by default");
+  assert.deepEqual(keys(overviewLinks(links, 0, filters({ owner: "hide" }))), ["1-2", "2-3", "4-5"], "hidden, the owner's pairs go; a pair without records stays");
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ families: ["money"] }))), ["1-2"]);
-  assert.deepEqual(keys(overviewLinks(links, 0, filters({ support: "supported" }))), ["1-2", "4-5"]);
+  assert.deepEqual(keys(overviewLinks(links, 0, filters({ support: "supported" }))), ["1-2", "0-3", "4-5"]);
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ support: "inferred" }))), ["2-3"]);
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ minDocs: 2 }))), ["1-2"]);
 });
 
 test("filters regroup the map and count what they hide", () => {
-  const map = arrangeOverview(response(), filters({ families: ["money", "parties"] }));
+  const map = arrangeOverview(response(), filters({ families: ["money", "parties"], owner: "hide" }));
   assert.deepEqual(map.groups.map(group => group.members.length), [4]);
   assert.equal(map.hidden, 34);
 });
@@ -149,4 +157,21 @@ test("map zoom draws the strongest links between groups, and every link of a sel
   assert.deepEqual(bridgeLinks(links, groupOf, 0, 0), [1, 2, 3, 6], "a selected group shows all of its links to other groups and the band");
   assert.deepEqual(bridgeLinks(links, groupOf, 3, 1), [2, 5]);
   assert.equal(BRIDGES, 16);
+});
+
+test("a click within 5 screen pixels of a drawn line selects it, the nearest first", () => {
+  const map = { positions: Float64Array.from([0, 0, 100, 0, 0, 10, NaN, NaN]), groupOf: Int32Array.from([0, 0, 1, -1]),
+    links: [{ source: 0, target: 1 }, { source: 0, target: 2 }, { source: 1, target: 3 }] };
+  assert.equal(lineNear(map, new Set(), 50, 4, 1, 1), map.links[0]);
+  assert.equal(lineNear(map, new Set(), 50, 6, 1, 1), null, "more than 5 px away");
+  assert.equal(lineNear(map, new Set(), 50, 2, 0.5, 1), map.links[0], "4 graph units are 2 px at half zoom");
+  assert.equal(lineNear(map, new Set(), 0, 10, 0.5, 1), null, "map zoom draws a line between groups only as a bridge");
+  assert.equal(lineNear(map, new Set([1]), 0, 10, 0.5, 1), map.links[1]);
+  assert.equal(lineNear(map, new Set(), 0, 10, 2, 1), map.links[1], "detail zoom draws every line");
+});
+
+test("relationship queries carry only the filters that differ from the defaults", () => {
+  assert.deepEqual(relationshipParams(filters()), { owner: "show" });
+  assert.deepEqual(relationshipParams(filters({ owner: "hide", support: "inferred", minDocs: 3, families: ["money"] })),
+    { owner: "hide", families: "money", support: "inferred", min_docs: "3" });
 });

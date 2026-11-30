@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
+from neo4j.exceptions import DriverError, Neo4jError
 from typing import Literal, Optional
 
 from app.config import settings
@@ -1168,6 +1169,23 @@ async def graph_relationship_types():
 @app.get("/graph/overview")
 async def graph_overview():
     return await graph_store.get_overview()
+
+
+@app.get("/graph/relationships")
+async def graph_relationships(owner: Literal["show", "hide"] = "show", families: Optional[str] = None,
+                              support: Literal["all", "supported", "inferred"] = "all", min_docs: int = Query(1, ge=1),
+                              entity: Optional[str] = None, neighbor: Optional[str] = None,
+                              after: str = "", limit: int = Query(500, ge=1, le=1000)):
+    """Read-only pages of individual directed relationships, with the exact total for the filters."""
+    if neighbor and not entity:
+        raise HTTPException(status_code=400, detail="neighbor requires entity")
+    try:
+        return await graph_store.get_relationships(
+            owner_hidden=owner == "hide", families=None if families is None else set(families.split(",")),
+            support=support, min_docs=min_docs, entity=entity or None, neighbor=neighbor or None, after=after, limit=limit)
+    except (DriverError, Neo4jError) as exc:
+        # No partial rows or counts leave on a datastore failure.
+        raise HTTPException(status_code=503, detail="graph_unavailable") from exc
 
 
 @app.get("/graph/search")

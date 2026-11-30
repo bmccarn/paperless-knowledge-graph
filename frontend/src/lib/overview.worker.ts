@@ -1,8 +1,7 @@
 /** Overview's groups and layout off the main thread: one response and filter in, one map out. */
-import { arrangeOverview, type OverviewResponse } from "./graph-overview";
-import type { GraphFilters } from "./graph-filters";
+import { arrangeOverview, type OverviewFilters, type OverviewResponse } from "./graph-overview";
 
-export type ArrangeRequest = { response: OverviewResponse; filters: Pick<GraphFilters, "families" | "support" | "minDocs"> };
+export type ArrangeRequest = { response: OverviewResponse; filters: OverviewFilters };
 
 const scope = self as unknown as { onmessage: ((event: MessageEvent<ArrangeRequest>) => void) | null; postMessage: (message: unknown, transfer?: Transferable[]) => void };
 scope.onmessage = ({ data }) => {

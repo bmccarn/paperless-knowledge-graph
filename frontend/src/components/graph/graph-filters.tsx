@@ -42,7 +42,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
   const types = [...new Set([...DOCUMENT_TYPE_KEYS, ...Object.values(documents).flatMap(doc => doc.doc_type ? [doc.doc_type] : [])])];
   const toggle = (values: string[], key: string) => values.includes(key) ? values.filter(value => value !== key) : [...values, key];
   return <div className="space-y-5">
-    {overview && <p className="copy-14 text-fg-muted">The map does not use document dates, types or confidence, and leaves out the owner.</p>}
+    {overview && <p className="copy-14 text-fg-muted">The map does not use document dates, types or confidence.</p>}
     {path && <p className="copy-14 text-fg-muted">The path search does not use families, confidence, document counts, dates or types.</p>}
     <fieldset disabled={path} className={field}><legend>Relationship families</legend>
       {FAMILIES.map(([key, name]) => <label key={key} className={row}>
@@ -75,7 +75,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
         onClick={() => { const next = toggle(filters.types ?? types, key); change({ types: next.length === types.length ? null : next }); }}
         className="h-11 gap-2 px-2.5 aria-pressed:border-fg aria-pressed:bg-raised md:h-8"><TypeDot type={key} /><span className="tabular-nums text-fg-muted">{count({ types: [key] })}</span></Button>)}</div>
     </fieldset>
-    <fieldset disabled={overview} className="space-y-2 [&>legend]:mb-3 [&>legend]:label-13 [&>legend]:font-semibold"><legend>Owner</legend>
+    <fieldset className="space-y-2 [&>legend]:mb-3 [&>legend]:label-13 [&>legend]:font-semibold"><legend>Owner</legend>
       <label className={row}><input type="checkbox" checked={ownerHidden(filters, view)} onChange={event => change({ owner: event.target.checked ? "hide" : "show" })} className="size-4 accent-(--accent-solid)" />Hide the owner entity<span className={countClass}>{count({ owner: "hide" })}</span></label>
     </fieldset>
   </div>;

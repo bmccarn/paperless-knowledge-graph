@@ -6,7 +6,7 @@ import { Loader2 } from "lucide-react";
 import { nodeKind, nodeLabelText, type Kind } from "@/lib/categories";
 import { escapeGraphLabel } from "@/lib/graph-data";
 import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, type Box, type LabelRule } from "@/lib/graph-encoding";
-import { bridgeLinks, type OverviewMap } from "@/lib/graph-overview";
+import { bridgeLinks, lineNear, type OverviewMap } from "@/lib/graph-overview";
 import { paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
 
@@ -32,6 +32,8 @@ interface Props {
   selectedNode: number | null;
   onSelectGroup: (group: number | null) => void;
   onSelectNode: (node: number) => void;
+  /** A drawn line, by its two node indexes. */
+  onSelectPair: (source: number, target: number) => void;
   onReady: (camera: OverviewCamera | null) => void;
   /** True at detail zoom; the legend follows it. */
   detail: boolean;
@@ -44,7 +46,7 @@ interface Props {
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup, onSelectNode, onReady, name, detail, onDetail }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -362,7 +364,9 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
               if (!graph) return;
               const hit = nameBoxes.current.find(({ box }) => event.offsetX >= box.x0 && event.offsetX <= box.x1 && event.offsetY >= box.y0 && event.offsetY <= box.y1);
               const { x, y } = graph.screen2GraphCoords(event.offsetX, event.offsetY);
-              onSelectGroup(hit ? hit.group : groupAt(x, y));
+              const line = hit ? null : lineNear(map, bridges, x, y, graph.zoom(), DETAIL_ZOOM);
+              if (line) onSelectPair(line.source, line.target);
+              else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}
             onZoom={({ k }) => onDetail(k >= DETAIL_ZOOM)}
             onRenderFramePre={before}

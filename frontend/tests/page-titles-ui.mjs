@@ -65,9 +65,16 @@ test("in-app navigation, Back and Forward update the title", { timeout: 60000 },
     await expectTitle(page, name);
     visited.push(name);
   }
-  await page.getByRole("toolbar", { name: "View" }).getByRole("button", { name: "Table", exact: true }).click();
-  await expectTitle(page, "Table · Graph");
-  visited.push("Table · Graph");
+  for (const view of ["Explore", "Timeline", "Table", "Paths"]) {
+    await page.getByRole("toolbar", { name: "View" }).getByRole("button", { name: view, exact: true }).click();
+    await expectTitle(page, `${view} · Graph`);
+    visited.push(`${view} · Graph`);
+  }
+  for (const [route, name] of [["/gallery", "Component gallery"], ["/visual-missing-page", "Page not found"]]) {
+    await page.evaluate(route => window.next.router.push(route), route);
+    await expectTitle(page, name);
+    visited.push(name);
+  }
   for (const name of visited.slice(0, -1).reverse()) {
     await page.goBack();
     await expectTitle(page, name);
@@ -92,8 +99,8 @@ test("document titles differ, fall back while pending or failed, and clear on na
   await page.goBack();
   await expectTitle(page, "January premium statement · Document 101");
   await page.goto(`${base}/documents/999999`);
-  await expectTitle(page, "Document not found");
+  await expectTitle(page, "Document unavailable");
   await page.route("**/api/document/101/detail", route => route.fulfill({ status: 503, json: { detail: "Unavailable" } }));
   await page.goto(`${base}/documents/101`);
-  await expectTitle(page, "Document not found");
+  await expectTitle(page, "Document unavailable");
 });

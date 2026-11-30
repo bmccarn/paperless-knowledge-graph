@@ -148,7 +148,7 @@ export default function DocumentDetailPage() {
   }
   if (!detail) {
     return <div className="space-y-4 p-4 md:px-12 md:py-10">
-      <PageTitle name="Document not found" />
+      <PageTitle name="Document unavailable" />
       <h1 className="page-title">Document not found</h1>
       <p role="alert" className="copy-14 text-fg-muted">{error || "We could not load this document."}</p>
       <div className="flex flex-wrap items-center gap-4">

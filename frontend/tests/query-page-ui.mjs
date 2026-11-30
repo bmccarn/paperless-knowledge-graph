@@ -432,3 +432,34 @@ test("a draft link fills the composer once and a returning draft never sends", a
   assert.equal(await composer.inputValue(), "Linked draft question\nmore");
   assert.deepEqual(sent, [], "A draft link and a returning draft send nothing");
 });
+
+test("a slow earlier conversation list cannot hide a conversation created by Send", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await savedConversations(context);
+  const { page, composer, ready } = await draftPage(t, context);
+  let release, first = true;
+  const held = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  let stale;
+  await page.route("**/api/conversations?*", async route => {
+    if (!first) return route.fallback();
+    first = false;
+    // Capture the empty list now and deliver it after the Send's refresh.
+    stale = await route.fetch();
+    await held;
+    await route.fulfill({ response: stale }).catch(() => {});
+  });
+  await page.route("**/api/query/stream", route => route.fulfill({ status: 503, json: {} }));
+  await page.goto(`${base}/query`);
+  await ready();
+  await composer.fill("Question saved before rejection");
+  await page.getByRole("button", { name: "Send question", exact: true }).click();
+  const items = page.getByRole("list", { name: "Saved conversations" }).getByRole("listitem");
+  await items.first().waitFor();
+  release();
+  await page.waitForLoadState("networkidle");
+  await page.waitForTimeout(200);
+  assert.equal(await items.count(), 1, "The slow first list must not replace the newer one");
+  assert.equal(await composer.inputValue(), "Question saved before rejection");
+});

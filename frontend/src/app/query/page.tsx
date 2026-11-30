@@ -328,8 +328,11 @@ function QueryContent() {
   }, []);
 
 
+  // Only the newest list request may replace the sidebar, so a slow earlier response cannot hide a new conversation.
+  const listVersion = useRef(0);
   const loadConversations = useCallback(() => {
-    return listConversations().then(setConversations).catch((e) => {
+    const version = ++listVersion.current;
+    return listConversations().then(list => { if (version === listVersion.current) setConversations(list); }).catch((e) => {
       console.error("Failed to load conversations:", e);
     });
   }, []);

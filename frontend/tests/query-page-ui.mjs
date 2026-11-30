@@ -386,11 +386,16 @@ test("a rejected Send keeps its draft and an accepted Send clears only that draf
   await page.getByText("The answer failed. Your question was not answered.").waitFor();
   await ready();
   assert.equal(await composer.inputValue(), question, "A rejected Send keeps the text");
+  await page.getByRole("list", { name: "Saved conversations" }).getByRole("listitem").first().waitFor();
+  reject = false;
+  await page.getByRole("button", { name: "Retry", exact: true }).last().click();
+  await page.getByText("Synthetic accepted answer").waitFor();
+  await ready();
+  assert.equal(await composer.inputValue(), "", "An accepted Retry of the draft clears it");
   await page.reload();
   await ready();
   assert.equal(await composer.inputValue(), "", "Plain Ask is the new conversation after refresh");
 
-  reject = false;
   await composer.fill(question);
   await send();
   await page.getByText("Synthetic accepted answer").waitFor();
@@ -403,9 +408,9 @@ test("a rejected Send keeps its draft and an accepted Send clears only that draf
   assert.equal(await composer.inputValue(), "Unrelated text\nstill typing", "A suggestion keeps unrelated composer text");
   await page.reload();
   await ready();
-  // The rejected Send's conversation keeps its draft; the accepted one keeps only the unrelated text.
+  // Only the unrelated text remains; both accepted drafts are gone.
   const drafts = await page.evaluate(() => Object.values(JSON.parse(sessionStorage.getItem("ask-drafts"))));
-  assert.deepEqual(drafts.sort(), [question, "Unrelated text\nstill typing"].sort());
+  assert.deepEqual(drafts, ["Unrelated text\nstill typing"]);
 });
 
 test("a draft link fills the composer once and a returning draft never sends", async t => {

@@ -397,6 +397,7 @@ function QueryContent() {
         convId = conv.id as string;
         activeConversation.current = convId;
         setActiveConvId(convId);
+        loadConversations();
         // The new conversation's composer text now belongs to the saved conversation.
         writeDraft(convId, readDrafts()[""] ?? "");
         writeDraft("", "");
@@ -424,7 +425,8 @@ function QueryContent() {
       if (!convId) throw new Error("The conversation could not be saved");
       const submitted = convId;
       const accepted = () => {
-        if (question) return;
+        // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
+        if (text.trim() !== q) return;
         writeDraft(submitted, "", text);
         if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
       };

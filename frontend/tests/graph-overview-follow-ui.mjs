@@ -195,6 +195,16 @@ try {
   await settle();
   assert.ok((await compare(before, await frame())).moved.length > 100, 'a fresh entry fits the map instead');
 
+  // A selected link whose details fail to load keeps its inspector, with Retry and Clear selection.
+  let failing = true;
+  await page.route('**/api/graph/node/**', route => (failing ? route.fulfill({ status: 503, json: { detail: 'Neo4j is down' } }) : route.fallback()));
+  await page.reload();
+  await link.getByText('This link did not load.').waitFor();
+  failing = false;
+  await link.getByRole('button', { name: 'Retry' }).click();
+  await link.getByRole('article').first().waitFor();
+  await page.unroute('**/api/graph/node/**');
+
   // 6. Explicit links to the other views still open them.
   await page.goto(`${base}/graph?view=overview&sel=grp:nb-money-0`);
   await panel.getByRole('button', { name: 'Open Harbor Mutual Insurance in Focus' }).click();

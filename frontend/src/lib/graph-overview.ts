@@ -58,15 +58,15 @@ export function readOverview(response: OverviewResponse): { nodes: OverviewNode[
 }
 
 /**
- * The pairs the map draws: never the owner's; the family filter hides a pair only when none of its families is shown.
- * Dates, document types and confidence do not apply to merged pairs.
+ * The pairs the map draws: never the owner's; the family filter hides a pair only when none of its families is shown,
+ * and each pair keeps only its shown families. Dates, document types and confidence do not apply to merged pairs.
  */
 export function overviewLinks(links: OverviewLink[], owner: number | null, filters: Pick<GraphFilters, "families" | "support" | "minDocs">): OverviewLink[] {
   const shown = OVERVIEW_FAMILIES.reduce((mask, family, bit) => filters.families.includes(family) ? mask | (1 << bit) : mask, 0);
   return links.filter(link => link.source !== owner && link.target !== owner && (link.families & shown) !== 0
     && (filters.support === "all" || (filters.support === "supported" ? link.support !== 2 : link.support === 2))
     // A pair without document records stays at the default of 1 document.
-    && (filters.minDocs <= 1 || link.weight >= filters.minDocs));
+    && (filters.minDocs <= 1 || link.weight >= filters.minDocs)).map(link => ({ ...link, families: link.families & shown }));
 }
 
 /**

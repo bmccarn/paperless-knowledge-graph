@@ -229,7 +229,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       const a = map.groupOf[link.source], b = map.groupOf[link.target];
       const between = !zoomed && a !== b;
       // Map zoom draws only the strongest links between groups, fainter than the groups; a selected group's stand out.
-      if (between && !bridges.has(index)) return;
+      if (between && !bridges.has(index) && !related?.has(index)) return;
       const selected = between && selectedGroup !== null && (a === selectedGroup || b === selectedGroup);
       const width = zoomed ? linkWidth(link.weight) : selected ? 1.25 : 1;
       const dash = between ? [2, 3] : zoomed && link.support === 2 ? [6, 4] : [];

@@ -476,7 +476,22 @@ export function OverviewPage() {
             onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} />
         : selectedLink && links.summary
           ? <LinkInspector summary={links.summary} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />
-          : null;
+          : linkFrom
+            ? (
+              <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: link">
+                <Button variant="ghost" size="icon-sm" aria-label="Clear selection" onClick={() => navigate({ selection: null })} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
+                {links.error ? (
+                  <Alert className="mt-8">
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                      This link did not load.
+                      <Button size="xs" variant="outline" onClick={links.retry}>Retry</Button>
+                    </AlertDescription>
+                  </Alert>
+                ) : links.summary
+                  ? <p className="mt-8 copy-14 text-fg-muted">This link is no longer in the archive.</p>
+                  : <p role="status" className="mt-8 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading the link</p>}
+              </div>)
+            : null;
     body = (
       <div className="flex min-h-0 flex-1">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">

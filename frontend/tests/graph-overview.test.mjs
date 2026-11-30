@@ -95,6 +95,7 @@ test("the family filter hides a pair only when none of its families is shown", (
   const keys = list => list.map(link => `${link.source}-${link.target}`);
   assert.deepEqual(keys(overviewLinks(links, 0, filters())), ["1-2", "2-3", "4-5"], "the owner's pairs go; a pair without records stays");
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ families: ["money"] }))), ["1-2"]);
+  assert.deepEqual(overviewLinks(links, 0, filters({ families: ["money"] })).map(link => link.families), [0b10], "a pair keeps only its shown families");
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ support: "supported" }))), ["1-2", "4-5"]);
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ support: "inferred" }))), ["2-3"]);
   assert.deepEqual(keys(overviewLinks(links, 0, filters({ minDocs: 2 }))), ["1-2"]);

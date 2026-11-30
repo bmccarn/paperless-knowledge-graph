@@ -16,7 +16,6 @@ const sourceSerif = Source_Serif_4({
 });
 
 export const metadata: Metadata = {
-  title: "Knowledge Graph",
   description: "Paperless Knowledge Graph Explorer",
   icons: {
     icon: "/favicon.ico",

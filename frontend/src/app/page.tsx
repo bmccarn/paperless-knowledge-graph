@@ -30,6 +30,7 @@ import {
 } from "@/lib/api";
 import type { FreshnessDocumentRef, FreshnessStatus, HealthyStatusResponse } from "@/lib/types";
 import { ChevronDown, CircleAlert, CircleCheck, CircleX, Search, SkipForward, TriangleAlert } from "lucide-react";
+import { PageTitle } from "@/components/page-title";
 
 interface TaskProgress {
   status: string;
@@ -306,7 +307,7 @@ export default function DashboardPage() {
 
   const frame = (children: ReactNode) => (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[1280px] space-y-6 p-4 md:px-12 md:py-10">{children}</div>
+      <div className="mx-auto max-w-[1280px] space-y-6 p-4 md:px-12 md:py-10"><PageTitle name="Status" />{children}</div>
       <Toaster toast={toast} onDismiss={() => setToast(null)} />
     </div>
   );

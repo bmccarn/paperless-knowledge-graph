@@ -17,6 +17,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { errMsg } from "@/lib/utils";
 import { getDocumentDetail, postDocumentFeedback, resolveDocumentFeedback, postReindexDoc, getPaperlessDocUrl, usePaperlessUrl } from "@/lib/api";
 import { ArrowLeft, ExternalLink, FileText, RefreshCw, ThumbsDown, ChevronDown } from "lucide-react";
+import { PageTitle } from "@/components/page-title";
 
 interface DetailPayload {
   paperless: Record<string, unknown>;
@@ -138,6 +139,7 @@ export default function DocumentDetailPage() {
 
   if (loading && !detail) {
     return <div className="space-y-6 p-4 md:px-12 md:py-10" aria-busy="true" aria-label="Loading document">
+      <PageTitle name="Loading document" />
       <h1 className="page-title">Documents</h1>
       <Skeleton className="h-8 w-2/3" />
       <Skeleton className="h-36 w-full" />
@@ -146,6 +148,7 @@ export default function DocumentDetailPage() {
   }
   if (!detail) {
     return <div className="space-y-4 p-4 md:px-12 md:py-10">
+      <PageTitle name="Document not found" />
       <h1 className="page-title">Document not found</h1>
       <p role="alert" className="copy-14 text-fg-muted">{error || "We could not load this document."}</p>
       <div className="flex flex-wrap items-center gap-4">
@@ -164,6 +167,7 @@ export default function DocumentDetailPage() {
 
   return (
     <div className="h-full overflow-y-auto">
+      <PageTitle name={`${title} · Document ${docId}`} />
       <div className="mx-auto max-w-6xl space-y-8 p-4 md:px-12 md:py-10">
         <header className="space-y-4">
           <Link href="/documents" className="inline-flex min-h-11 items-center gap-2 label-13 text-fg-muted underline underline-offset-4 md:min-h-0">

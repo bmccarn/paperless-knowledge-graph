@@ -1,5 +1,6 @@
 "use client";
 
+import { PageTitle } from "@/components/page-title";
 import { TimelineDates, TimelineEvent, TimelineReceipt } from "@/components/timeline-dates";
 import { QuestionCoverage, QuestionCoverageReceipt } from "@/components/question-coverage";
 import { ClaimProse } from "@/components/claim-prose";
@@ -780,13 +781,16 @@ function QueryContent() {
 
 export default function QueryPage() {
   return (
-    <Suspense fallback={
-      <div className="flex h-full flex-col items-center justify-center gap-4">
-        <h1 className="page-title">Ask</h1>
-        <Loader2 className="h-8 w-8 animate-spin text-primary/40" />
-      </div>
-    }>
-      <QueryContent />
-    </Suspense>
+    <>
+      <PageTitle name="Ask" />
+      <Suspense fallback={
+        <div className="flex h-full flex-col items-center justify-center gap-4">
+          <h1 className="page-title">Ask</h1>
+          <Loader2 className="h-8 w-8 animate-spin text-primary/40" />
+        </div>
+      }>
+        <QueryContent />
+      </Suspense>
+    </>
   );
 }

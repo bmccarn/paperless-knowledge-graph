@@ -6,6 +6,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { API_URL } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { PageTitle } from "@/components/page-title";
 
 interface LogLine {
   timestamp: string;
@@ -145,6 +146,7 @@ export default function DebugPage() {
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 p-4 md:px-12 md:py-10">
       <header className="flex flex-wrap items-center justify-between gap-3">
+        <PageTitle name="Logs" />
         <h1 className="page-title">Logs</h1>
         <span role="status" className="inline-flex items-center gap-2 label-13 text-fg-muted">
           {connected ? <CheckCircle2 className="size-4" aria-hidden="true" /> : <AlertCircle className="size-4" aria-hidden="true" />}

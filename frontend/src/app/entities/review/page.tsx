@@ -30,6 +30,7 @@ import {
 } from "@/lib/api";
 import { errMsg } from "@/lib/utils";
 import { AlertCircle, GitMerge, Info, RefreshCw, Split, TriangleAlert, Undo2, X } from "lucide-react";
+import { PageTitle } from "@/components/page-title";
 
 interface Entity { uuid: string; name: string; properties: Record<string, unknown> }
 
@@ -245,6 +246,7 @@ export default function EntityReviewPage() {
       <div className="mx-auto max-w-[1280px] space-y-6 p-4 md:px-12 md:py-10">
         <header className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
+            <PageTitle name="Entities" />
             <h1 className="page-title">Entities</h1>
             <p className="copy-14 text-fg-muted">
               Review possible duplicates before they merge. You can undo a merge from{" "}

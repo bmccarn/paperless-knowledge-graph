@@ -54,6 +54,15 @@ test("direct entry titles every destination", { timeout: 120000 }, async t => {
   }
 });
 
+test("server HTML names the graph tab before hydration", async t => {
+  const context = await browser.newContext({ javaScriptEnabled: false });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.goto(`${base}/graph?focus=nb-rowan&view=table`);
+  assert.equal(await page.title(), `Graph${suffix}`);
+  assert.equal(await page.locator("head > title").count(), 1);
+});
+
 test("in-app navigation, Back and Forward update the title", { timeout: 60000 }, async t => {
   const page = await newPage(t);
   await page.goto(`${base}/query`);

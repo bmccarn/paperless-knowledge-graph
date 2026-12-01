@@ -10,13 +10,14 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getGraphNodeSummary, getGraphOverview, getGraphRelationships } from "@/lib/api";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { getGraphNodeSummary, getGraphOverview } from "@/lib/api";
 import { kindColor, nodeKind, nodeLabelText, NODE_LABELS, type Kind } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
 import { defaultFilters, filterUrl, ownerHidden, parseFilters, type GraphFilters } from "@/lib/graph-filters";
 import { plural, rankLinks } from "@/lib/graph-inspector";
 import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
-import { bridgeLinks, drawnPair, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { accountMatches, bridgeLinks, DENSITIES, densityLinks, drawnPair, parseDensity, type Density, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -26,7 +27,7 @@ import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
 import type { OverviewCamera } from "./overview-canvas";
 import { Toggle } from "./path-view";
-import { EntityRelationships, PairPanel } from "./overview-relationships";
+import { EntityRelationships, OmittedPanel, PairPanel, useMatches } from "./overview-relationships";
 import { ViewSheet, ViewSwitcher } from "./view-switcher";
 
 const OverviewCanvas = dynamic(() => import("./overview-canvas").then(module => module.OverviewCanvas), { ssr: false });
@@ -105,20 +106,6 @@ function useOverviewMap(filters: GraphFilters) {
   };
 }
 
-/** The exact number of relationships that match the filters, from the paged route; null while loading or after a failure. */
-function useRelationshipTotal(params: Record<string, string>) {
-  const key = JSON.stringify(params);
-  const [result, setResult] = useState<{ key: string; total: number | null; failed: boolean } | null>(null);
-  useEffect(() => {
-    let active = true;
-    getGraphRelationships({ ...JSON.parse(key), limit: "1" }).then(
-      page => { if (active) setResult({ key, total: page.total, failed: false }); },
-      () => { if (active) setResult({ key, total: null, failed: true }); });
-    return () => { active = false; };
-  }, [key]);
-  return result?.key === key ? result : null;
-}
-
 type Summary = { id: string; attempt: number; summary?: NodeSummary; error?: string };
 
 /** The selected entity's links and their documents, fetched on selection; the map holds merged pairs only. */
@@ -151,7 +138,7 @@ const KIND_NAMES: Record<Kind, string> = { people: "People", org: "Organizations
   thing: "Things", health: "Health", time: "Time", docs: "Documents", unknown: "Other" };
 
 /** Only what is drawn: kind colors at map zoom, shapes and line styles at detail zoom. Collapsed until opened, as on Focus. */
-function OverviewLegend({ map, detail }: { map: OverviewMap; detail: boolean }) {
+function OverviewLegend({ map, detail, density }: { map: OverviewMap; detail: boolean; density: Density }) {
   const { kinds, labels, inferred, between } = useMemo(() => {
     const seen = new Set(map.nodes.filter((_, at) => !Number.isNaN(map.positions[at * 2])).map(node => node.label));
     return { kinds: (Object.keys(KIND_NAMES) as Kind[]).filter(kind => [...seen].some(label => nodeKind(label).kind === kind)),
@@ -173,7 +160,7 @@ function OverviewLegend({ map, detail }: { map: OverviewMap; detail: boolean }) 
       <ul aria-label="Links" className="flex flex-wrap gap-x-4 gap-y-1">
         {detail && line(undefined, "Supported")}
         {detail && inferred && line("6 4", "Inferred")}
-        {!detail && between && line("2 3", "Strongest links between groups", "var(--border)")}
+        {!detail && between && (density === "full" ? line(undefined, "Links between groups", "var(--border)") : line("2 3", "Strongest links between groups", "var(--border)"))}
       </ul>
       <p className="label-12 text-fg-muted">
         {detail ? "Size: evidence documents. Zoom out for the map of groups." : "Dots show kind by color. Zoom in for shapes, sizes and names."}
@@ -182,12 +169,21 @@ function OverviewLegend({ map, detail }: { map: OverviewMap; detail: boolean }) 
   );
 }
 
-/** "Map of the archive: …", with the relationships that match and what the map leaves out. */
-function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: { total: number | null; failed: boolean } | null) {
+type Counts = { total: number | null; loaded: number; represented: number; omitted: number; complete: boolean; error: string | null; restarts: number };
+
+/** "Map of the archive: …", with the relationships that match, how many are loaded, drawn and omitted, and what the map leaves out. */
+function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: Counts) {
   const drawn = map.groups.reduce((sum, group) => sum + group.members.length, 0) + map.small.reduce((sum, set) => sum + set.length, 0);
   const parts = [`Map of the archive: ${count(drawn)} ${drawn === 1 ? "entity" : "entities"} in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}.`];
-  if (relationships?.total != null) parts.push(`${count(relationships.total)} ${relationships.total === 1 ? "relationship matches" : "relationships match"} the filters.`);
-  else if (relationships?.failed) parts.push("The relationship count did not load.");
+  const { total, loaded, represented, omitted, complete, error, restarts } = relationships;
+  if (total !== null) {
+    parts.push(`${count(total)} ${total === 1 ? "relationship matches" : "relationships match"} the filters.`);
+    // A line stands for every relationship of its pair, so the drawn count is of relationships, not lines.
+    parts.push(`${complete ? `All ${count(loaded)}` : count(loaded)} loaded: ${count(represented)} drawn on the map, ${count(omitted)} omitted.`);
+    if (!complete && total > loaded) parts.push(`${count(total - loaded)} not loaded yet.`);
+  }
+  if (error) parts.push(total !== null ? "Loading more matches stopped." : restarts ? "The archive kept changing while matches loaded." : "The relationship count did not load.");
+  else if (restarts) parts.push("The archive changed while matches loaded, so loading started again.");
   if (response.truncated) parts.push(`The map shows the ${count(response.nodes.length)} most linked entities.`);
   const only = [response.unlinked && `${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents`,
     map.ownerOnly && `${count(map.ownerOnly)} only to the owner`].filter(Boolean);
@@ -421,8 +417,16 @@ export function OverviewPage() {
   });
   const { response, map, error, retry } = useOverviewMap(filters);
   const ownerOff = ownerHidden(filters, "overview");
+  const density = parseDensity(params.get("density"));
+  const changeDensity = (next: Density) => {
+    const url = new URLSearchParams(params);
+    if (next === "low") url.delete("density");
+    else url.set("density", next);
+    router.replace(`/graph?${url}`, { scroll: false });
+  };
   const query = useMemo(() => relationshipParams(filters), [filters]);
-  const relationships = useRelationshipTotal(query);
+  const matches = useMatches(query);
+  const [omittedOpen, setOmittedOpen] = useState(false);
   // A phone opens on the list of groups; Map shows the canvas. Wider screens open on the map.
   const [listChoice, setList] = useState<boolean | null>(null);
   const list = listChoice ?? phone;
@@ -476,7 +480,11 @@ export function OverviewPage() {
   const total = response ? overviewLinks(pairs, response.owner, defaultFilters()).length : 0;
   const filterCount = useCallback((next: GraphFilters) => overviewLinks(pairs, response?.owner ?? null, next).length, [pairs, response]);
   const filterSheet = response && <GraphFiltersSheet filters={filters} view="overview" onChange={changeFilters} count={filterCount} />;
-  const text = map && response ? caption(map, response, ownerOff, relationships) : null;
+  // Counted without a selection: a selected group's extra lines do not change what the density represents.
+  const account = useMemo(() => map ? accountMatches(map, densityLinks(map.links, map.groupOf, density), matches.relationships) : null, [map, density, matches.relationships]);
+  const counts = { total: matches.total, loaded: matches.relationships.length, represented: account?.represented ?? 0,
+    omitted: account?.omitted.length ?? 0, complete: matches.complete, error: matches.error, restarts: matches.restarts };
+  const text = map && response ? caption(map, response, ownerOff, counts) : null;
   const filtering = filterChips(filters).length > 0;
 
   // The selection's inspector: beside the map from 1024 px, a sheet under it below, and in the phone list's sheet.
@@ -505,7 +513,10 @@ export function OverviewPage() {
                 ? <p className="mt-8 copy-14 text-fg-muted">This link is no longer in the archive.</p>
                 : <p role="status" className="mt-8 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading the link</p>}
             </div>)
-          : null;
+          : omittedOpen && account
+            ? <OmittedPanel key={JSON.stringify(query)} matches={matches} omitted={account.omitted} onClose={() => setOmittedOpen(false)} onSelectPair={selectPair}
+                nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
+            : null;
   useReturnFocus(inspector !== null);
   // A new selection or Show on map can remove the focused control; keep the keyboard position in the inspector.
   const aside = useRef<HTMLElement>(null);
@@ -569,9 +580,28 @@ export function OverviewPage() {
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
                   selectedPair={selectedPair} cameraKey={`${params.toString()}|${response.version}`}
                   onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onSelectPair={(a, b) => selectPair(map.nodes[a].id, map.nodes[b].id)} onReady={onReady}
-                  detail={detail} onDetail={setDetail} />}
-            <div className="absolute right-4 top-3 rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
-              <Toggle on={list} label="Show as list" onClick={() => setList(!list)} />
+                  detail={detail} onDetail={setDetail} density={density} members={matches.complete ? account?.members ?? null : null} />}
+            {/* One row that wraps on a narrow canvas; the gaps between the controls still reach the map. */}
+            <div className="pointer-events-none absolute inset-x-4 top-3 flex flex-wrap items-start gap-2 *:pointer-events-auto">
+              {!list && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <ToggleGroup type="single" aria-label="Density" value={density} onValueChange={value => { if (value) changeDensity(value as Density); }}
+                    className="border border-border-strong bg-surface p-1">
+                    {DENSITIES.map(level => <ToggleGroupItem key={level.id} value={level.id} className="h-8 px-2.5 label-13">{level.label}</ToggleGroupItem>)}
+                  </ToggleGroup>
+                  {/* After a failed page, the same place retries it; the pages before it stay loaded. */}
+                  <Button variant="outline" size="sm" className="h-10 bg-surface" disabled={matches.complete && density === "full"}
+                    onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
+                    {matches.error ? "Retry loading matches" : "Show every match"}
+                  </Button>
+                  <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedOpen} onClick={() => setOmittedOpen(value => !value)}>
+                    Omitted {count(counts.omitted)}
+                  </Button>
+                </div>
+              )}
+              <div className="ml-auto rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
+                <Toggle on={list} label="Show as list" onClick={() => setList(!list)} />
+              </div>
             </div>
             {!list && (
               <div role="group" aria-label="Zoom" className="absolute bottom-4 right-4 flex flex-col overflow-hidden rounded-(--r-ctl) border border-border-strong bg-surface">
@@ -583,7 +613,7 @@ export function OverviewPage() {
               </div>
             )}
           </section>
-          {!list && <OverviewLegend map={map} detail={detail} />}
+          {!list && <OverviewLegend map={map} detail={detail} density={density} />}
         </div>
         {inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
       </div>);

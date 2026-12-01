@@ -468,11 +468,77 @@ def overview_relationships():
 RELATIONSHIPS = overview_relationships()
 
 
+def dense_archive(entities=7500, pairs=15000):
+    """The desktop performance fixture: `pairs` relationships on distinct pairs of `entities`, one each, under the
+    Overview cap. Shaped like an archive: groups from about 400 entities down to 10, each a lead with members that
+    also link to siblings, 1,000 links between groups, and pairs for the small groups band. Seeded, so deterministic."""
+    state = [7]
+
+    def random():
+        state[0] = (state[0] * 1664525 + 1013904223) % 4294967296
+        return state[0] / 4294967296
+    labels = ['Person', 'Organization', 'Address', 'FinancialItem', 'Contract', 'InsurancePolicy', 'Product', 'Event', 'Condition', 'Location']
+    nodes = [[f'dense-{at:06d}', labels[int(random() * len(labels))], f'Entity {at}', 1 + int(random() ** 3 * 40), 0] for at in range(entities)]
+    seen, links = set(), []
+
+    def link(a, b):
+        source, target = min(a, b), max(a, b)
+        if a == b or (source, target) in seen:
+            return False
+        seen.add((source, target))
+        links.append([source, target, 1, 2 if random() < 0.2 else 0, 1 << int(random() * 10)])
+        return True
+    groups, at = [], 0
+    while at < entities - 1000:
+        size = min(max(10, int(400 / (1 + len(groups) / 2))), entities - 1000 - at)
+        groups.append(list(range(at, at + size)))
+        at += size
+    # Each group: its first entity leads, with the most evidence documents, and every member links to it.
+    for members in groups:
+        nodes[members[0]][3] = 60
+        for member in members[1:]:
+            link(members[0], member)
+    for _ in range(1000):
+        a, b = groups[int(random() * len(groups))], groups[int(random() * len(groups))]
+        if a is not b:
+            link(a[1 + int(random() * (len(a) - 1))], b[1 + int(random() * (len(b) - 1))])
+    while at + 1 < entities:
+        link(at, at + 1)
+        at += 2
+    while len(links) < pairs:
+        members = groups[int(random() * len(groups))]
+        link(members[1 + int(random() * (len(members) - 1))], members[1 + int(random() * (len(members) - 1))])
+    links.sort()
+    for source, target, *_ in links:
+        nodes[source][4] += 1
+        nodes[target][4] += 1
+    items = []
+    for n, (source, target, _, support, families) in enumerate(links):
+        family = OV_FAMILIES[families.bit_length() - 1]
+        start, end = nodes[source][0], nodes[target][0]
+        inferred = support == 2
+        items.append({'key': f'{start}~{OV_TYPES[family]}~{end}', 'source': start, 'target': end, 'type': OV_TYPES[family], 'family': family,
+                      'support_state': 'inferred' if inferred else 'supported', 'stated_count': 0 if inferred else 1, 'inferred_count': int(inferred),
+                      'records': [{'doc_id': 9000 + n % 301, 'inferred': inferred, 'confidence': 0.8}]})
+    items.sort(key=lambda item: item['key'])
+    overview = {'version': hashlib.sha256(json.dumps([item['key'] for item in items]).encode()).hexdigest(),
+                'columns': ['id', 'label', 'name', 'evidence_doc_count', 'link_count'], 'nodes': nodes,
+                'links': links, 'link_columns': ['source', 'target', 'weight', 'support', 'families'],
+                'owner': None, 'unlinked': 0, 'truncated': False}
+    return overview, items
+
+
+# The archive that /graph/overview and /graph/relationships serve: POST /_fixture/archive selects it, /_fixture/reset restores it.
+ARCHIVES = {'default': lambda: (OVERVIEW, RELATIONSHIPS), 'dense': dense_archive}
+ARCHIVE = {'name': 'default', 'data': (OVERVIEW, RELATIONSHIPS)}
+
+
 def relationship_page(get):
-    owner = OVERVIEW['nodes'][OVERVIEW['owner']][0]
+    overview, relationships = ARCHIVE['data']
+    owner = overview['nodes'][overview['owner']][0] if overview['owner'] is not None else None
     families = get('families', None)
     entity, neighbor, support, min_docs = get('entity'), get('neighbor'), get('support', 'all'), int(get('min_docs', '1'))
-    matches = [item for item in RELATIONSHIPS
+    matches = [item for item in relationships
                if not (get('owner') == 'hide' and owner in (item['source'], item['target']))
                and (families is None or item['family'] in families.split(','))
                and (not entity or entity in (item['source'], item['target']))
@@ -481,9 +547,9 @@ def relationship_page(get):
                and (min_docs <= 1 or len(item['records']) >= min_docs)]
     limit = int(get('limit', '500'))
     page = [item for item in matches if item['key'] > get('after', '')][:limit]
-    names = {row[0]: {'label': row[1], 'name': row[2]} for row in OVERVIEW['nodes']}
+    names = {row[0]: {'label': row[1], 'name': row[2]} for row in overview['nodes']}
     docs = sorted({record['doc_id'] for item in page for record in item['records']})
-    return {'version': OVERVIEW['version'], 'total': len(matches), 'relationships': page,
+    return {'version': overview['version'], 'total': len(matches), 'relationships': page,
             'next': page[-1]['key'] if page and page[-1]['key'] < matches[-1]['key'] else None, 'owner': owner,
             'nodes': {end: names[end] for item in page for end in (item['source'], item['target'])},
             'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in docs}}
@@ -896,7 +962,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({'links': links, 'total': total, 'truncated': total > len(links),
                                    'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in documents}})
             if route == '/graph/overview':
-                return self.reply(OVERVIEW)
+                return self.reply(ARCHIVE['data'][0])
             if route == '/graph/relationships':
                 return self.reply(relationship_page(get))
             if route == '/graph/paths':
@@ -981,7 +1047,14 @@ class Handler(BaseHTTPRequestHandler):
                 REVIEWED.clear()
                 MERGES.clear()
                 PROCESSED.update({doc['paperless_id']: NOW for doc in DOCS})
+                ARCHIVE.update(name='default', data=(OVERVIEW, RELATIONSHIPS))
                 return self.reply({'fixture': 'paperless-accuracy-ui-v1', 'status': 'reset'})
+            if route == '/_fixture/archive':
+                if body.get('name') not in ARCHIVES:
+                    return self.reply({'detail': 'Unknown fixture archive'}, 400)
+                if ARCHIVE['name'] != body['name']:
+                    ARCHIVE.update(name=body['name'], data=ARCHIVES[body['name']]())
+                return self.reply({'archive': body['name'], 'relationships': len(ARCHIVE['data'][1])})
             if route == '/_fixture/saved-answers':
                 saved_conversations()
                 return self.reply({'status': 'seeded'})

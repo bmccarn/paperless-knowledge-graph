@@ -468,14 +468,16 @@ function QueryContent() {
   };
 
   /** Shows the attempt's outcome, reading history again only when it lacks that outcome. Returns the history shown. */
-  const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean) => {
+  const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean,
+    earlier: AttemptStatus | null = null) => {
     const outcome = status && (status.assistant_message_id ?? status.question.message_id);
     if (outcome && !history.some(m => m.id === outcome)) {
       const fresh = await readHistory(convId, isCurrent);
       if (!fresh) return undefined;
       history = fresh;
     }
-    setMessages(withFailure(history, status));
+    // This tab's own earlier attempt keeps its failure when a newer attempt ends after it.
+    setMessages(withFailure(withFailure(history, earlier), status));
     setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
     return history;
   };
@@ -725,11 +727,13 @@ function QueryContent() {
       // Send stays disabled until the status reads show whether a question is still running here.
       const { pending } = readTab();
       const mine = pending?.conversation === conv.id ? pending : undefined;
+      let ownStatus: AttemptStatus | null = null;
       if (mine) {
         // The first history read can precede the question's admission, so the status supplies it if needed.
         const own = await followAttempt(conv.id, mine.id, isCurrent, true);
         if (own === undefined) return;
         const draft = (readDrafts()[conv.id] ?? "").trim();
+        ownStatus = own;
         if (own) {
           settlePending(mine.id);
           accepted(conv.id, mine.question);
@@ -741,13 +745,13 @@ function QueryContent() {
           setInput(mine.question);
           writeDraft(conv.id, mine.question);
           setQueryMode(mine.mode);
-          setSelectedModel(mine.model ?? defaultModel);
+          setSelectedModel(mine.model ?? "");
         }
       }
       // The latest attempt can be another reader's, newer than this tab's own.
       const status = await followAttempt(conv.id, undefined, isCurrent, true);
       if (status === undefined) return;
-      await showOutcome(conv.id, history, status, isCurrent);
+      await showOutcome(conv.id, history, status, isCurrent, ownStatus);
     } catch (e) {
       if (!isCurrent()) return;
       if (e instanceof ApiError && e.status === 404) setMissing(true);
@@ -985,7 +989,7 @@ function QueryContent() {
           <div className="max-w-3xl min-[1180px]:max-w-[996px] mx-auto space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="question" className="label-14 shrink-0">Ask a question</label>
-              <QueryModel models={models} value={selectedModel} defaultModel={defaultModel} onChange={setSelectedModel} />
+              <QueryModel models={models} value={selectedModel || defaultModel} defaultModel={defaultModel} onChange={setSelectedModel} />
             </div>
             <form onSubmit={(e) => { e.preventDefault(); handleSubmit(); }} className="flex gap-2 items-end">
               <Textarea

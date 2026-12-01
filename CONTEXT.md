@@ -28,7 +28,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Query mode**: `quick`, `deep`, `timeline`, or `strict`; selects retrieval and answer-processing behavior independently of the selected model.
 
-**Ask attempt**: One tracked question in a saved conversation, identified by the client's optional `submission_id`. Its question and running record are saved together before any model call, and its answer and success are saved together. A conversation has at most one running attempt. Untracked queries create no attempt.
+**Ask attempt**: One tracked question in a saved conversation, identified by the client's optional `submission_id`. Its question and running record are saved together before any model call, and its answer and success are saved together. A conversation has at most one running attempt. An attempt whose API process lost its worker is **interrupted**; only an explicit Retry runs its saved question again, as a new attempt on the same user turn. Untracked queries create no attempt.
 
 **Answer model**: The request-selected route for ordinary final synthesis. Existing failure handling can use a fallback route or an audited helper draft; the optional question pipeline uses Strands composition. JSON retrieval helpers use the configured primary route, then the fallback after parse errors or rate limits. Query cache identity includes the helper route. Strands planning and auditing use their separately configured route.
 

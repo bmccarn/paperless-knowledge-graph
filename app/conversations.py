@@ -114,7 +114,17 @@ INIT_SQL = """
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_attempts_running
         ON ask_attempts(conversation_id) WHERE state = 'running';
+
+    -- The boot (API process) whose worker runs the attempt. Rows from before this column have none.
+    ALTER TABLE ask_attempts ADD COLUMN IF NOT EXISTS owner UUID;
 """
+
+# This boot's ID. Attempt writes are fenced by it, and startup interrupts running attempts of earlier boots.
+OWNER = uuid.uuid4()
+# Attempts whose worker is running or finalizing in this process.
+_live: set[uuid.UUID] = set()
+# Terminal outcomes this process could not save; the next status read of the conversation saves them.
+_unsettled: dict[uuid.UUID, tuple[str, Optional[str]]] = {}
 
 
 async def init():
@@ -124,7 +134,18 @@ async def init():
 
     async with _pool.acquire() as conn:
         await conn.execute(INIT_SQL)
-    logger.info("Conversation tables initialized")
+    interrupted = await reconcile_prior_boots()
+    logger.info("Conversation tables initialized; %d Ask attempts of an earlier boot interrupted", interrupted)
+
+
+async def reconcile_prior_boots() -> int:
+    """Interrupt the running attempts of earlier boots: their workers ended with that process. Run before serving reads."""
+    async with _pool.acquire() as conn:
+        result = await conn.execute("""
+            UPDATE ask_attempts SET state = 'interrupted', finished_at = NOW()
+            WHERE state = 'running' AND owner IS DISTINCT FROM $1
+        """, OWNER)
+    return int(result.split()[-1])
 
 
 async def close():
@@ -366,13 +387,15 @@ async def get_conversation_history(conv_id: str, limit: int | None = 10) -> list
         return await _recent_history(conn, conv_id, limit)
 
 
-async def _recent_history(conn, conv_id: str, limit: int | None = 10) -> list[dict]:
+async def _recent_history(conn, conv_id: str, limit: int | None = 10, before: Optional[uuid.UUID] = None) -> list[dict]:
+    """The latest turns, or with `before`, the latest turns saved before that message."""
     msgs = await conn.fetch("""
         SELECT role, content FROM conversation_messages
         WHERE conversation_id = $1
+          AND ($3::uuid IS NULL OR created_at < (SELECT created_at FROM conversation_messages WHERE id = $3))
         ORDER BY created_at DESC
         LIMIT $2
-    """, uuid.UUID(conv_id), limit)
+    """, uuid.UUID(conv_id), limit, before)
     # Return in chronological order
     return [{"role": m["role"], "content": m["content"]} for m in reversed(msgs)]
 
@@ -386,9 +409,15 @@ class AttemptConflict(Exception):
 
 
 async def start_attempt(conv_id: str, attempt_id: uuid.UUID, question: str, mode: str,
-                        submitted_model: Optional[str], resolved_model: str) -> list[dict]:
-    """Save the question and its running attempt together, or neither; return the history it follows."""
-    digest = hashlib.sha256(json.dumps([conv_id, question, mode, submitted_model]).encode()).hexdigest()
+                        submitted_model: Optional[str], resolved_model: str,
+                        retry_of: Optional[uuid.UUID] = None) -> dict:
+    """Save the question and its running attempt together, or neither.
+
+    A retry reuses the saved question of `retry_of` with its mode and model, and saves no new user turn.
+    Returns the question, mode and model to run, and the history that precedes the question."""
+    request = [conv_id, question, mode, submitted_model] if retry_of is None else [conv_id, "retry", str(retry_of)]
+    digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()
+    live = False
     async with _pool.acquire() as conn:
         try:
             async with conn.transaction():
@@ -405,23 +434,49 @@ async def start_attempt(conv_id: str, attempt_id: uuid.UUID, question: str, mode
                     "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
                 if active is not None:
                     raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active)})
-                history = await _recent_history(conn, conv_id)
-                message = await _insert_message(conn, conv_id, "user", question)
+                if retry_of is None:
+                    history = await _recent_history(conn, conv_id)
+                    message_id = uuid.UUID((await _insert_message(conn, conv_id, "user", question))["id"])
+                    model = resolved_model
+                else:
+                    # Only the conversation's latest attempt, after it failed or was interrupted. A second reader's
+                    # retry of the same attempt finds the first one's attempt here and follows it.
+                    latest = await conn.fetchrow("""
+                        SELECT a.id, a.state, a.user_message_id, a.mode, a.model, m.content
+                        FROM ask_attempts a JOIN conversation_messages m ON m.id = a.user_message_id
+                        WHERE a.conversation_id = $1 ORDER BY a.started_at DESC, a.id LIMIT 1
+                    """, uuid.UUID(conv_id))
+                    if latest is None or latest["id"] != retry_of or latest["state"] not in ("failed", "interrupted"):
+                        raise AttemptConflict({"reason": "not_retryable",
+                                               "attempt_id": str(latest["id"]) if latest else None,
+                                               "state": latest["state"] if latest else None})
+                    message_id, question, mode, model = (latest["user_message_id"], latest["content"],
+                                                         latest["mode"], latest["model"])
+                    history = await _recent_history(conn, conv_id, before=message_id)
                 await conn.execute("""
-                    INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model)
-                    VALUES ($1, $2, $3, $4, $5, $6)
-                """, attempt_id, uuid.UUID(conv_id), uuid.UUID(message["id"]), digest, mode, resolved_model)
-            return history
+                    INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model, owner)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                """, attempt_id, uuid.UUID(conv_id), message_id, digest, mode, model, OWNER)
+                # Live before the commit makes the row readable, so a status read never takes it for an orphan.
+                _live.add(attempt_id)
+                live = True
+            return {"history": history, "question": question, "mode": mode, "model": model}
         except asyncpg.UniqueViolationError:
+            if live:
+                _live.discard(attempt_id)
             # The same ID was admitted at the same moment in another conversation.
             raise AttemptConflict({"reason": "submission_id_reused"})
+        except BaseException:
+            if live:
+                _live.discard(attempt_id)
+            raise
 
 
 async def set_attempt_step(attempt_id: str, step: str) -> None:
     async with _pool.acquire() as conn:
         await conn.execute(
-            "UPDATE ask_attempts SET step = $2 WHERE id = $1 AND state = 'running' AND step <> $2",
-            uuid.UUID(attempt_id), step)
+            "UPDATE ask_attempts SET step = $2 WHERE id = $1 AND state = 'running' AND owner = $3 AND step <> $2",
+            uuid.UUID(attempt_id), step, OWNER)
 
 
 async def complete_attempt(attempt_id: str, conv_id: str, content: str, **fields) -> dict:
@@ -430,23 +485,51 @@ async def complete_attempt(attempt_id: str, conv_id: str, content: str, **fields
         message = await _insert_message(conn, conv_id, "assistant", content, **fields)
         done = await conn.fetchval("""
             UPDATE ask_attempts SET state = 'succeeded', assistant_message_id = $3, finished_at = NOW()
-            WHERE id = $1 AND conversation_id = $2 AND state = 'running' RETURNING id
-        """, uuid.UUID(attempt_id), uuid.UUID(conv_id), uuid.UUID(message["id"]))
+            WHERE id = $1 AND conversation_id = $2 AND state = 'running' AND owner = $4 RETURNING id
+        """, uuid.UUID(attempt_id), uuid.UUID(conv_id), uuid.UUID(message["id"]), OWNER)
         if done is None:
+            # An interrupted or retried attempt's late answer is rolled back with this transaction.
             raise RuntimeError("Ask attempt is no longer running")
-        return message
+    _live.discard(uuid.UUID(attempt_id))
+    return message
 
 
-async def fail_attempt(attempt_id: str, error: str) -> None:
-    async with _pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE ask_attempts SET state = 'failed', error = $2, finished_at = NOW() WHERE id = $1 AND state = 'running'",
-            uuid.UUID(attempt_id), error)
+async def fail_attempt(attempt_id: str, error: Optional[str], state: str = "failed") -> None:
+    """End a running attempt as failed or interrupted. If the database is unavailable, a later status read saves it."""
+    attempt = uuid.UUID(attempt_id)
+    try:
+        async with _pool.acquire() as conn:
+            await conn.execute("""
+                UPDATE ask_attempts SET state = $3, error = $2, finished_at = NOW()
+                WHERE id = $1 AND state = 'running' AND owner = $4
+            """, attempt, error, state, OWNER)
+    except BaseException:
+        _unsettled[attempt] = (state, error)
+        raise
+    finally:
+        _live.discard(attempt)
+
+
+async def _settle_orphans(conn, conv_id: uuid.UUID) -> None:
+    """End this boot's running attempts that have no live worker, with the outcome the worker could not save.
+
+    A row that a late commit already ended (an answer saved before the connection dropped) is left as it is."""
+    rows = await conn.fetch("SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running' AND owner = $2",
+                            conv_id, OWNER)
+    for row in rows:
+        if row["id"] in _live:
+            continue
+        state, error = _unsettled.get(row["id"], ("interrupted", None))
+        await conn.execute("""
+            UPDATE ask_attempts SET state = $2, error = $3, finished_at = NOW() WHERE id = $1 AND state = 'running'
+        """, row["id"], state, error)
+        _unsettled.pop(row["id"], None)
 
 
 async def get_attempt_status(conv_id: str, attempt_id: Optional[uuid.UUID] = None) -> Optional[dict]:
     """Read one attempt of this conversation (the latest by default). Never starts model calls."""
     async with _pool.acquire() as conn:
+        await _settle_orphans(conn, uuid.UUID(conv_id))
         row = await conn.fetchrow("""
             SELECT a.id, a.state, a.step, a.mode, a.model, a.error, a.started_at,
                    a.user_message_id, a.assistant_message_id, m.content AS question,

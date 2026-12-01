@@ -1,8 +1,14 @@
-/** First-submit refresh and a shared reader against the real API and PostgreSQL with a gated query engine (issue #254). */
+/**
+ * First-submit refresh and a shared reader (issue #254), then API process replacement and Retry (issue #255),
+ * against the real API and PostgreSQL with a gated query engine.
+ */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { test, before, after } from "node:test";
 import { chromium } from "playwright";
 import { mkdir } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 
 const base = process.env.UI_TEST_BASE_URL;
 const backend = process.env.ASK_TEST_BACKEND;
@@ -46,7 +52,79 @@ test("a refreshed first question and a second reader follow one attempt to one s
     await page.getByRole("article", { name: "Answer" }).waitFor();
     assert.equal(await page.getByRole("heading", { name: "What premium does the synthetic statement list?", exact: true }).count(), 1);
   }
-  const counts = await (await fetch(`${backend}/_test/counts`)).json();
-  assert.deepEqual(counts, { engine_calls: 1, workers: 1, user_turns: 1, answers: 1 });
+  const { engine_calls, workers, user_turns, answers } = await (await fetch(`${backend}/_test/counts`)).json();
+  assert.deepEqual({ engine_calls, workers, user_turns, answers }, { engine_calls: 1, workers: 1, user_turns: 1, answers: 1 });
   if (artifacts) await second.page.screenshot({ path: `${artifacts}/shared-reader.png` });
+});
+
+const counts = async () => (await fetch(`${backend}/_test/counts`)).json();
+const shownSeconds = async page => Number((await page.locator("[role=status] [aria-hidden].tabular-nums").textContent()).replace(" s", ""));
+
+/** Starts the replacement API process on the same port and schema, and stops it gracefully after the test. */
+async function replacement(t) {
+  const child = spawn(process.env.PYTHON || "python3",
+    ["../tests/ask_browser_server.py", "--port", new URL(backend).port, "--schema", process.env.ASK_TEST_SCHEMA], { stdio: "inherit" });
+  const exited = once(child, "exit");
+  t.after(async () => { if (child.exitCode === null) { child.kill("SIGTERM"); await exited; } });
+  for (const deadline = Date.now() + 45000; Date.now() < deadline; await delay(100)) {
+    assert.equal(child.exitCode, null, "Replacement API exited before readiness");
+    try { if ((await (await fetch(`${backend}/_fixture`)).json()).fixture === "paperless-ask-real-api-v1") return; } catch { /* starting */ }
+  }
+  throw new Error("Replacement API not ready");
+}
+
+test("a question lost with its API process shows Interrupted to every reader, and Retry runs it once", async t => {
+  assert.ok(process.env.ASK_TEST_SCHEMA, "ASK_TEST_SCHEMA names the schema the replacement reuses");
+  const QUESTION = "Which policy number does the synthetic renewal show?";
+  assert.equal((await fetch(`${backend}/_test/hold`, { method: "POST" })).status, 200);
+  const first = await reader(t);
+  await first.page.goto(`${base}/query`);
+  await first.page.waitForFunction(() => document.getElementById("question") && !document.getElementById("question").disabled);
+  const composer = first.page.getByRole("textbox", { name: "Ask a question", exact: true });
+  await composer.fill(QUESTION);
+  await composer.press("Enter");
+  await first.status.getByText(STEP).waitFor();
+  const conversation = await first.page.evaluate(() => JSON.parse(sessionStorage.getItem("ask-tab")).conversation);
+
+  // The process ends without shutdown, before the answer is saved. Status reads fail until a replacement answers.
+  await fetch(`${backend}/_test/exit`, { method: "POST" });
+  await first.status.getByText("Reconnecting…").waitFor();
+  await replacement(t);
+
+  // The submitted settings, as saved; the page sends the default model it loaded.
+  const api = await (await fetch(`${backend}/conversations/${conversation}/status`)).json();
+  assert.deepEqual([api.state, api.mode, api.question.content], ["interrupted", "strict", QUESTION]);
+  const interrupted = async page => {
+    const outcome = page.getByRole("alert").filter({ hasText: "Interrupted" });
+    await outcome.getByText("The server stopped before it answered.", { exact: false }).waitFor();
+    assert.equal(await outcome.getByText(`Asked in Strict mode with ${api.model}`, { exact: true }).count(), 1);
+    assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1);
+    return outcome.getByRole("button", { name: "Retry" });
+  };
+  await interrupted(first.page);
+  await first.page.reload();
+  const firstRetry = await interrupted(first.page);
+  const second = await reader(t);
+  await second.page.goto(`${base}/query?conversation=${conversation}`);
+  const secondRetry = await interrupted(second.page);
+  assert.equal((await counts()).engine_calls, 0, "Refresh and a second reader start no model call");
+
+  // Both readers retry at once, one by keyboard: one new attempt, followed by both, with a fresh timer.
+  await firstRetry.focus();
+  await Promise.all([first.page.keyboard.press("Enter"), secondRetry.click()]);
+  for (const { status } of [first, second]) await status.getByText(STEP).waitFor();
+  for (const { page } of [first, second]) assert.ok(await shownSeconds(page) < 5);
+  assert.equal((await counts()).engine_calls, 1);
+
+  assert.equal((await fetch(`${backend}/_test/release`, { method: "POST" })).status, 200);
+  for (const { page } of [first, second]) {
+    await page.getByRole("article", { name: "Answer" }).getByTestId("verdict").waitFor();
+    assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1);
+    assert.equal(await page.getByText("Interrupted", { exact: true }).count(), 0);
+  }
+  const after = await counts();
+  assert.deepEqual([after.engine_calls, after.workers, after.user_turns, after.answers], [1, 1, 2, 2]);
+  assert.deepEqual([after.last_input.question, after.last_input.history, after.last_input.mode, after.last_input.model],
+    [QUESTION, [], "strict", api.model]);
+  if (artifacts) await second.page.screenshot({ path: `${artifacts}/retried-after-replacement.png` });
 });

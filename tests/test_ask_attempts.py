@@ -352,6 +352,76 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(retry.status_code, 200, retry.text)
             self.engine.release.clear()
 
+    async def assert_failed_and_reusable(self, conv_id, submission, label):
+        db = await self.other_connection()
+        row = await db.fetchrow("SELECT state, error FROM ask_attempts WHERE id = $1", submission)
+        self.assertEqual((row["state"], row["error"]), ("failed", main.QUERY_FAILED), label)
+        roles = await db.fetch("SELECT role FROM conversation_messages WHERE conversation_id = $1", uuid.UUID(conv_id))
+        self.assertEqual([r["role"] for r in roles], ["user"], label)
+        self.assertEqual(self.engine.calls, 0, label)
+        self.engine.release.set()
+        retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
+        self.assertEqual(retry.status_code, 200, (label, retry.text))
+        self.engine.release.clear()
+        self.engine.calls = 0
+
+    async def test_cancel_after_admission_commits_fails_the_attempt(self):
+        original = conversations.start_attempt
+        for path in ("/query", "/query/stream"):
+            conv_id, submission = await self.conversation(), uuid.uuid4()
+            committed, released = asyncio.Event(), asyncio.Event()
+
+            async def slow_release(*args):
+                history = await original(*args)
+                committed.set()
+                await released.wait()  # the connection release after COMMIT
+                return history
+
+            with patch.object(conversations, "start_attempt", slow_release):
+                request = asyncio.create_task(self.client.post(path, json=self.body(conv_id, submission)))
+                await asyncio.wait_for(committed.wait(), 2)
+                request.cancel()
+                await asyncio.sleep(0)
+                released.set()
+                await asyncio.gather(request, return_exceptions=True)
+            self.assertTrue(request.cancelled(), path)
+            await self.assert_failed_and_reusable(conv_id, submission, path)
+
+    async def test_cancelled_duplicate_admission_leaves_the_owner_running(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        owner = asyncio.create_task(self.client.post("/query", json=self.body(conv_id, submission)))
+        await asyncio.wait_for(self.engine.started.wait(), 2)
+        original, entered, gate = conversations.start_attempt, asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            entered.set()
+            await gate.wait()
+            return await original(*args)
+
+        with patch.object(conversations, "start_attempt", delayed):
+            duplicate = asyncio.create_task(self.client.post("/query", json=self.body(conv_id, submission)))
+            await asyncio.wait_for(entered.wait(), 2)
+            duplicate.cancel()
+            await asyncio.sleep(0)
+            gate.set()
+            await asyncio.gather(duplicate, return_exceptions=True)
+        self.assertEqual((await self.status(conv_id, submission)).json()["state"], "running")
+        self.engine.release.set()
+        self.assertEqual((await owner).status_code, 200)
+        self.assertEqual((await self.status(conv_id, submission)).json()["state"], "succeeded")
+        self.assertEqual(self.engine.calls, 1)
+
+    async def test_stream_worker_cancelled_before_its_first_step_fails_the_attempt(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        # Call the endpoint directly: its worker exists, and nothing has yielded to the loop since.
+        await main.query_stream(main.QueryRequest(**self.body(conv_id, submission)))
+        workers = list(main._background_workers)
+        self.assertEqual(len(workers), 1)
+        for worker in workers:  # as lifespan shutdown does
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await self.assert_failed_and_reusable(conv_id, submission, "stream worker")
+
     async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):
         self.engine.release.set()
         conv_id, other_conv, submission = await self.conversation(), await self.conversation(), uuid.uuid4()

@@ -83,9 +83,11 @@ FRESHNESS_CACHE_TTL_SECONDS = int(os.getenv("FRESHNESS_CACHE_TTL_SECONDS", "60")
 FRESHNESS_SAMPLE_LIMIT = int(os.getenv("FRESHNESS_SAMPLE_LIMIT", "50"))
 
 
-def _start_background_worker(coro):
-    """Keep dependency-using workers alive and drain them before shutdown."""
-    task = asyncio.create_task(coro)
+def _start_background_worker(coro, eager: bool = False):
+    """Keep dependency-using workers alive and drain them before shutdown.
+
+    An eager worker runs to its first await before this returns, so a cancel always reaches its handlers."""
+    task = asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True) if eager else asyncio.create_task(coro)
     _background_workers.add(task)
     task.add_done_callback(_background_workers.discard)
     return task
@@ -1060,11 +1062,21 @@ async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> tuple[Op
         return None, None
     if conv_id is None:
         raise HTTPException(status_code=422, detail="submission_id requires conversation_id")
+    admission = asyncio.ensure_future(conversations.start_attempt(
+        conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model))
     try:
-        history = await conversations.start_attempt(
-            conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model)
+        history = await asyncio.shield(admission)
     except conversations.AttemptConflict as exc:
         raise HTTPException(status_code=409, detail=exc.detail)
+    except asyncio.CancelledError:
+        # The admission can still commit. Only the request whose admission inserted the attempt may fail it.
+        try:
+            await admission
+        except Exception:
+            pass
+        else:
+            await _fail_attempt(str(req.submission_id))
+        raise
     return str(req.submission_id), history
 
 
@@ -1191,7 +1203,7 @@ async def query_stream(req: QueryRequest):
             await queue.put(None)  # sentinel
 
     # Start query as background task — runs to completion even if client disconnects
-    _start_background_worker(_run_query())
+    _start_background_worker(_run_query(), eager=attempt_id is not None)
 
     async def event_generator():
         try:

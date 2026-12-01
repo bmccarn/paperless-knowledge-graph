@@ -14,21 +14,6 @@ const open = async (width, height = 1024, options = {}) => {
   const page = await browser.newPage({ viewport: { width, height }, hasTouch: true, ...options });
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message));
-  // The archive canvas records where it draws each text, in page pixels, so a test can tap a group by its name.
-  await page.addInitScript(() => {
-    window.__texts = [];
-    const { clearRect, fillText } = CanvasRenderingContext2D.prototype;
-    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
-      if (this.canvas.isConnected) window.__texts = [];
-      return clearRect.apply(this, args);
-    };
-    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, ...rest) {
-      const at = new DOMPoint(x, y).matrixTransform(this.getTransform());
-      const { left, top } = this.canvas.getBoundingClientRect();
-      window.__texts.push({ text, x: left + at.x / devicePixelRatio, y: top + at.y / devicePixelRatio, width: this.measureText(text).width * this.getTransform().a / devicePixelRatio });
-      return fillText.call(this, text, x, y, ...rest);
-    };
-  });
   return page;
 };
 const box = locator => locator.boundingBox();
@@ -108,6 +93,19 @@ try {
     await page.close();
   }
 
+  // A landscape phone (844 x 390): the sheet is bounded, so the canvas keeps room and the shelf stays tappable.
+  {
+    const page = await open(844, 390);
+    await page.goto(`${base}/graph?focus=nb-rowan&sel=${encodeURIComponent(linkKey)}`);
+    await inspector(page).getByRole('button', { name: 'Clear selection' }).waitFor();
+    const area = await box(page.getByRole('region', { name: 'Graph workspace' }));
+    assert.ok(area.height >= 60, `landscape: the canvas keeps ${area.height} px`);
+    const chip = page.getByRole('region', { name: /^Evidence · / }).getByRole('link').first();
+    assert.equal(await hitHref(page, await box(chip)), await chip.getAttribute('href'), 'landscape: a tap on the first chip reaches it');
+    await page.screenshot({ path: path.join(artifacts, 'focus-844x390.png') });
+    await page.close();
+  }
+
   // 3. At 768 px: evidence from the archive map opens its document, and closing the sheet returns focus to its trigger.
   {
     const page = await open(768);
@@ -152,18 +150,21 @@ try {
   {
     const page = await open(390, 844, { isMobile: true });
     await page.goto(`${base}/graph?view=overview&owner=hide&sel=${encodeURIComponent(group)}`);
-    // The group's sheet over the list; closed, then the map.
-    await page.getByRole('dialog', { name: 'Harbor Mutual Insurance' }).waitFor();
-    await page.keyboard.press('Escape');
-    await page.waitForURL(url => !url.searchParams.has('sel'));
-    const caption = await page.getByRole('status').filter({ hasText: /^Map of the archive:/ }).textContent();
-    await page.getByRole('button', { name: 'Map', exact: true }).tap();
+    // The group's sheet over the list; "Show on map" keeps the group selected on the map.
+    const caption = await page.getByRole('status', { includeHidden: true }).filter({ hasText: /^Map of the archive:/ }).textContent();
+    await page.getByRole('dialog', { name: 'Harbor Mutual Insurance' }).getByRole('button', { name: 'Show on map' }).tap();
     await map(page).waitFor();
+    await inspector(page).getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('sel'), group, 'Show on map keeps the selection');
     assert.equal(new URL(page.url()).searchParams.get('owner'), 'hide', 'Map keeps the filters');
     assert.equal(await page.getByRole('status').filter({ hasText: /^Map of the archive:/ }).textContent(), caption, 'Map keeps the counts');
+    await inspector(page).getByRole('button', { name: 'Clear selection' }).tap();
+    await page.waitForURL(url => !url.searchParams.has('sel'));
 
     // Select on the map by touch: a group, an entity, then one of its relationships.
-    // A phone's map draws no group names, so tap around the middle of the map until a tap lands inside a group.
+    // A phone's map draws no group names, so at the fit view tap around its middle until a tap lands inside a group.
+    await page.getByRole('button', { name: 'Fit view' }).tap();
+    await page.waitForTimeout(600);
     const sheet = inspector(page);
     const area = await box(map(page));
     for (const [dx, dy] of [[0, 0], [0, 20], [20, 0], [0, -20], [-20, 0], [40, 40], [-40, 40], [40, -40], [-40, -40], [0, 60], [60, 0], [0, -60], [-60, 0]]) {
@@ -194,11 +195,12 @@ try {
     }
     assert.ok(reached, 'Tab reaches the source of the relationship in the sheet');
 
-    // Closing the sheet clears the selection and keeps the list.
+    // Closing the sheet clears the selection and keeps the list. Its opener left with the map, so focus goes to Map.
     await dialog.getByRole('button', { name: 'Clear selection' }).tap();
     await dialog.waitFor({ state: 'detached' });
     assert.equal(new URL(page.url()).searchParams.has('sel'), false);
     await page.getByRole('list', { name: 'Groups' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Map', exact: true }).evaluate(element => element === document.activeElement), true, 'focus goes to Map');
 
     // A group row opened by touch: closing its sheet returns focus to that row.
     const row = page.getByRole('list', { name: 'Groups' }).getByRole('button').first();
@@ -207,6 +209,17 @@ try {
     await groupSheet.getByRole('button', { name: 'Close' }).tap();
     await groupSheet.waitFor({ state: 'detached' });
     assert.equal(await row.evaluate(element => element === document.activeElement), true, 'focus returns to the group row');
+
+    // Keyboard only, from the list: a group, Show on map, an entity, one of its relationships and its source.
+    const press = async locator => { await locator.focus(); await page.keyboard.press('Enter'); };
+    await press(page.getByRole('list', { name: 'Groups' }).getByRole('button').first());
+    await press(page.getByRole('dialog').getByRole('button', { name: 'Show on map' }));
+    await press(inspector(page).getByRole('list', { name: /^The \d+ entities/ }).getByRole('button').first());
+    await press(inspector(page).getByRole('list', { name: /^Links of / }).getByRole('button').first());
+    const source = inspector(page).getByRole('link', { name: /^Open document/ }).first();
+    const href = await source.getAttribute('href');
+    await press(source);
+    await page.waitForURL(url => url.pathname === href);
     await page.close();
   }
   assert.deepEqual(errors, []);

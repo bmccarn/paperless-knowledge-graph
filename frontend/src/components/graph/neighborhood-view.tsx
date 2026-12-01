@@ -421,7 +421,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
           <aside
             key={sheetKey}
             aria-label="Evidence inspector"
-            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[300px]"} ${selected || leaf ? "" : "max-lg:hidden"}`}
+            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[min(300px,40dvh)]"} ${selected || leaf ? "" : "max-lg:hidden"}`}
           >
             {phone && selected && !isTable && !isTimeline && (
               <button type="button" aria-expanded={expanded} onClick={() => setExpandedSheet(expanded ? null : sheetKey)}

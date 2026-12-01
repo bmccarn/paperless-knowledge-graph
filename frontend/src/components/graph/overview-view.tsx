@@ -338,18 +338,23 @@ function GroupTable({ map, selected, onSelectGroup }: { map: OverviewMap; select
 
 /**
  * Phone: the groups as 56 px rows, and Map for the canvas. A row opens a sheet with its top entities, and a row there opens
- * Focus. Another selection, such as a relationship picked on the map, opens the map's inspector in the sheet.
+ * Focus. Another selection, such as a relationship picked on the map, opens the map's inspector in the sheet. The sheet's
+ * "Show on map" keeps the selection.
  */
 function PhoneGroups({ map, intro, selected, inspector, onSelectGroup, onOpen, onMap }: {
   map: OverviewMap; intro: string; selected: number | null; inspector: ReactNode; onSelectGroup: (group: number | null) => void;
   onOpen: (node: number, view: GraphView) => void; onMap: () => void;
 }) {
   const group = selected === null ? null : map.groups[selected];
+  const mapButton = useRef<HTMLButtonElement>(null);
+  // The control that had focus when the sheet opened; "Show as list" unmounts with the map, so Map takes its place.
+  const opener = useRef<Element | null>(null);
+  const showOnMap = <Button variant="outline" className="h-11 self-start" onClick={onMap}><MapIcon aria-hidden />Show on map</Button>;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="flex items-center gap-3 border-b px-4 py-3">
         <p className="min-w-0 flex-1 copy-14 text-fg-muted">{intro}</p>
-        <Button variant="outline" className="h-11 shrink-0" onClick={onMap}><MapIcon aria-hidden />Map</Button>
+        <Button ref={mapButton} variant="outline" className="h-11 shrink-0" onClick={onMap}><MapIcon aria-hidden />Map</Button>
       </div>
       <ul aria-label="Groups">
         {map.groups.map((item, index) => (
@@ -367,10 +372,17 @@ function PhoneGroups({ map, intro, selected, inspector, onSelectGroup, onOpen, o
       {map.small.length > 0 && <p className="px-4 py-4 label-13 text-fg-muted">And {plural(map.small.length, "small group")} of fewer than 4 entities.</p>}
       <Sheet open={group !== null || inspector !== null} onOpenChange={open => { if (!open) onSelectGroup(null); }}>
         <SheetContent side="bottom" showCloseButton={group !== null} {...(group ? {} : { "aria-describedby": undefined })}
+          onOpenAutoFocus={() => { opener.current = document.activeElement; }}
+          onCloseAutoFocus={event => {
+            if (opener.current instanceof HTMLElement && opener.current !== document.body && opener.current.isConnected) return;
+            event.preventDefault();
+            mapButton.current?.focus();
+          }}
           className={cn("max-h-[85vh] gap-0 overflow-y-auto rounded-t-xl", group ? "px-4 pt-4" : "p-0", "pb-[calc(16px+env(safe-area-inset-bottom))]")}>
           {group && selected !== null && <>
             <SheetTitle className="font-(family-name:--font-geist-serif-regular) text-lg font-normal">{groupName(map, selected)}</SheetTitle>
             <SheetDescription className="mt-1">{count(group.members.length)} entities and {plural(group.links, "link")}. Open one in Focus.</SheetDescription>
+            <div className="mt-3">{showOnMap}</div>
             <ul aria-label="Most documented" className="mt-3 border-t border-border">
               {group.members.slice(0, TOP_ENTITIES).map(node => (
                 <li key={node} className="border-b border-border">
@@ -383,7 +395,7 @@ function PhoneGroups({ map, intro, selected, inspector, onSelectGroup, onOpen, o
                 </li>))}
             </ul>
           </>}
-          {!group && inspector && <><SheetTitle className="sr-only">Evidence inspector</SheetTitle>{inspector}</>}
+          {!group && inspector && <><SheetTitle className="sr-only">Evidence inspector</SheetTitle><div className="px-4 pt-4">{showOnMap}</div>{inspector}</>}
         </SheetContent>
       </Sheet>
     </div>
@@ -564,7 +576,7 @@ export function OverviewPage() {
           </section>
           {!list && <OverviewLegend map={map} detail={detail} />}
         </div>
-        {inspector && <aside aria-label="Evidence inspector" className="h-[300px] shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
+        {inspector && <aside aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
       </div>);
   }
 

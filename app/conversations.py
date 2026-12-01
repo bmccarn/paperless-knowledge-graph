@@ -1,12 +1,14 @@
 """Persistent conversation storage using pgvector Postgres."""
 
 import asyncio
+import hashlib
 import logging
 import uuid
 import json
 from datetime import datetime, timezone
 from typing import Optional
 
+import asyncpg
 import httpx
 from app.config import settings
 from app.graph import graph_store, source_dates
@@ -66,40 +68,62 @@ async def _generate_title(message: str) -> str:
 _pool = None
 
 
+INIT_SQL = """
+    CREATE TABLE IF NOT EXISTS conversations (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title TEXT NOT NULL DEFAULT 'New conversation',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS conversation_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        sources JSONB,
+        entities JSONB,
+        confidence FLOAT,
+        query_time_ms INTEGER,
+        cached BOOLEAN DEFAULT FALSE,
+        follow_ups JSONB,
+        metadata JSONB,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_messages_conv
+        ON conversation_messages(conversation_id, created_at);
+
+    ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS metadata JSONB;
+
+    -- One row per tracked Ask submission; the client's submission ID is the attempt ID.
+    CREATE TABLE IF NOT EXISTS ask_attempts (
+        id UUID PRIMARY KEY,
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_message_id UUID NOT NULL REFERENCES conversation_messages(id) ON DELETE CASCADE,
+        assistant_message_id UUID REFERENCES conversation_messages(id) ON DELETE CASCADE,
+        request_digest TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'running',
+        step TEXT NOT NULL DEFAULT 'Starting',
+        error TEXT,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        finished_at TIMESTAMPTZ
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ask_attempts_running
+        ON ask_attempts(conversation_id) WHERE state = 'running';
+"""
+
+
 async def init():
     """Initialize connection pool and create tables."""
     global _pool
-    import asyncpg
     _pool = await asyncpg.create_pool(settings.postgres_dsn, min_size=1, max_size=5)
 
     async with _pool.acquire() as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS conversations (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                title TEXT NOT NULL DEFAULT 'New conversation',
-                created_at TIMESTAMPTZ DEFAULT NOW(),
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
-
-            CREATE TABLE IF NOT EXISTS conversation_messages (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                sources JSONB,
-                entities JSONB,
-                confidence FLOAT,
-                query_time_ms INTEGER,
-                cached BOOLEAN DEFAULT FALSE,
-                follow_ups JSONB,
-                metadata JSONB,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_messages_conv
-                ON conversation_messages(conversation_id, created_at);
-        """)
-        await conn.execute("ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS metadata JSONB")
+        await conn.execute(INIT_SQL)
     logger.info("Conversation tables initialized")
 
 
@@ -263,52 +287,70 @@ async def add_message(
 ) -> dict:
     """Add a message to a conversation."""
     async with _pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            INSERT INTO conversation_messages
-                (conversation_id, role, content, sources, entities, confidence,
-                 query_time_ms, cached, follow_ups, metadata)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            RETURNING id, created_at
-        """,
-            uuid.UUID(conv_id),
-            role,
-            content,
-            json.dumps(sources) if sources else None,
-            json.dumps(entities) if entities else None,
-            confidence,
-            query_time_ms,
-            cached,
-            json.dumps(follow_ups) if follow_ups else None,
-            json.dumps(metadata) if metadata else None,
-        )
+        return await _insert_message(conn, conv_id, role, content, sources, entities, confidence,
+                                     query_time_ms, cached, follow_ups, metadata)
 
-        # Set placeholder title from first user message (will be replaced by AI title from frontend)
-        if role == "user":
-            count = await conn.fetchval(
-                "SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = $1 AND role = 'user'",
-                uuid.UUID(conv_id),
+
+async def _insert_message(
+    conn,
+    conv_id: str,
+    role: str,
+    content: str,
+    sources: list = None,
+    entities: list = None,
+    confidence: float = None,
+    query_time_ms: int = None,
+    cached: bool = False,
+    follow_ups: list = None,
+    metadata: dict = None,
+) -> dict:
+    """Insert a message on the caller's connection, inside its transaction if it has one."""
+    row = await conn.fetchrow("""
+        INSERT INTO conversation_messages
+            (conversation_id, role, content, sources, entities, confidence,
+             query_time_ms, cached, follow_ups, metadata)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING id, created_at
+    """,
+        uuid.UUID(conv_id),
+        role,
+        content,
+        json.dumps(sources) if sources else None,
+        json.dumps(entities) if entities else None,
+        confidence,
+        query_time_ms,
+        cached,
+        json.dumps(follow_ups) if follow_ups else None,
+        json.dumps(metadata) if metadata else None,
+    )
+
+    # Set placeholder title from first user message (will be replaced by AI title from frontend)
+    if role == "user":
+        count = await conn.fetchval(
+            "SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = $1 AND role = 'user'",
+            uuid.UUID(conv_id),
+        )
+        if count == 1:  # First user message — set placeholder
+            title = content[:80].strip()
+            if len(content) > 80:
+                title += "..."
+            await conn.execute(
+                "UPDATE conversations SET title = $2, updated_at = NOW() WHERE id = $1",
+                uuid.UUID(conv_id), title,
             )
-            if count == 1:  # First user message — set placeholder
-                title = content[:80].strip()
-                if len(content) > 80:
-                    title += "..."
-                await conn.execute(
-                    "UPDATE conversations SET title = $2, updated_at = NOW() WHERE id = $1",
-                    uuid.UUID(conv_id), title,
-                )
 
-        # Update conversation timestamp
-        await conn.execute(
-            "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
-            uuid.UUID(conv_id),
-        )
+    # Update conversation timestamp
+    await conn.execute(
+        "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
+        uuid.UUID(conv_id),
+    )
 
-        return {
-            "id": str(row["id"]),
-            "role": role,
-            "content": content,
-            "created_at": row["created_at"].isoformat(),
-        }
+    return {
+        "id": str(row["id"]),
+        "role": role,
+        "content": content,
+        "created_at": row["created_at"].isoformat(),
+    }
 
 
 async def conversation_exists(conv_id: str) -> bool:
@@ -321,11 +363,111 @@ async def conversation_exists(conv_id: str) -> bool:
 async def get_conversation_history(conv_id: str, limit: int | None = 10) -> list[dict]:
     """Get recent model context; full saved conversations use get_conversation."""
     async with _pool.acquire() as conn:
-        msgs = await conn.fetch("""
-            SELECT role, content FROM conversation_messages
-            WHERE conversation_id = $1
-            ORDER BY created_at DESC
-            LIMIT $2
-        """, uuid.UUID(conv_id), limit)
-        # Return in chronological order
-        return [{"role": m["role"], "content": m["content"]} for m in reversed(msgs)]
+        return await _recent_history(conn, conv_id, limit)
+
+
+async def _recent_history(conn, conv_id: str, limit: int | None = 10) -> list[dict]:
+    msgs = await conn.fetch("""
+        SELECT role, content FROM conversation_messages
+        WHERE conversation_id = $1
+        ORDER BY created_at DESC
+        LIMIT $2
+    """, uuid.UUID(conv_id), limit)
+    # Return in chronological order
+    return [{"role": m["role"], "content": m["content"]} for m in reversed(msgs)]
+
+
+class AttemptConflict(Exception):
+    """A tracked submission was not accepted; `detail` is the safe 409 body."""
+
+    def __init__(self, detail: dict):
+        super().__init__(detail["reason"])
+        self.detail = detail
+
+
+async def start_attempt(conv_id: str, attempt_id: uuid.UUID, question: str, mode: str,
+                        submitted_model: Optional[str], resolved_model: str) -> list[dict]:
+    """Save the question and its running attempt together, or neither; return the history it follows."""
+    digest = hashlib.sha256(json.dumps([conv_id, question, mode, submitted_model]).encode()).hexdigest()
+    async with _pool.acquire() as conn:
+        try:
+            async with conn.transaction():
+                # One admission per conversation at a time, so a conflict names the attempt that caused it.
+                await conn.execute("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE", uuid.UUID(conv_id))
+                row = await conn.fetchrow(
+                    "SELECT conversation_id, request_digest, state FROM ask_attempts WHERE id = $1", attempt_id)
+                if row is not None:
+                    if str(row["conversation_id"]) == conv_id and row["request_digest"] == digest:
+                        raise AttemptConflict({"reason": "already_submitted", "attempt_id": str(attempt_id),
+                                               "state": row["state"]})
+                    raise AttemptConflict({"reason": "submission_id_reused"})
+                active = await conn.fetchval(
+                    "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
+                if active is not None:
+                    raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active)})
+                history = await _recent_history(conn, conv_id)
+                message = await _insert_message(conn, conv_id, "user", question)
+                await conn.execute("""
+                    INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                """, attempt_id, uuid.UUID(conv_id), uuid.UUID(message["id"]), digest, mode, resolved_model)
+            return history
+        except asyncpg.UniqueViolationError:
+            # The same ID was admitted at the same moment in another conversation.
+            raise AttemptConflict({"reason": "submission_id_reused"})
+
+
+async def set_attempt_step(attempt_id: str, step: str) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE ask_attempts SET step = $2 WHERE id = $1 AND state = 'running' AND step <> $2",
+            uuid.UUID(attempt_id), step)
+
+
+async def complete_attempt(attempt_id: str, conv_id: str, content: str, **fields) -> dict:
+    """Save the answer and mark the attempt succeeded together, or neither."""
+    async with _pool.acquire() as conn, conn.transaction():
+        message = await _insert_message(conn, conv_id, "assistant", content, **fields)
+        done = await conn.fetchval("""
+            UPDATE ask_attempts SET state = 'succeeded', assistant_message_id = $3, finished_at = NOW()
+            WHERE id = $1 AND conversation_id = $2 AND state = 'running' RETURNING id
+        """, uuid.UUID(attempt_id), uuid.UUID(conv_id), uuid.UUID(message["id"]))
+        if done is None:
+            raise RuntimeError("Ask attempt is no longer running")
+        return message
+
+
+async def fail_attempt(attempt_id: str, error: str) -> None:
+    async with _pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE ask_attempts SET state = 'failed', error = $2, finished_at = NOW() WHERE id = $1 AND state = 'running'",
+            uuid.UUID(attempt_id), error)
+
+
+async def get_attempt_status(conv_id: str, attempt_id: Optional[uuid.UUID] = None) -> Optional[dict]:
+    """Read one attempt of this conversation (the latest by default). Never starts model calls."""
+    async with _pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            SELECT a.id, a.state, a.step, a.mode, a.model, a.error, a.started_at,
+                   a.user_message_id, a.assistant_message_id, m.content AS question,
+                   EXTRACT(EPOCH FROM COALESCE(a.finished_at, clock_timestamp()) - a.started_at) AS elapsed
+            FROM ask_attempts a JOIN conversation_messages m ON m.id = a.user_message_id
+            WHERE a.conversation_id = $1 AND ($2::uuid IS NULL OR a.id = $2)
+            ORDER BY a.started_at DESC, a.id
+            LIMIT 1
+        """, uuid.UUID(conv_id), attempt_id)
+    if row is None:
+        return None
+    return {
+        "attempt_id": str(row["id"]),
+        "conversation_id": conv_id,
+        "state": row["state"],
+        "step": row["step"],
+        "mode": row["mode"],
+        "model": row["model"],
+        "started_at": row["started_at"].isoformat(),
+        "elapsed_ms": int(row["elapsed"] * 1000),
+        "question": {"message_id": str(row["user_message_id"]), "content": row["question"]},
+        "assistant_message_id": str(row["assistant_message_id"]) if row["assistant_message_id"] else None,
+        "error": row["error"],
+    }

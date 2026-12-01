@@ -83,9 +83,11 @@ FRESHNESS_CACHE_TTL_SECONDS = int(os.getenv("FRESHNESS_CACHE_TTL_SECONDS", "60")
 FRESHNESS_SAMPLE_LIMIT = int(os.getenv("FRESHNESS_SAMPLE_LIMIT", "50"))
 
 
-def _start_background_worker(coro):
-    """Keep dependency-using workers alive and drain them before shutdown."""
-    task = asyncio.create_task(coro)
+def _start_background_worker(coro, eager: bool = False):
+    """Keep dependency-using workers alive and drain them before shutdown.
+
+    An eager worker runs to its first await before this returns, so a cancel always reaches its handlers."""
+    task = asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True) if eager else asyncio.create_task(coro)
     _background_workers.add(task)
     task.add_done_callback(_background_workers.discard)
     return task
@@ -551,6 +553,8 @@ class QueryRequest(BaseModel):
     conversation_id: Optional[uuid.UUID] = None
     model: Optional[str] = None
     mode: str = "strict"
+    # Optional and additive: a client-chosen ID makes this Ask a tracked attempt.
+    submission_id: Optional[uuid.UUID] = None
 
 
 class TaskResponse(BaseModel):
@@ -952,6 +956,14 @@ async def rename_conversation(conv_id: str, req: ConversationRename):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return result
 
+@app.get("/conversations/{conv_id}/status")
+async def conversation_status(conv_id: uuid.UUID, attempt_id: Optional[uuid.UUID] = None):
+    """Read-only status of this conversation's latest (or named) Ask attempt."""
+    status = await conversations.get_attempt_status(str(conv_id), attempt_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="Ask attempt not found")
+    return status
+
 @app.delete("/conversations/{conv_id}")
 async def delete_conversation(conv_id: str):
     ok = await conversations.delete_conversation(conv_id)
@@ -1042,13 +1054,61 @@ async def _existing_conversation_id(req: QueryRequest) -> Optional[str]:
     return conv_id
 
 
+async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> tuple[Optional[str], Optional[list]]:
+    """Save a tracked submission's question and running attempt before any model call.
+
+    Returns the attempt ID and the history read at admission, or (None, None) for an untracked request."""
+    if req.submission_id is None:
+        return None, None
+    if conv_id is None:
+        raise HTTPException(status_code=422, detail="submission_id requires conversation_id")
+    admission = asyncio.ensure_future(conversations.start_attempt(
+        conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model))
+    try:
+        history = await asyncio.shield(admission)
+    except conversations.AttemptConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    except asyncio.CancelledError:
+        await _finish_despite_cancel(_fail_if_admitted(admission, str(req.submission_id)))
+        raise
+    return str(req.submission_id), history
+
+
+async def _fail_if_admitted(admission: asyncio.Future, attempt_id: str) -> None:
+    """The admission can still commit. Only the request whose admission inserted the attempt may fail it."""
+    try:
+        await admission
+    except Exception:
+        return  # A conflict or a failed admission inserted no attempt for this request.
+    await _fail_attempt(attempt_id)
+
+
+async def _finish_despite_cancel(cleanup) -> None:
+    """Run cleanup to the end in its own task, even if the caller is cancelled again meanwhile."""
+    task = asyncio.ensure_future(cleanup)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            pass
+
+
+async def _fail_attempt(attempt_id: Optional[str]) -> None:
+    if attempt_id is None:
+        return
+    try:
+        await conversations.fail_attempt(attempt_id, QUERY_FAILED)
+    except Exception:
+        logger.exception("Could not record the failed Ask attempt")
+
+
 @app.post("/query")
 async def query(req: QueryRequest):
     conv_id = await _existing_conversation_id(req)
+    attempt_id, conv_history = await _accept_attempt(req, conv_id)
     try:
         # Get conversation history if conversation_id provided
-        conv_history = None
-        if conv_id:
+        if conv_id and attempt_id is None:
             conv_history = await conversations.get_conversation_history(conv_id)
 
         result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
@@ -1058,20 +1118,27 @@ async def query(req: QueryRequest):
                 source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
 
         # Save to conversation if conversation_id provided
-        if conv_id:
+        fields = dict(
+            sources=result.get("sources"),
+            entities=result.get("entities_found"),
+            confidence=result.get("confidence"),
+            follow_ups=result.get("follow_up_suggestions"),
+            metadata=_answer_metadata(result),
+        )
+        if attempt_id:
+            await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
+        elif conv_id:
             await conversations.add_message(conv_id, "user", req.question)
-            await conversations.add_message(
-                conv_id, "assistant", result["answer"],
-                sources=result.get("sources"),
-                entities=result.get("entities_found"),
-                confidence=result.get("confidence"),
-                follow_ups=result.get("follow_up_suggestions"),
-                metadata=_answer_metadata(result),
-            )
+            await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
 
         return result
+    except asyncio.CancelledError:
+        # A running row left behind would block every later tracked Ask in this conversation.
+        await _finish_despite_cancel(_fail_attempt(attempt_id))
+        raise
     except Exception:
         logger.exception("Query failed")
+        await _fail_attempt(attempt_id)
         raise HTTPException(status_code=500, detail=QUERY_FAILED)
 
 
@@ -1084,8 +1151,8 @@ async def query_stream(req: QueryRequest):
     """
 
     conv_id = await _existing_conversation_id(req)
-    conv_history = None
-    if conv_id:
+    attempt_id, conv_history = await _accept_attempt(req, conv_id)
+    if conv_id and attempt_id is None:
         conv_history = await conversations.get_conversation_history(conv_id)
         await conversations.add_message(conv_id, "user", req.question)
 
@@ -1104,6 +1171,11 @@ async def query_stream(req: QueryRequest):
             final_metadata = None
 
             async for event in query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode):
+                if event.get("type") == "status" and attempt_id:
+                    try:
+                        await conversations.set_attempt_step(attempt_id, event.get("message", ""))
+                    except Exception:  # Progress is best-effort; it must not discard the answer.
+                        logger.exception("Could not record the Ask attempt step")
                 if event.get("type") == "answer_chunk":
                     full_answer_chunks.append(event.get("content", ""))
                 if event.get("type") == "answer_replace":
@@ -1125,24 +1197,26 @@ async def query_stream(req: QueryRequest):
                     full_answer = event.get("answer")
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
-                    await conversations.add_message(
-                        conv_id, "assistant", full_answer,
-                        sources=final_sources,
-                        entities=final_entities,
-                        confidence=final_confidence,
-                        follow_ups=final_follow_ups,
-                        metadata=final_metadata,
-                    )
+                    fields = dict(sources=final_sources, entities=final_entities, confidence=final_confidence,
+                                  follow_ups=final_follow_ups, metadata=final_metadata)
+                    if attempt_id:
+                        await conversations.complete_attempt(attempt_id, conv_id, full_answer, **fields)
+                    else:
+                        await conversations.add_message(conv_id, "assistant", full_answer, **fields)
 
                 await queue.put(event)
+        except asyncio.CancelledError:
+            await _finish_despite_cancel(_fail_attempt(attempt_id))
+            raise
         except Exception:
             logger.exception("Streaming query failed")
+            await _fail_attempt(attempt_id)
             await queue.put({"type": "error", "message": QUERY_FAILED})
         finally:
             await queue.put(None)  # sentinel
 
     # Start query as background task — runs to completion even if client disconnects
-    _start_background_worker(_run_query())
+    _start_background_worker(_run_query(), eager=attempt_id is not None)
 
     async def event_generator():
         try:

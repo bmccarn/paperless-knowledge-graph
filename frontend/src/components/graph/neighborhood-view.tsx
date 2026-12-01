@@ -37,7 +37,7 @@ import { focusSummary, GraphHeader, rememberRecent } from "./graph-landing";
 import { LinkTable } from "./link-table";
 import { TimelineView } from "./timeline-view";
 import { PathView } from "./path-view";
-import { ViewSheet, ViewSwitcher } from "./view-switcher";
+import { HeaderViewSwitcher, ViewSheet } from "./view-switcher";
 
 const ForceGraphClient = dynamic(
   () => import("./force-graph-client").then((module) => module.ForceGraphClient),
@@ -296,7 +296,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <GraphHeader controls={<>
-        {VIEWS.length > 1 && <ViewSwitcher {...switcher} />}
+        {VIEWS.length > 1 && <HeaderViewSwitcher {...switcher} />}
         {summary && <GraphFiltersSheet summary={rawSummary!} filters={filters} view={view} onChange={changeFilters} />}
       </>}>
         {!isTable && !isPath && !isExplore && !isTimeline && summary && layout && (

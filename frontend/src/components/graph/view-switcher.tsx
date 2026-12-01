@@ -79,7 +79,15 @@ export function ViewSwitcher(props: SwitcherProps) {
   );
 }
 
-/** Below 768 px: a "View: Focus" button that opens a bottom sheet with one 56 px row per view. */
+/** Tablets keep the compact view picker in the search row, including in landscape. */
+export function HeaderViewSwitcher(props: SwitcherProps) {
+  return <>
+    <div className="xl:hidden"><ViewSheet {...props} /></div>
+    <ViewSwitcher {...props} className="max-xl:hidden" />
+  </>;
+}
+
+/** A "View: Focus" button that opens a bottom sheet with one 56 px row per view. */
 export function ViewSheet(props: SwitcherProps) {
   const { views, current, className } = props;
   const { message, unavailable, choose } = useViewChoice(props);

@@ -35,6 +35,29 @@ async function assertLayout(page, width, workspace) {
 }
 
 try {
+  // Direct Graph entry still opens Focus. Its preview link works with a keyboard or touch.
+  for (const width of [390, 768, 1024, 1440]) {
+    const page = await open(width);
+    await page.goto(`${base}/graph`);
+    await page.waitForURL(url => url.searchParams.has('focus'));
+    const link = page.getByRole('link', { name: 'Preview archive map', exact: true });
+    assert.equal(await link.getAttribute('href'), '/graph?view=overview');
+    const search = page.getByRole('combobox', { name: 'Search entities' });
+    assert.ok((await box(search)).width > 100, 'entity search has room for typed text');
+    if (width === 1440) {
+      await link.focus();
+      await link.press('Enter');
+    } else await link.tap();
+    await page.waitForURL(url => url.searchParams.get('view') === 'overview');
+    if (width < 768) await page.getByRole('list', { name: 'Groups' }).waitFor();
+    else await map(page).waitFor();
+    assert.ok((await box(search)).width > 100, 'archive search has room for typed text');
+    assert.equal(await link.count(), 0, 'the preview has no link to itself');
+    await page.goBack();
+    await page.waitForURL(url => url.searchParams.has('focus'));
+    await page.close();
+  }
+
   // A group and one of its entities, read once at desktop width.
   const desk = await open(1440, 900);
   await desk.goto(`${base}/graph?view=overview`);

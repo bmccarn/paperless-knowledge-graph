@@ -160,7 +160,7 @@ export function GraphSearch({ className }: { className?: string }) {
   const most = Math.max(1, ...(top ?? []).map(entity => entity.documents));
 
   return (
-    <div className={cn("md:relative", className)} onFocus={() => setClosed(false)}
+    <div className={cn("lg:relative", className)} onFocus={() => setClosed(false)}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setClosed(true); }}>
       <label className="flex h-11 items-center gap-2.5 rounded-(--r-ctl) border border-border-strong bg-surface pl-3 pr-1.5 text-fg-muted transition-colors focus-within:border-fg-subtle focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring md:h-9">
         <Search aria-hidden className="size-4 shrink-0" strokeWidth={1.75} />
@@ -190,7 +190,7 @@ export function GraphSearch({ className }: { className?: string }) {
       {open && (
         <div id="graph-results" role={options.length ? "listbox" : undefined}
           aria-label={options.length ? (browsing ? "Recent and most connected entities" : `${options.length} results`) : undefined}
-          className="absolute inset-x-2 top-[calc(100%+4px)] z-40 max-h-[min(560px,calc(100dvh-140px))] overflow-y-auto rounded-(--r-panel) border border-border bg-overlay px-2 pb-2 pt-1 shadow-(--shadow-overlay) md:inset-x-auto md:left-0 md:top-[calc(100%+6px)] md:w-[520px]">
+          className="absolute inset-x-2 top-[calc(100%+4px)] z-40 max-h-[min(560px,calc(100dvh-140px))] overflow-y-auto rounded-(--r-panel) border border-border bg-overlay px-2 pb-2 pt-1 shadow-(--shadow-overlay) lg:inset-x-auto lg:left-0 lg:top-[calc(100%+6px)] lg:w-[520px]">
           {failed ? (
             <Alert variant="destructive" className="my-1">
               <CircleX aria-hidden strokeWidth={1.75} />
@@ -246,14 +246,18 @@ export function GraphSearch({ className }: { className?: string }) {
 
 /** The graph page header: title, entity search, then the view controls on the right. */
 export function GraphHeader({ controls, children }: { controls?: React.ReactNode; children?: React.ReactNode }) {
+  const preview = useSearchParams().get("view") !== "overview";
   return (
-    <header className="relative border-b px-4 py-1 md:px-5 md:py-3">
-      <div className="flex items-center gap-3 md:gap-6">
+    <header className="relative border-b px-4 py-1 md:px-5 lg:py-3">
+      <div className="flex items-center gap-3 lg:gap-6">
         <h1 className="page-title">Graph</h1>
         <GraphSearch className="min-w-0 flex-1 md:max-w-[300px]" />
         {controls && <div className="ml-auto flex shrink-0 items-center gap-3 max-md:hidden">{controls}</div>}
       </div>
-      {children}
+      <div className="flex items-baseline justify-between gap-3">
+        {children}
+        {preview && <Link href="/graph?view=overview" className="inline-flex min-h-11 shrink-0 items-center label-13 text-fg underline underline-offset-3 hover:text-fg-muted md:min-h-6">Preview archive map</Link>}
+      </div>
     </header>
   );
 }

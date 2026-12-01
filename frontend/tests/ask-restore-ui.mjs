@@ -298,11 +298,13 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   assert.deepEqual(turns, ["What premium does the January statement list?", "answer", "Failing question hold", "failed"]);
   assert.equal(await page.getByText(/Connection lost/).count(), 0, "A failure is not shown as a lost connection (issue #76)");
   assert.equal(await page.getByText("model route unavailable").count(), 0, "Live stream error details stay with issue #76");
+  assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 1, "The latest tracked failure offers Retry");
 
   // A transport error shows Reconnecting, then status reads resume and the answer arrives with its citations.
   await composer.fill("Away success hold");
   await composer.press("Enter");
   await status.getByText(STEP).waitFor();
+  assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 0, "A newer question supersedes the failed attempt's Retry");
   await page.goto(`${base}/documents`);
   await page.route("**/api/conversations/*/status*", route => route.fulfill({ status: 502, json: { detail: "Backend request failed" } }));
   await page.goto(`${base}/query`);

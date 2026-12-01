@@ -643,6 +643,34 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["id"] for m in await self.messages(conv_id) if m["role"] == "assistant"],
                          [status["assistant_message_id"]])
 
+    async def test_connection_release_failure_after_admission_does_not_leave_the_attempt_running(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        real = self.pool
+
+        class ReleaseFails:
+            def acquire(self):
+                context = real.acquire()
+
+                class Acquired:
+                    async def __aenter__(self):
+                        return await context.__aenter__()
+
+                    async def __aexit__(self, *exc):
+                        await context.__aexit__(*exc)
+                        raise ConnectionResetError("Synthetic failure releasing the connection")
+                return Acquired()
+
+        start = conversations.start_attempt
+
+        async def admit_then_fail_release(*args):
+            with patch.object(conversations, "_pool", ReleaseFails()):
+                return await start(*args)
+
+        with patch.object(conversations, "start_attempt", admit_then_fail_release), self.assertRaises(ConnectionResetError):
+            await self.client.post("/query/stream", json=self.body(conv_id, submission))
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "interrupted")
+
     async def test_startup_upgrades_the_table_and_interrupts_running_rows_of_earlier_boots(self):
         conv_id = await self.conversation()
         message = await conversations.add_message(conv_id, "user", "Question from before the upgrade")

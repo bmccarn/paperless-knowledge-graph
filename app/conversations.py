@@ -418,58 +418,58 @@ async def start_attempt(conv_id: str, attempt_id: uuid.UUID, question: str, mode
     request = [conv_id, question, mode, submitted_model] if retry_of is None else [conv_id, "retry", str(retry_of)]
     digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()
     live = False
-    async with _pool.acquire() as conn:
-        try:
-            async with conn.transaction():
-                # One admission per conversation at a time, so a conflict names the attempt that caused it.
-                await conn.execute("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE", uuid.UUID(conv_id))
-                row = await conn.fetchrow(
-                    "SELECT conversation_id, request_digest, state FROM ask_attempts WHERE id = $1", attempt_id)
-                if row is not None:
-                    if str(row["conversation_id"]) == conv_id and row["request_digest"] == digest:
-                        raise AttemptConflict({"reason": "already_submitted", "attempt_id": str(attempt_id),
-                                               "state": row["state"]})
-                    raise AttemptConflict({"reason": "submission_id_reused"})
-                active = await conn.fetchval(
-                    "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
-                if active is not None:
-                    raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active)})
-                if retry_of is None:
-                    history = await _recent_history(conn, conv_id)
-                    message_id = uuid.UUID((await _insert_message(conn, conv_id, "user", question))["id"])
-                    model = resolved_model
-                else:
-                    # Only the conversation's latest attempt, after it failed or was interrupted. A second reader's
-                    # retry of the same attempt finds the first one's attempt here and follows it.
-                    latest = await conn.fetchrow("""
-                        SELECT a.id, a.state, a.user_message_id, a.mode, a.model, m.content
-                        FROM ask_attempts a JOIN conversation_messages m ON m.id = a.user_message_id
-                        WHERE a.conversation_id = $1 ORDER BY a.started_at DESC, a.id LIMIT 1
-                    """, uuid.UUID(conv_id))
-                    if latest is None or latest["id"] != retry_of or latest["state"] not in ("failed", "interrupted"):
-                        raise AttemptConflict({"reason": "not_retryable",
-                                               "attempt_id": str(latest["id"]) if latest else None,
-                                               "state": latest["state"] if latest else None})
-                    message_id, question, mode, model = (latest["user_message_id"], latest["content"],
-                                                         latest["mode"], latest["model"])
-                    history = await _recent_history(conn, conv_id, before=message_id)
-                await conn.execute("""
-                    INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model, owner)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                """, attempt_id, uuid.UUID(conv_id), message_id, digest, mode, model, OWNER)
-                # Live before the commit makes the row readable, so a status read never takes it for an orphan.
-                _live.add(attempt_id)
-                live = True
-            return {"history": history, "question": question, "mode": mode, "model": model}
-        except asyncpg.UniqueViolationError:
-            if live:
-                _live.discard(attempt_id)
-            # The same ID was admitted at the same moment in another conversation.
-            raise AttemptConflict({"reason": "submission_id_reused"})
-        except BaseException:
-            if live:
-                _live.discard(attempt_id)
-            raise
+    try:
+        async with _pool.acquire() as conn:
+            try:
+                async with conn.transaction():
+                    # One admission per conversation at a time, so a conflict names the attempt that caused it.
+                    await conn.execute("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE", uuid.UUID(conv_id))
+                    row = await conn.fetchrow(
+                        "SELECT conversation_id, request_digest, state FROM ask_attempts WHERE id = $1", attempt_id)
+                    if row is not None:
+                        if str(row["conversation_id"]) == conv_id and row["request_digest"] == digest:
+                            raise AttemptConflict({"reason": "already_submitted", "attempt_id": str(attempt_id),
+                                                   "state": row["state"]})
+                        raise AttemptConflict({"reason": "submission_id_reused"})
+                    active = await conn.fetchval(
+                        "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
+                    if active is not None:
+                        raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active)})
+                    if retry_of is None:
+                        history = await _recent_history(conn, conv_id)
+                        message_id = uuid.UUID((await _insert_message(conn, conv_id, "user", question))["id"])
+                        model = resolved_model
+                    else:
+                        # Only the conversation's latest attempt, after it failed or was interrupted. A second reader's
+                        # retry of the same attempt finds the first one's attempt here and follows it.
+                        latest = await conn.fetchrow("""
+                            SELECT a.id, a.state, a.user_message_id, a.mode, a.model, m.content
+                            FROM ask_attempts a JOIN conversation_messages m ON m.id = a.user_message_id
+                            WHERE a.conversation_id = $1 ORDER BY a.started_at DESC, a.id LIMIT 1
+                        """, uuid.UUID(conv_id))
+                        if latest is None or latest["id"] != retry_of or latest["state"] not in ("failed", "interrupted"):
+                            raise AttemptConflict({"reason": "not_retryable",
+                                                   "attempt_id": str(latest["id"]) if latest else None,
+                                                   "state": latest["state"] if latest else None})
+                        message_id, question, mode, model = (latest["user_message_id"], latest["content"],
+                                                             latest["mode"], latest["model"])
+                        history = await _recent_history(conn, conv_id, before=message_id)
+                    await conn.execute("""
+                        INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model, owner)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    """, attempt_id, uuid.UUID(conv_id), message_id, digest, mode, model, OWNER)
+                    # Live before the commit makes the row readable, so a status read never takes it for an orphan.
+                    _live.add(attempt_id)
+                    live = True
+                return {"history": history, "question": question, "mode": mode, "model": model}
+            except asyncpg.UniqueViolationError:
+                # The same ID was admitted at the same moment in another conversation.
+                raise AttemptConflict({"reason": "submission_id_reused"})
+    except BaseException:
+        # Includes a failed connection release after the commit: no worker starts, so a status read may settle it.
+        if live:
+            _live.discard(attempt_id)
+        raise
 
 
 async def set_attempt_step(attempt_id: str, step: str) -> None:

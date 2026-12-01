@@ -486,8 +486,8 @@ function QueryContent() {
       if (!fresh) return undefined;
       history = fresh;
     }
-    // This tab's own earlier attempt keeps its failure when a newer attempt ends after it.
-    setMessages(withFailure(withFailure(history, earlier), status));
+    // This tab's own earlier attempt keeps its failure when a newer attempt ends after it; on a shared turn (a retry), the newer outcome wins.
+    setMessages(withFailure(withFailure(history, status), earlier));
     setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
     return history;
   };
@@ -931,7 +931,8 @@ function QueryContent() {
                       {msg.attempt && <p className="label-12 [overflow-wrap:anywhere]">
                         Asked in {modeName(msg.attempt.mode)} mode with {models.find(m => m.id === msg.attempt?.model)?.name ?? msg.attempt.model}
                       </p>}
-                      {question && <Button size="sm" onClick={() => msg.attempt
+                      {/* A tracked attempt can be retried only while it is the latest; a later turn means a newer attempt. */}
+                      {question && (!msg.attempt || i === messages.length - 1) && <Button size="sm" onClick={() => msg.attempt
                         ? handleSubmit(question, msg.attempt.mode as QueryMode, msg.attempt) : handleSubmit(question)} disabled={loading}>Retry</Button>}
                     </AlertDescription>
                   </Alert>

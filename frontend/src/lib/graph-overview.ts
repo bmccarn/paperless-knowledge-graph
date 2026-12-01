@@ -63,7 +63,8 @@ const hiddenOwner = (owner: number | null, filters: OverviewFilters) => ownerHid
 
 /**
  * The pairs the map draws: the owner's unless the filters hide the owner; the family filter hides a pair only when
- * none of its families is shown. Dates, document types and confidence do not apply to merged pairs.
+ * none of its families is shown, and each pair keeps only its shown families. Dates, document types and confidence do
+ * not apply to merged pairs.
  */
 export function overviewLinks(links: OverviewLink[], owner: number | null, filters: OverviewFilters): OverviewLink[] {
   const shown = OVERVIEW_FAMILIES.reduce((mask, family, bit) => filters.families.includes(family) ? mask | (1 << bit) : mask, 0);
@@ -71,7 +72,7 @@ export function overviewLinks(links: OverviewLink[], owner: number | null, filte
   return links.filter(link => (hidden === null || (link.source !== hidden && link.target !== hidden)) && (link.families & shown) !== 0
     && (filters.support === "all" || (filters.support === "supported" ? link.support !== 2 : link.support === 2))
     // A pair without document records stays at the default of 1 document.
-    && (filters.minDocs <= 1 || link.weight >= filters.minDocs));
+    && (filters.minDocs <= 1 || link.weight >= filters.minDocs)).map(link => ({ ...link, families: link.families & shown }));
 }
 
 /** The query of `GET /graph/relationships` for the filters the map uses; defaults are left out. */
@@ -381,6 +382,43 @@ export function bridgeLinks(links: OverviewLink[], groupOf: Int32Array, selected
   [...pairs.values()].sort((p, q) => q.weight - p.weight || q.count - p.count || p.a - q.a || p.b - q.b)
     .slice(0, limit).forEach(pair => shown.add(pair.best));
   return [...shown].sort((p, q) => p - q);
+}
+
+/** A selection on the map: a group, an entity, or the pair of entities of a selected link. */
+export type OverviewSelection = { group: number } | { node: number } | { pair: [number, number] };
+
+/** The links a selection relates to, as indexes into `links`; the map fades every other line. Null without a selection. */
+export function relatedLinks(links: OverviewLink[], groupOf: Int32Array, selection: OverviewSelection | null): Set<number> | null {
+  if (!selection) return null;
+  const related = new Set<number>();
+  links.forEach(({ source, target }, index) => {
+    if ("group" in selection ? groupOf[source] === selection.group || groupOf[target] === selection.group
+      : "node" in selection ? source === selection.node || target === selection.node
+        : (source === selection.pair[0] && target === selection.pair[1]) || (source === selection.pair[1] && target === selection.pair[0])) related.add(index);
+  });
+  return related;
+}
+
+/** A merged pair's label on the map: its first family's name, and "+N" for its other families. */
+export function familyLabel(families: number, names: readonly (readonly [string, string])[]): string {
+  const shown = OVERVIEW_FAMILIES.filter((_, bit) => families & (1 << bit));
+  if (!shown.length) return "";
+  const name = names.find(([key]) => key === shown[0])?.[1] ?? shown[0];
+  return shown.length > 1 ? `${name} +${shown.length - 1}` : name;
+}
+
+/**
+ * An entity's relationships that the map draws: each one whose neighbor shares a drawn pair with the entity and whose
+ * family the pair shows. The map filters merged pairs, so its pairs decide, not the relationship's own records.
+ */
+export function drawnRelationships<T extends { family: string; neighbor: { id: string } }>(rows: T[], node: number, map: Pick<OverviewMap, "nodes" | "links">): T[] {
+  const shown = new Map<string, number>();
+  for (const { source, target, families } of map.links)
+    if (source === node || target === node) shown.set(map.nodes[source === node ? target : source].id, families);
+  return rows.filter(row => {
+    const bit = OVERVIEW_FAMILIES.indexOf(row.family);
+    return ((shown.get(row.neighbor.id) ?? 0) & (1 << (bit < 0 ? OVERVIEW_FAMILIES.length - 1 : bit))) !== 0;
+  });
 }
 
 /** "Person, organization, financial item": the three most common kinds of a group, in words. */

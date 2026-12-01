@@ -413,29 +413,59 @@ def overview_archive():
 
 
 OVERVIEW = overview_archive()
+# Summaries and link records for Overview entities outside the neighborhood graph: one link per family of each merged
+# pair, from the lower node index, with `weight` neighborhood documents; support 2 is inferred in every record, 1 in one.
+OV_TYPES = {'parties': 'EMPLOYED_BY', 'money': 'PAID_TO', 'coverage': 'COVERS', 'health': 'DIAGNOSED_WITH', 'service': 'FILED_WITH',
+            'places': 'LIVES_IN', 'time': 'EFFECTIVE_FROM', 'doclinks': 'REFERENCES', 'loose': 'RELATED_TO', 'other': 'OWNS_VEHICLE'}
+OV_FAMILIES = ['parties', 'money', 'coverage', 'health', 'service', 'places', 'time', 'doclinks', 'loose', 'other']
+OV_INDEX = {row[0]: at for at, row in enumerate(OVERVIEW['nodes'])}
+OV_LINKS = {}
+for source, target, weight, support, families in OVERVIEW['links']:
+    for bit, family in enumerate(OV_FAMILIES):
+        if families & (1 << bit):
+            start, end = OVERVIEW['nodes'][source][0], OVERVIEW['nodes'][target][0]
+            docs = [9030 + (source * 31 + target + n) % 200 for n in range(weight)]
+            OV_LINKS[f'{start}~{OV_TYPES[family]}~{end}'] = (start, OV_TYPES[family], end, family,
+                                                            [(doc, support == 2 or (support == 1 and n == 0), 0.8) for n, doc in enumerate(docs)])
+
+
+def ov_summary(uid):
+    """The shape of GET /graph/node/{id}?summary=1 for an Overview entity."""
+    def entity(key):
+        row = OVERVIEW['nodes'][OV_INDEX[key]]
+        return {'id': key, 'label': row[1], 'name': row[2], 'evidence_doc_count': row[3], 'link_count': row[4],
+                'is_owner': OV_INDEX[key] == OVERVIEW['owner']}
+    links, documents = [], set()
+    for key, (start, rel_type, end, family, records) in OV_LINKS.items():
+        if uid not in (start, end):
+            continue
+        inferred = sum(flag for _, flag, _ in records)
+        documents.update(doc for doc, _, _ in records)
+        links.append({'key': key, 'type': rel_type, 'family': family, 'direction': 'out' if start == uid else 'in',
+                      'support_state': 'supported' if not inferred else 'inferred' if inferred == len(records) else 'mixed',
+                      'stated_count': len(records) - inferred, 'inferred_count': inferred,
+                      'records': [{'doc_id': doc, 'inferred': flag, 'confidence': score} for doc, flag, score in records],
+                      'neighbor': entity(end if start == uid else start)})
+    focus = entity(uid)
+    return {'focus': {**focus, 'aliases': [], 'is_hub': focus['link_count'] > 100}, 'links': sorted(links, key=lambda link: link['key']),
+            'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in sorted(documents)},
+            'owner_status': 'chosen', 'owner_duplicates': []}
+
 
 
 def overview_relationships():
-    """GET /graph/relationships for OVERVIEW: one directed relationship per family of each pair, keyed and sorted as the
-    route keys them, with document records drawn from the fixture's documents."""
-    types = {'parties': 'EMPLOYED_BY', 'money': 'PAID_TO', 'coverage': 'COVERS', 'health': 'DIAGNOSED_WITH',
-             'service': 'SERVICED_BY', 'places': 'LOCATED_AT', 'time': 'SCHEDULED_ON', 'doclinks': 'REFERENCES',
-             'loose': 'RELATED_TO', 'other': 'ASSOCIATED_WITH'}
-    families = list(types)
-    ids = sorted(doc['paperless_id'] for doc in DOCS)
+    """GET /graph/relationships for OVERVIEW: the OV_LINKS relationships, keyed and sorted as the route keys them."""
     items = []
-    for source, target, weight, support, mask in OVERVIEW['links']:
-        for bit, family in enumerate(families):
-            if mask & (1 << bit):
-                a, b = OVERVIEW['nodes'][source][0], OVERVIEW['nodes'][target][0]
-                docs = [ids[(source + target + n) % len(ids)] for n in range(weight)]
-                flags = [support == 2 or (support == 1 and n % 2 == 1) for n in range(len(docs))]
-                stated = flags.count(False)
-                state = 'inferred' if support == 2 else 'mixed' if stated and len(flags) > stated else 'supported'
-                items.append({'key': f'{a}~{types[family]}~{b}', 'source': a, 'target': b, 'type': types[family], 'family': family,
-                              'support_state': state, 'stated_count': stated, 'inferred_count': len(flags) - stated,
-                              'records': [{'doc_id': doc, 'inferred': flag, 'confidence': 0.9} for doc, flag in zip(docs, flags)]})
-    return sorted(items, key=lambda item: item['key'])
+    for key, (start, rel_type, end, family, records) in sorted(OV_LINKS.items()):
+        inferred = sum(flag for _, flag, _ in records)
+        items.append({'key': key, 'source': start, 'target': end, 'type': rel_type, 'family': family,
+                      'support_state': 'supported' if not inferred else 'inferred' if inferred == len(records) else 'mixed',
+                      'stated_count': len(records) - inferred, 'inferred_count': inferred,
+                      'records': [{'doc_id': doc, 'inferred': flag, 'confidence': score} for doc, flag, score in records]})
+    return items
+
+
+RELATIONSHIPS = overview_relationships()
 
 
 def relationship_page(get):
@@ -462,7 +492,6 @@ LOCK = threading.RLock()
 NOW = '2026-09-04T12:00:00+00:00'
 clock_tick = 0
 DOCS = [dict(node['props']) for node in NODES if 'Document' in node['labels']]
-RELATIONSHIPS = overview_relationships()
 DOCS[0].update(title='January premium statement', doc_type='insurance')
 DOCS.extend({'paperless_id': 9000 + index, 'title': f'Synthetic archive {index:03d}',
              'doc_type': 'invoice' if index % 2 == 0 else 'medical', 'date': '2026-09-01'}
@@ -880,6 +909,13 @@ class Handler(BaseHTTPRequestHandler):
                 # GET /graph/link: one link's records with a synthetic quote naming both ends, and a rationale when inferred.
                 start, rel_type, end = get('source'), get('type'), get('target')
                 records = next((records for *link, records in NB_LINKS + NB_CROSS if link == [start, rel_type, end]), None)
+                if records is None and f'{start}~{rel_type}~{end}' in OV_LINKS:
+                    records = OV_LINKS[f'{start}~{rel_type}~{end}'][4]
+                    names = [OVERVIEW['nodes'][OV_INDEX[key]][2] for key in (start, end)]
+                    return self.reply({'records': [{'doc_id': doc, 'inferred': flag, 'confidence': score,
+                                                    'quotes': [f'{names[0]} {rel_type.replace("_", " ").lower()} {names[1]}, as listed in this record.'],
+                                                    'rationale': 'The record lists both on one page.' if flag else None}
+                                                   for doc, flag, score in records]})
                 if records is None:
                     return self.reply({'detail': 'Link not found'}, 404)
                 names = nb_node(start)[1], nb_node(end)[1]
@@ -893,6 +929,8 @@ class Handler(BaseHTTPRequestHandler):
                 uid = route.rsplit('/', 1)[1]
                 if uid in NB_ENTITIES and get('summary') in ('1', 'true'):
                     return self.reply(nb_summary(uid))
+                if uid in OV_INDEX and get('summary') in ('1', 'true'):
+                    return self.reply(ov_summary(uid))
                 node = next((node for node in SEARCH_NODES if identity(node) == uid), None)
                 if node is None and uid in NB_ENTITIES:
                     label, name = NB_ENTITIES[uid]

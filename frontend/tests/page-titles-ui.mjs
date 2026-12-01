@@ -66,18 +66,43 @@ test("server HTML names the graph tab before hydration", async t => {
 /** What the reader sees: the address, the tab title and the page heading. */
 const shown = page => page.evaluate(() => ({ url: location.href, title: document.title, h1: document.querySelector("h1")?.textContent ?? "" }));
 
+/** Main-frame document requests still in flight, so a step can wait for a document load Next started. */
+function documentLoads(page) {
+  const pending = new Set();
+  page.on("request", request => { if (request.isNavigationRequest() && request.frame() === page.mainFrame()) pending.add(request); });
+  for (const event of ["requestfinished", "requestfailed"]) page.on(event, request => pending.delete(request));
+  return pending;
+}
+
 /** Back or Forward must restore the address, tab title and heading seen on arrival. */
-async function traverse(page, move, expected) {
+async function traverse(page, move, expected, loads) {
   await page.evaluate(() => { window.__sameDocument = true; });
-  await move();
+  // Next 16.4.6 can answer the step with a full document load, which aborts Playwright's wait but not the step.
+  await move().catch(error => { if (!/ERR_ABORTED|detached|Not attached/.test(error.message)) throw error; });
   await page.waitForFunction(e => location.href === e.url && document.title === e.title && document.querySelector("h1")?.textContent === e.h1, expected)
     .catch(async () => assert.deepEqual(await shown(page), expected));
-  // Next 16.4.6 can load an old entry as a new document; a step before it hydrates can be lost to that load.
+  // A step taken while that load is in flight or before the new document hydrates can be lost to the load.
+  await page.waitForTimeout(100);
+  while (loads.size) await page.waitForTimeout(50);
+  await page.waitForLoadState("load");
   if (!await page.evaluate(() => window.__sameDocument)) await page.waitForFunction(() => !!window.next?.router);
+  assert.deepEqual(await shown(page), expected);
+}
+
+/**
+ * A Back or Forward step taken without waiting: Next 16.4.6 may lose the step to a document load,
+ * so the check is only that the page shown belongs to the address, as seen on arrival.
+ */
+async function rapidStep(page, move, visited) {
+  await move().catch(error => { if (!/ERR_ABORTED|detached|Not attached/.test(error.message)) throw error; });
+  await page.waitForFunction(visited => {
+    const entry = visited.find(entry => entry.url === location.href);
+    return entry && document.title === entry.title && document.querySelector("h1")?.textContent === entry.h1;
+  }, visited, { timeout: 5000 }).catch(async () => assert.fail(`page does not match its address: ${JSON.stringify(await shown(page))}`));
 }
 
 /** Opens every sidebar route, the Graph views and the gallery, then the missing route, and walks history both ways. */
-async function historyWalk(page, openMissing) {
+async function historyWalk(page, openMissing, rapid = false) {
   const visited = [];
   const arrive = async name => {
     await expectTitle(page, name);
@@ -99,8 +124,9 @@ async function historyWalk(page, openMissing) {
   await arrive("Component gallery");
   await openMissing();
   await arrive("Page not found");
-  for (const entry of visited.slice(0, -1).reverse()) await traverse(page, () => page.goBack(), entry);
-  for (const entry of visited.slice(1)) await traverse(page, () => page.goForward(), entry);
+  const loads = documentLoads(page);
+  for (const entry of visited.slice(0, -1).reverse()) await (rapid ? rapidStep(page, () => page.goBack(), visited) : traverse(page, () => page.goBack(), entry, loads));
+  for (const entry of visited.slice(1)) await (rapid ? rapidStep(page, () => page.goForward(), visited) : traverse(page, () => page.goForward(), entry, loads));
 }
 
 test("in-app navigation, Back and Forward update the title", { timeout: 90000 }, async t => {
@@ -112,6 +138,15 @@ test("in-app navigation, Back and Forward update the title", { timeout: 90000 },
 test("Back and Forward across a typed address keep address, title and heading together", { timeout: 90000 }, async t => {
   const page = await newPage(t);
   await historyWalk(page, () => page.goto(`${base}/visual-missing-page`));
+});
+
+test("rapid Back and Forward across a typed address never leave a page under another address", { timeout: 180000 }, async t => {
+  // The stale page appears in roughly half of the walks without the fix, so three walks almost always meet it.
+  for (let walk = 0; walk < 3; walk++) {
+    const page = await newPage(t);
+    await historyWalk(page, () => page.goto(`${base}/visual-missing-page`), true);
+    await page.context().close();
+  }
 });
 
 /**

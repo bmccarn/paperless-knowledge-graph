@@ -112,13 +112,24 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
   throw new Error("Timed out waiting for task to finish");
 }
 
-export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void) {
+/** A rejected tracked submission: the server's 409 `detail` (see README, tracked Ask attempts). */
+export class AttemptConflict extends Error {
+  constructor(public detail: { reason: string; attempt_id?: string; state?: string }) {
+    super(`Ask attempt conflict: ${detail.reason}`);
+  }
+}
+
+export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void, submissionId?: string) {
   const response = await fetch(`${API_URL}/query/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, conversation_id: conversationId, model, mode }),
+    body: JSON.stringify({ question, conversation_id: conversationId, model, mode, submission_id: submissionId }),
   });
 
+  if (response.status === 409) {
+    const body = await response.json().catch(() => null);
+    if (typeof body?.detail?.reason === "string") throw new AttemptConflict(body.detail);
+  }
   if (!response.ok) {
     throw new Error(`Stream error: ${response.status} ${response.statusText}`);
   }
@@ -170,6 +181,22 @@ export async function createConversation(title = "New conversation") {
 
 export async function getConversation(id: string) {
   return apiFetch(`/conversations/${id}`);
+}
+
+export interface AttemptStatus {
+  attempt_id: string;
+  state: "running" | "succeeded" | "failed";
+  step: string;
+  mode: string;
+  model: string;
+  elapsed_ms: number;
+  question: { message_id: string; content: string };
+  assistant_message_id: string | null;
+}
+
+/** The conversation's latest Ask attempt, or the named one. A 404 ApiError means there is none. */
+export async function getAttemptStatus(conversationId: string, attemptId?: string): Promise<AttemptStatus> {
+  return apiFetch(`/conversations/${conversationId}/status${attemptId ? `?attempt_id=${attemptId}` : ""}`);
 }
 
 export async function renameConversation(id: string, title: string) {

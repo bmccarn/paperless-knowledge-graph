@@ -25,7 +25,7 @@ jobs:
   backend:
     name: Backend validation
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       neo4j:
         image: neo4j:5-community
@@ -90,6 +90,38 @@ jobs:
           FEEDBACK_TEST_DSN: postgresql://postgres@127.0.0.1:5432/kg_test
           REDIS_TEST_URL: redis://127.0.0.1:6379/15
         run: python -m unittest discover -s tests -t . -v
+
+      # The Ask restore browser check needs the real API on this job's PostgreSQL.
+      - name: Set up Node for the real-API browser check
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build the frontend for the real-API browser check
+        working-directory: frontend
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          npm ci
+          npm run build
+          npx --no-install playwright install --with-deps chromium
+
+      - name: Run the Ask restore browser check against the real API and PostgreSQL
+        working-directory: frontend
+        env:
+          STORAGE_TEST_DSN: postgresql://postgres@127.0.0.1:5432/kg_test
+          UI_TEST_ARTIFACTS: ${{ github.workspace }}/frontend/.browser-artifacts
+        run: node tests/run-browser-checks.mjs --real-api-only
+
+      - name: Upload real-API browser artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ask-restore-real-api
+          path: frontend/.browser-artifacts/
+          if-no-files-found: ignore
 
   frontend:
     name: Frontend validation

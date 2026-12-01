@@ -17,7 +17,7 @@ import { useState, useRef, useEffect, useEffectEvent, useCallback, Suspense } fr
 import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { ConversationList } from "@/components/conversation-list";
-import { QueryModes, QueryModel, type QueryMode } from "@/components/query-controls";
+import { QueryModes, QueryModel, modeName, type QueryMode } from "@/components/query-controls";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 
@@ -25,6 +25,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import {
   postQueryStream,
+  AttemptConflict,
+  ApiError,
+  getAttemptStatus,
+  type AttemptStatus,
   listConversations,
   createConversation,
   getConversation,
@@ -192,6 +196,37 @@ function writeDraft(id: string, text: string, onlyIf?: string) {
   try { sessionStorage.setItem(DRAFTS, JSON.stringify(drafts)); } catch { /* storage unavailable: the text stays on screen */ }
 }
 
+// The Ask destination and the tracked submission not yet seen to finish, in this tab only.
+const TAB = "ask-tab";
+interface Pending { id: string; conversation: string; question: string; mode: QueryMode; model?: string }
+interface TabState { conversation?: string; pending?: Pending }
+function readTab(): TabState {
+  try { return JSON.parse(sessionStorage.getItem(TAB) || "{}"); } catch { return {}; }
+}
+function writeTab(tab: TabState) {
+  try { sessionStorage.setItem(TAB, JSON.stringify(tab)); } catch { /* storage unavailable: a reload opens a new conversation */ }
+}
+/** Forgets the pending submission once the server has decided it. */
+function settlePending(id: string) {
+  const tab = readTab();
+  if (tab.pending?.id === id) writeTab({ conversation: tab.conversation });
+}
+/** A version 4 UUID; crypto.randomUUID needs a secure context, and the app may be served over plain HTTP. */
+function newSubmissionId() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Saved history after the last attempt ended: a question with no answer after it failed, and shows that failure. */
+function withFailures(messages: Message[]): Message[] {
+  return messages.flatMap((m, i) => m.role === "user" && messages[i + 1]?.role !== "assistant"
+    ? [m, { role: "assistant", content: "", failed: true }] : [m]);
+}
+
 /** The new conversation's composer text: unsent typed text wins over a draft link's text. */
 function newConversationDraft(link = "") {
   const kept = readDrafts()[""] ?? "";
@@ -303,15 +338,25 @@ function QueryContent() {
   // The selected claim of each answer, by message index; shared by its prose, margin notes, claim table and sources.
   const [activeClaims, setActiveClaims] = useState<Record<number, number>>({});
   const [queryMode, setQueryMode] = useState<QueryMode>("strict");
+  // The running question's mode and resolved model, for the status line.
+  const [submitted, setSubmitted] = useState<{ mode: string; model: string } | null>(null);
+  const [missing, setMissing] = useState(false);
+  // Elapsed time at a known moment; ticks add monotonic time, so a wrong or changed wall clock cannot skew it.
+  const timerAnchor = useRef({ ms: 0, at: 0 });
   const composerRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const viewVersion = useRef(0);
   const activeConversation = useRef<string | null>(null);
   const busy = useRef(false);
+  const startTimer = (ms: number) => {
+    timerAnchor.current = { ms, at: performance.now() };
+    setElapsed(Math.floor(ms / 1000));
+  };
   const clearStream = () => {
     setStatusMessage("");
-    setElapsed(0);
+    startTimer(0);
+    setSubmitted(null);
   };
   const invalidateView = () => {
     viewVersion.current++;
@@ -321,6 +366,7 @@ function QueryContent() {
     setFollowUpSuggestions([]);
     setSelectedSource(null);
     setActiveClaims({});
+    setMissing(false);
   };
   useEffect(() => () => { viewVersion.current++; busy.current = false; }, []);
   useEffect(() => {
@@ -362,13 +408,67 @@ function QueryContent() {
     latest?.[latest.length - 1]?.scrollIntoView({ block: "start", behavior: "instant" });
   }, [messages, loading]);
 
-  // Whole seconds since the question or conversation load started, for the status line.
+  // Whole seconds since the question started (by the server's count when following an attempt), for the status line.
   useEffect(() => {
     if (!loading) return;
-    const start = Date.now();
-    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - start) / 1000)), 1000);
+    const timer = setInterval(() => {
+      const { ms, at } = timerAnchor.current;
+      setElapsed(Math.floor((ms + performance.now() - at) / 1000));
+    }, 1000);
     return () => clearInterval(timer);
   }, [loading]);
+
+  /**
+   * Reads an attempt's status (the latest one without an ID) until it ends. Returns null when the server has no
+   * such attempt, and undefined when the view changed. Transport errors show Reconnecting and read again; this never sends.
+   */
+  const followAttempt = async (convId: string, attemptId: string | undefined, isCurrent: () => boolean): Promise<AttemptStatus | null | undefined> => {
+    for (;;) {
+      let status: AttemptStatus;
+      try {
+        status = await getAttemptStatus(convId, attemptId);
+      } catch (e) {
+        if (!isCurrent()) return undefined;
+        if (e instanceof ApiError && e.status === 404) return null;
+        setStatusMessage("Reconnecting…");
+        await sleep(2000);
+        if (!isCurrent()) return undefined;
+        continue;
+      }
+      if (!isCurrent()) return undefined;
+      attemptId = status.attempt_id;
+      if (status.state !== "running") return status;
+      startTimer(status.elapsed_ms);
+      setStatusMessage(status.step || "Starting");
+      setSubmitted({ mode: status.mode, model: status.model });
+      await sleep(1000);
+      if (!isCurrent()) return undefined;
+    }
+  };
+
+  /** Shows the attempt's outcome, reading history again only when it lacks that outcome. */
+  const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean) => {
+    const outcome = status && (status.assistant_message_id ?? status.question.message_id);
+    while (outcome && !history.some(m => m.id === outcome)) {
+      try {
+        history = (await getConversation(convId)).messages || [];
+      } catch (e) {
+        if (!isCurrent() || (e instanceof ApiError && e.status === 404)) throw e;
+        setStatusMessage("Reconnecting…");
+        await sleep(2000);
+      }
+      if (!isCurrent()) return;
+    }
+    setMessages(withFailures(history));
+    setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
+  };
+
+  /** A question this tab sent is now known to the server: its composer text is no longer a draft. */
+  const accepted = (convId: string, question: string) => {
+    if ((readDrafts()[convId] ?? "").trim() !== question) return;
+    writeDraft(convId, "");
+    if (activeConversation.current === convId) setInput("");
+  };
 
   const updateInput = (text: string) => {
     setInput(text);
@@ -379,6 +479,7 @@ function QueryContent() {
     invalidateView();
     activeConversation.current = null;
     setActiveConvId(null);
+    writeTab({ pending: readTab().pending });
     setMessages([]);
     updateInput(draft);
     setFollowUpSuggestions([]);
@@ -398,6 +499,7 @@ function QueryContent() {
     setLoading(true);
     clearStream();
     setFollowUpSuggestions([]);
+    setSubmitted({ mode, model: selectedModel || defaultModel });
 
     let convId = activeConversation.current;
     if (!convId) {
@@ -423,6 +525,7 @@ function QueryContent() {
 
     const startTime = Date.now();
     let completed = false;
+    let submissionId = "";
     // Accumulates the final answer and its trust artifacts; nothing shows until the complete event.
     const acc: Message = {
       role: "assistant", content: "", sources: [], cached: false,
@@ -433,6 +536,12 @@ function QueryContent() {
     try {
       // Without a saved conversation the question is not sent; the failure below offers Retry.
       if (!convId) throw new Error("The conversation could not be saved");
+      // A deliberate resend of a question whose acceptance was never confirmed keeps its ID, so the server runs it at most once.
+      const model = selectedModel || undefined;
+      const { pending } = readTab();
+      submissionId = pending && pending.conversation === convId && pending.question === q && pending.mode === mode
+        && pending.model === model ? pending.id : newSubmissionId();
+      writeTab({ conversation: convId, pending: { id: submissionId, conversation: convId, question: q, mode, model } });
       const submitted = convId;
       const accepted = () => {
         // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
@@ -440,7 +549,7 @@ function QueryContent() {
         writeDraft(submitted, "", text);
         if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
       };
-      for await (const event of postQueryStream(q, convId, selectedModel || undefined, mode, accepted)) {
+      for await (const event of postQueryStream(q, convId, model, mode, accepted, submissionId)) {
         if (!isCurrent()) return;
         switch (event.type) {
           case "status":
@@ -471,6 +580,7 @@ function QueryContent() {
 
       if (!isCurrent()) return;
       if (!completed) throw new Error("Stream ended before final verification");
+      settlePending(submissionId);
       const followUps = acc.follow_ups || [];
       const allMessages = [...newMessages, snapshot()];
       setMessages(allMessages);
@@ -495,25 +605,33 @@ function QueryContent() {
           }).catch(() => {});
         }
       }
-    } catch {
+    } catch (e) {
       if (!isCurrent()) return;
-      // Stream broke - try recovering from conversation history
-      if (convId) {
+      // The server decides what happened: read the attempt instead of guessing from the broken stream.
+      let attemptId: string | undefined = submissionId || undefined;
+      if (e instanceof AttemptConflict) {
+        settlePending(submissionId);
+        attemptId = e.detail.attempt_id;
+        if (e.detail.reason === "attempt_active") {
+          // Another reader's question is running here: follow it, and keep this one as an editable draft.
+          setMessages(messages);
+          if (convId && text.trim() !== q) { setInput(q); writeDraft(convId, q); }
+        }
+      }
+      if (convId && attemptId) {
         try {
-          const full = await getConversation(convId);
-          if (!isCurrent()) return;
-          if (full.messages && full.messages.length > newMessages.length) {
-            setMessages(full.messages);
-            const lastA = full.messages.findLast((m: Message) => m.role === "assistant");
-            if (lastA?.follow_ups) setFollowUpSuggestions(lastA.follow_ups);
-            clearStream();
-            loadConversations();
-            setLoading(false);
+          const status = await followAttempt(convId, attemptId, isCurrent);
+          if (status === undefined) return;
+          if (status) {
+            if (status.attempt_id === submissionId) { settlePending(submissionId); accepted(convId, q); }
+            await showOutcome(convId, newMessages, status, isCurrent);
+            if (isCurrent()) { clearStream(); loadConversations(); }
             return;
           }
-        } catch { /* recovery failed */ }
+        } catch { /* the conversation is gone: show the failure below */ }
+        if (!isCurrent()) return;
       }
-      if (!isCurrent()) return;
+      // Not accepted: the composer keeps the question, and Retry resends it with the same submission ID.
       setMessages([...newMessages, { role: "assistant", content: "", failed: true, timestamp: Date.now(), queryTime: Date.now() - startTime }]);
       clearStream();
     } finally {
@@ -521,13 +639,19 @@ function QueryContent() {
     }
   };
 
+  const restored = useRef(false);
   const submitInitialQuery = useEffectEvent((question: string) => handleSubmit(question));
 
   useEffect(() => {
     // Let Strict Mode cancel its rehearsal before consuming the question.
     const timer = setTimeout(() => {
+      // Only on arrival: a later URL change must not reopen the tab destination.
+      const arrival = !restored.current;
+      restored.current = true;
       const url = new URL(window.location.href);
       const draft = url.searchParams.get("draft");
+      // A draft link or a question link opens a new conversation, which becomes the tab destination.
+      if (draft || url.searchParams.has("q")) writeTab({ pending: readTab().pending });
       if (draft) {
         url.searchParams.delete("draft");
         window.history.replaceState(null, "", url);
@@ -538,7 +662,12 @@ function QueryContent() {
         return;
       }
       const question = url.searchParams.get("q");
-      if (!question) return;
+      if (!question) {
+        // An explicit conversation link wins over the tab destination.
+        const destination = readTab().conversation;
+        if (arrival && destination && !url.searchParams.has("conversation")) loadSelectedConversation(destination);
+        return;
+      }
       url.searchParams.delete("q");
       // Consume the question before any request so a reload cannot submit it again.
       window.history.replaceState(null, "", url);
@@ -557,8 +686,10 @@ function QueryContent() {
   const loadConversation = async (conv: Pick<Conversation, "id" | "title">) => {
     invalidateView();
     const version = viewVersion.current;
+    const isCurrent = () => version === viewVersion.current;
     activeConversation.current = conv.id;
     setActiveConvId(conv.id);
+    writeTab({ ...readTab(), conversation: conv.id });
     setMessages([]);
     // Shown before the request, so a failed open keeps the draft.
     setInput(readDrafts()[conv.id] ?? "");
@@ -567,22 +698,37 @@ function QueryContent() {
     setStatusMessage("Loading conversation...");
     try {
       const full = await getConversation(conv.id);
-      if (version !== viewVersion.current) return;
-      setMessages(full.messages || []);
-      setFollowUpSuggestions([]);
+      if (!isCurrent()) return;
+      const history: Message[] = full.messages || [];
+      setMessages(history);
       setShowHistory(false);
-      const lastAssistant = (full.messages || []).findLast((m: Message) => m.role === "assistant");
-      if (lastAssistant?.follow_ups) {
-        setFollowUpSuggestions(lastAssistant.follow_ups);
+      // Send stays disabled until the status read shows whether a question is still running here.
+      const { pending } = readTab();
+      const mine = pending?.conversation === conv.id ? pending : undefined;
+      let status = await followAttempt(conv.id, mine?.id, isCurrent);
+      if (status === undefined) return;
+      if (mine && status === null) {
+        // Never accepted: offer it again with its settings. Send reuses its submission ID.
+        setInput(mine.question);
+        writeDraft(conv.id, mine.question);
+        setQueryMode(mine.mode);
+        if (mine.model) setSelectedModel(mine.model);
+        status = await followAttempt(conv.id, undefined, isCurrent);
+        if (status === undefined) return;
+      } else if (mine && status) {
+        settlePending(mine.id);
+        accepted(conv.id, mine.question);
       }
+      await showOutcome(conv.id, history, status, isCurrent);
     } catch (e) {
-      if (version !== viewVersion.current) return;
+      if (!isCurrent()) return;
+      if (e instanceof ApiError && e.status === 404) setMissing(true);
       console.error("Failed to load conversation:", e);
     } finally {
-      if (version === viewVersion.current) {
+      if (isCurrent()) {
         busy.current = false;
         setLoading(false);
-        setStatusMessage("");
+        clearStream();
       }
     }
   };
@@ -697,7 +843,15 @@ function QueryContent() {
         <div ref={messagesRef} className="relative flex-1 overflow-y-auto app-scroll">
           <div className="@container max-w-3xl min-[1180px]:max-w-[1028px] mx-auto px-3 md:px-4 py-4 md:py-6 space-y-4">
             <QueryModes value={queryMode} onChange={setQueryMode} />
-            {messages.length === 0 && !loading && (
+            {missing && (
+              <Alert variant="destructive">
+                <AlertDescription className="gap-3">
+                  <p>This conversation was deleted or is no longer available.</p>
+                  <Button size="sm" onClick={handleNewConversation}>Start a new conversation</Button>
+                </AlertDescription>
+              </Alert>
+            )}
+            {messages.length === 0 && !loading && !missing && (
               <div className="py-8 md:py-12 space-y-6">
                 <p className="page-title">Ask a question about your documents.</p>
                 <div className="flex flex-col items-start gap-2">
@@ -780,7 +934,8 @@ function QueryContent() {
               );
             })}
 
-            {loading && <StreamStatus step={statusMessage || "Starting"} seconds={elapsed} />}
+            {loading && <StreamStatus step={statusMessage || "Starting"} seconds={elapsed}
+              detail={submitted ? `${modeName(submitted.mode)} · ${models.find(m => m.id === submitted.model)?.name ?? submitted.model}` : undefined} />}
 
             {/* Follow-up suggestions */}
             {followUpSuggestions.length > 0 && !loading && (

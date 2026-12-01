@@ -12,6 +12,8 @@ const modes: [QueryMode, string, string][] = [
   ["strict", "Strict", "Show an answer only when the source checks pass."],
 ];
 
+export const modeName = (id: string) => modes.find(([mode]) => mode === id)?.[1] ?? id;
+
 export function QueryModes({ value, onChange }: { value: QueryMode; onChange: (value: QueryMode) => void }) {
   return <div className="space-y-2">
     <ToggleGroup type="multiple" role="group" aria-label="Query mode" aria-describedby="query-mode-description"

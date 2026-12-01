@@ -89,6 +89,62 @@ for (const failure of ["degraded", "http", "network"]) test(`${failure} poll war
   assert.equal(await summary.isVisible(), true);
 });
 
+const health = page => page.getByRole("complementary", { name: "App navigation" }).getByRole("status");
+const navigate = (page, label) => page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true }).click();
+/** Wait until the page has made `count` status requests, then confirm no extra one follows. */
+async function settle(page, requests, count) {
+  const deadline = Date.now() + 5000;
+  while (requests.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(requests.length, count);
+}
+
+test("Status entry and coinciding polls share one status request with the sidebar (#250)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const requests = [];
+  let response = healthy;
+  await page.route("**/api/status", route => { requests.push(route); return route.fulfill({ json: response }); });
+  await page.goto(base);
+  await page.getByText(summaryText, { exact: false }).waitFor();
+  assert.equal(await health(page).innerText(), "Backend up");
+  await settle(page, requests, 1);
+  // The page polls at 10, 20 and 30 seconds; the sidebar's 30-second poll joins the page's third one.
+  for (const count of [2, 3, 4]) {
+    await page.clock.runFor(10000);
+    await settle(page, requests, count);
+  }
+  // Away from Status, only the sidebar polls, and its health still follows the backend.
+  await navigate(page, "Hubs");
+  await page.waitForURL(url => url.pathname === "/hubs");
+  response = { status: "degraded", error: "paperless down" };
+  await page.clock.runFor(30000);
+  await settle(page, requests, 5);
+  await health(page).getByText("Backend down", { exact: true }).waitFor();
+});
+
+test("a slow sidebar response cannot overwrite the newer health the Status page shows (#250)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const requests = [];
+  const answers = [{ status: "degraded", error: "paperless down" }, healthy];
+  await page.route("**/api/status", route => { requests.push(route); });
+  const answer = index => requests[index].fulfill({ json: answers[index] });
+  await page.goto(`${base}/hubs`);
+  await settle(page, requests, 1);
+  await navigate(page, "Status");
+  await page.waitForURL(url => url.pathname === "/");
+  // Entering Status while the sidebar's request is in flight joins it instead of racing it.
+  await settle(page, requests, 1);
+  await answer(0);
+  await page.getByText("paperless down", { exact: true }).waitFor();
+  await health(page).getByText("Backend down", { exact: true }).waitFor();
+  // Recovery reaches both at the page's next poll.
+  await page.clock.runFor(10000);
+  await settle(page, requests, 2);
+  await answer(1);
+  await page.getByText(summaryText, { exact: false }).waitFor();
+  await health(page).getByText("Backend up", { exact: true }).waitFor();
+});
+
 test("a failed cancellation does not mark a healthy status as unavailable", async t => {
   const { page, healthy } = await fixturePage(t);
   healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };

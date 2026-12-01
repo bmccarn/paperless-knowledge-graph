@@ -34,8 +34,26 @@ export async function apiFetch(path: string, options?: RequestInit) {
   return res.json();
 }
 
-export async function getStatus(): Promise<StatusResponse> {
-  return apiFetch("/status");
+let statusRequest: Promise<StatusResponse> | null = null;
+const statusListeners = new Set<(healthy: boolean) => void>();
+
+/** Callers join the request in flight, so the Status page and the sidebar share one, and its results arrive in order. */
+export function getStatus(): Promise<StatusResponse> {
+  if (!statusRequest) {
+    const request: Promise<StatusResponse> = apiFetch("/status");
+    statusRequest = request;
+    request.then((s) => s.status === "healthy", () => false).then((healthy) => {
+      statusRequest = null;
+      statusListeners.forEach((listener) => listener(healthy));
+    });
+  }
+  return statusRequest;
+}
+
+/** Report the backend health from every status request, whoever started it. */
+export function onStatusHealth(listener: (healthy: boolean) => void) {
+  statusListeners.add(listener);
+  return () => { statusListeners.delete(listener); };
 }
 
 export async function postSync() {

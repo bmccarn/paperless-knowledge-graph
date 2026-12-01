@@ -49,7 +49,8 @@ try {
   assert.equal(new URL(page.url()).searchParams.has('draft'), false);
   assert.equal(queries, 0);
   await page.reload();
-  assert.equal(await page.locator('textarea').inputValue(), '');
+  // The unsent draft returns after a refresh and is not sent.
+  assert.equal(await page.locator('textarea').inputValue(), question);
   assert.equal(queries, 0);
   await page.unroute('**/api/query/stream');
   await page.goto(`${base}/hubs`);

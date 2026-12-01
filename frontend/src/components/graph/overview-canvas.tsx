@@ -6,7 +6,8 @@ import { Loader2 } from "lucide-react";
 import { nodeKind, nodeLabelText, type Kind } from "@/lib/categories";
 import { escapeGraphLabel } from "@/lib/graph-data";
 import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, type Box, type LabelRule } from "@/lib/graph-encoding";
-import { bridgeLinks, type OverviewMap } from "@/lib/graph-overview";
+import { bridgeLinks, familyLabel, lineNear, relatedLinks, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
+import { FAMILIES } from "@/lib/graph-layout";
 import { paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
 
@@ -23,6 +24,15 @@ const GROUP_FONT = 15;
 const LABEL_LIMIT = 300;
 
 const kindToken = (kind: Kind) => (kind === "unknown" ? "fg-subtle" : `cat-${kind}`);
+/** Lines a selection does not relate to are drawn at this opacity. */
+const FADED = 0.2;
+/** The camera of the last map, for Back: the graph point at the canvas's top-left corner and the zoom. */
+const CAMERA_KEY = "overview-camera";
+type SavedCamera = { key: string; left: number; top: number; k: number };
+/** A history step back or forward since the last map: only then does a new map take the saved camera instead of the fit. */
+let popped = false;
+if (typeof window !== "undefined") window.addEventListener("popstate", () => { popped = true; });
+
 /** Dots 3 to 7 px across, by evidence documents. */
 const dotRadius = (documents: number) => 1.5 + 2 * Math.min(1, Math.log2(1 + documents) / 6);
 
@@ -30,21 +40,27 @@ interface Props {
   map: OverviewMap;
   selectedGroup: number | null;
   selectedNode: number | null;
+  /** The two entities of a selected link. */
+  selectedPair: [number, number] | null;
   onSelectGroup: (group: number | null) => void;
   onSelectNode: (node: number) => void;
+  /** A drawn line, by its two node indexes. */
+  onSelectPair: (source: number, target: number) => void;
   onReady: (camera: OverviewCamera | null) => void;
   /** True at detail zoom; the legend follows it. */
   detail: boolean;
   onDetail: (detail: boolean) => void;
   /** The canvas's accessible name. */
   name: string;
+  /** Names the saved camera: the query string and the response version. */
+  cameraKey: string;
 }
 
 /** The zoom buttons, plus a move to one group or entity for the inspector and the list. */
-export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void }
+export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup, onSelectNode, onReady, name, detail, onDetail }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail, cameraKey }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -56,6 +72,18 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
   /** Group name boxes in screen pixels from the last frame, for clicks on a name. */
   const nameBoxes = useRef<{ group: number; box: Box }[]>([]);
   const fitted = useRef(false);
+  /** The canvas size in CSS pixels at the last frame, and the camera at the last zoom event. */
+  const drawn = useRef({ width: 0, height: 0 });
+  const camera = useRef<SavedCamera | null>(null);
+  const key = useRef(cameraKey);
+  useEffect(() => {
+    key.current = cameraKey;
+    if (camera.current) camera.current.key = cameraKey;
+  }, [cameraKey]);
+  // The camera outlives the map for Back; it is written when the map goes, since a pan never changes the URL.
+  useEffect(() => () => {
+    try { if (camera.current) sessionStorage.setItem(CAMERA_KEY, JSON.stringify(camera.current)); } catch { /* the fit view is the fallback */ }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -93,6 +121,11 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
 
   /** The links between groups that map zoom draws; with a group selected, all of its links too. */
   const bridges = useMemo(() => new Set(bridgeLinks(map.links, map.groupOf, selectedGroup)), [map, selectedGroup]);
+  const related = useMemo(() => {
+    const selection: OverviewSelection | null = selectedGroup !== null ? { group: selectedGroup } : selectedNode !== null ? { node: selectedNode }
+      : selectedPair ? { pair: selectedPair } : null;
+    return relatedLinks(map.links, map.groupOf, selection);
+  }, [map, selectedGroup, selectedNode, selectedPair]);
 
   const fitView = useCallback((ms: number) => {
     const graph = handle.current;
@@ -107,9 +140,15 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
   useEffect(() => {
     if (fitted.current || !Component || !paint || !size.width) return;
     const frame = requestAnimationFrame(() => {
-      if (!handle.current) return;
+      const graph = handle.current;
+      if (!graph) return;
       fitted.current = true;
-      fitView(0);
+      let saved: SavedCamera | null = null;
+      try { saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null") : null; } catch { saved = null; }
+      popped = false;
+      if (saved?.key !== key.current) return fitView(0);
+      graph.zoom(saved.k, 0);
+      graph.centerAt(saved.left + size.width / 2 / saved.k, saved.top + size.height / 2 / saved.k, 0);
     });
     return () => cancelAnimationFrame(frame);
   }, [Component, paint, size, fitView]);
@@ -134,6 +173,16 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
         graph.centerAt(map.positions[node * 2], map.positions[node * 2 + 1], duration());
         graph.zoom(Math.max(graph.zoom(), DETAIL_ZOOM * 1.5), duration());
       },
+      // A followed entity: the camera moves only when the entity is off screen, so the map around it stays put.
+      revealNode: node => {
+        const graph = handle.current;
+        if (!graph || Number.isNaN(map.positions[node * 2])) return;
+        const { x, y } = graph.graph2ScreenCoords(map.positions[node * 2], map.positions[node * 2 + 1]);
+        if (x < 40 || y < 40 || x > size.width - 40 || y > size.height - 40) {
+          take();
+          graph.centerAt(map.positions[node * 2], map.positions[node * 2 + 1], duration());
+        }
+      },
     });
     return () => onReady(null);
   }, [onReady, fitView, map, size]);
@@ -146,6 +195,16 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
   const before = useCallback((ctx: CanvasRenderingContext2D, k: number) => {
     if (!paint) return;
     const { colors } = paint;
+    // force-graph keeps the center when the canvas resizes; the map keeps its top-left corner instead, so an inspector
+    // that opens or closes beside it moves no group. The zoom event resets this frame's transform before anything draws.
+    const width = ctx.canvas.width / devicePixelRatio, height = ctx.canvas.height / devicePixelRatio;
+    const last = drawn.current;
+    drawn.current = { width, height };
+    const graph = handle.current;
+    if (graph && last.width && (last.width !== width || last.height !== height)) {
+      const center = graph.centerAt();
+      graph.centerAt(center.x + (width - last.width) / 2 / k, center.y + (height - last.height) / 2 / k);
+    }
     const { a, d, e, f } = ctx.getTransform();
     view.current = { x0: -e / a, y0: -f / d, x1: (ctx.canvas.width - e) / a, y1: (ctx.canvas.height - f) / d };
     const { x0, y0, x1, y1 } = view.current;
@@ -164,7 +223,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
       ctx.stroke();
     }
     // Links in one path per style. At map zoom, links between groups are dotted; detail zoom uses the shared encoding.
-    const styles = new Map<string, { path: Path2D; width: number; dash: number[]; color: string }>();
+    const styles = new Map<string, { path: Path2D; width: number; dash: number[]; color: string; alpha: number }>();
     map.links.forEach((link, index) => {
       const [sx, sy] = at(link.source), [tx, ty] = at(link.target);
       if (Number.isNaN(sx) || Number.isNaN(tx)) return;
@@ -172,23 +231,26 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
       const a = map.groupOf[link.source], b = map.groupOf[link.target];
       const between = !zoomed && a !== b;
       // Map zoom draws only the strongest links between groups, fainter than the groups; a selected group's stand out.
-      if (between && !bridges.has(index)) return;
+      if (between && !bridges.has(index) && !related?.has(index)) return;
       const selected = between && selectedGroup !== null && (a === selectedGroup || b === selectedGroup);
       const width = zoomed ? linkWidth(link.weight) : selected ? 1.25 : 1;
       const dash = between ? [2, 3] : zoomed && link.support === 2 ? [6, 4] : [];
       const color = selected ? colors["fg-muted"] : between ? colors.border : zoomed ? colors["graph-edge"] : colors.border;
-      const style = `${width}|${dash}|${color}`;
-      if (!styles.has(style)) styles.set(style, { path: new Path2D(), width, dash, color });
+      const alpha = related && !related.has(index) ? FADED : 1;
+      const style = `${width}|${dash}|${color}|${alpha}`;
+      if (!styles.has(style)) styles.set(style, { path: new Path2D(), width, dash, color, alpha });
       const { path } = styles.get(style)!;
       path.moveTo(sx, sy);
       path.lineTo(tx, ty);
     });
-    for (const { path, width, dash, color } of styles.values()) {
+    for (const { path, width, dash, color, alpha } of styles.values()) {
       ctx.setLineDash(dash.map(value => value / k));
       ctx.strokeStyle = color;
       ctx.lineWidth = width / k;
+      ctx.globalAlpha = alpha;
       ctx.stroke(path);
     }
+    ctx.globalAlpha = 1;
     ctx.setLineDash([]);
     if (map.band && map.groups.length) {
       // A hairline between the small groups band and the map.
@@ -227,7 +289,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
       ctx.lineWidth = 1.5 / k;
       ctx.stroke();
     }
-  }, [paint, map, data, bridges, selectedGroup, selectedNode]);
+  }, [paint, map, data, bridges, related, selectedGroup, selectedNode]);
 
   const paintNode = useCallback((node: NodeObject<Dot>, ctx: CanvasRenderingContext2D, k: number) => {
     const { x0, y0, x1, y1 } = view.current;
@@ -318,16 +380,28 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
         const rule: LabelRule = important(index) ? "force" : "optional";
         return { value, candidates: labelCandidates(x * k, y * k, shapeExtent(entity.label, nodeRadius(entity.documents)), ctx.measureText(value).width, null), rule };
       });
-      const placed = placeLabels(labels, obstacles, bounds);
+      // Then each line's family, at its middle, where the line is long enough on screen to carry it; with a selection,
+      // only on the lines it relates to.
+      const ends = new Map(shown.map(({ at, x, y }) => [at, [x * k, y * k]]));
+      const lines = map.links.flatMap((link, index) => {
+        const p = ends.get(link.source), q = ends.get(link.target);
+        if (!p || !q || (related && !related.has(index))) return [];
+        const value = familyLabel(link.families, FAMILIES);
+        const width = ctx.measureText(value).width;
+        if (!value || Math.hypot(q[0] - p[0], q[1] - p[1]) < width + 48) return [];
+        return [{ value, candidates: labelCandidates((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, 0, width, null), rule: "optional" as LabelRule, muted: true }];
+      }).slice(0, LABEL_LIMIT);
+      const all = [...labels.map(label => ({ ...label, muted: false })), ...lines];
+      const placed = placeLabels(all, obstacles, bounds);
       ctx.textAlign = "left";
-      labels.forEach((label, index) => {
+      all.forEach((label, index) => {
         const box = placed[index];
-        if (box) text(label.value, box.x0, (box.y0 + box.y1) / 2, `400 ${LABEL_FONT}px ${sans}`, colors.fg);
+        if (box) text(label.value, box.x0, (box.y0 + box.y1) / 2, `400 ${LABEL_FONT}px ${sans}`, label.muted ? colors["fg-muted"] : colors.fg);
       });
     }
     nameBoxes.current = boxes.map(({ group, box }) => ({ group, box: { x0: box.x0 - left, y0: box.y0 - top, x1: box.x1 - left, y1: box.y1 - top } }));
     ctx.restore();
-  }, [paint, map, data, size, selectedGroup, selectedNode, hovered]);
+  }, [paint, map, data, size, related, selectedGroup, selectedNode, hovered]);
 
   return (
     <div ref={container} className="relative h-full w-full overflow-hidden bg-background">
@@ -362,9 +436,16 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, onSelectGroup
               if (!graph) return;
               const hit = nameBoxes.current.find(({ box }) => event.offsetX >= box.x0 && event.offsetX <= box.x1 && event.offsetY >= box.y0 && event.offsetY <= box.y1);
               const { x, y } = graph.screen2GraphCoords(event.offsetX, event.offsetY);
-              onSelectGroup(hit ? hit.group : groupAt(x, y));
+              // Between groups, map zoom draws the bridges and the selection's related lines.
+              const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom(), DETAIL_ZOOM);
+              if (line) onSelectPair(line.source, line.target);
+              else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}
-            onZoom={({ k }) => onDetail(k >= DETAIL_ZOOM)}
+            onZoom={({ k, x, y }) => {
+              onDetail(k >= DETAIL_ZOOM);
+              const { width, height } = drawn.current;
+              if (width) camera.current = { key: key.current, left: x - width / 2 / k, top: y - height / 2 / k, k };
+            }}
             onRenderFramePre={before}
             onRenderFramePost={after}
             cooldownTicks={0}

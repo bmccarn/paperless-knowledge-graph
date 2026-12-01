@@ -35,7 +35,7 @@ export function parseFilters(params: URLSearchParams): GraphFilters {
 }
 
 export const ownerHidden = (filters: GraphFilters, view: GraphView = "focus") =>
-  view === "overview" || (filters.owner ? filters.owner === "hide" : view === "explore" || view === "path");
+  filters.owner ? filters.owner === "hide" : view === "explore" || view === "path";
 
 export function filterUrl(current: URLSearchParams, filters: GraphFilters): string {
   const params = new URLSearchParams(current);

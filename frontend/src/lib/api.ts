@@ -93,7 +93,7 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
   throw new Error("Timed out waiting for task to finish");
 }
 
-export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict") {
+export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void) {
   const response = await fetch(`${API_URL}/query/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -103,6 +103,7 @@ export async function* postQueryStream(question: string, conversationId?: string
   if (!response.ok) {
     throw new Error(`Stream error: ${response.status} ${response.statusText}`);
   }
+  onAccepted?.();
 
   const reader = response.body?.getReader();
   if (!reader) throw new Error("No response body reader");
@@ -187,13 +188,17 @@ export async function getGraphNode(uuid: string) {
   return apiFetch(`/graph/node/${uuid}`);
 }
 
-export async function getGraphNodeSummary(uuid: string): Promise<NodeSummary> {
-  const summary: NodeSummary = await apiFetch(`/graph/node/${encodeURIComponent(uuid)}?summary=1`);
-  // Stored dates can be named; every graph view compares calendar dates in ISO order.
-  for (const document of Object.values(summary.documents)) {
+/** Stored dates can be named; every graph view compares calendar dates in ISO order. */
+function isoDates(documents: NodeSummary["documents"]) {
+  for (const document of Object.values(documents)) {
     const parts = parseDocumentDate(document.date ?? "");
     document.date = parts?.map((part, index) => String(part).padStart(index === 0 ? 4 : 2, "0")).join("-") ?? null;
   }
+}
+
+export async function getGraphNodeSummary(uuid: string): Promise<NodeSummary> {
+  const summary: NodeSummary = await apiFetch(`/graph/node/${encodeURIComponent(uuid)}?summary=1`);
+  isoDates(summary.documents);
   return summary;
 }
 
@@ -213,6 +218,30 @@ export async function getGraphSubgraph(ids: string[]): Promise<Subgraph> {
 /** Every linked entity and the merged links between them, for Overview. */
 export async function getGraphOverview(): Promise<OverviewResponse> {
   return apiFetch("/graph/overview");
+}
+
+export interface ArchiveRelationship {
+  key: string; source: string; target: string; type: string; family: string;
+  support_state: "supported" | "inferred" | "mixed"; stated_count: number; inferred_count: number;
+  records: { doc_id: number; inferred: boolean; confidence: number | null }[];
+}
+export interface RelationshipPage {
+  version: string;
+  /** Every relationship that matches the filters, beyond this page. */
+  total: number;
+  relationships: ArchiveRelationship[];
+  /** Pass as `after` for the next page; null on the last page. */
+  next: string | null;
+  owner: string | null;
+  nodes: Record<string, { label: string; name: string }>;
+  documents: NodeSummary["documents"];
+}
+
+/** One page of individual directed relationships in the archive, in key order, with the exact filtered total. */
+export async function getGraphRelationships(params: Record<string, string>): Promise<RelationshipPage> {
+  const page: RelationshipPage = await apiFetch(`/graph/relationships?${new URLSearchParams(params)}`);
+  isoDates(page.documents);
+  return page;
 }
 
 /** Up to five paths between two entities; a 503 with `path_search_timeout` when the 5 s budget runs out. */

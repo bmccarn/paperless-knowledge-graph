@@ -1019,6 +1019,66 @@ class GraphStore:
                 "links": links, "link_columns": ["source", "target", "weight", "support", "families"],
                 "owner": indices.get(owner), "unlinked": unlinked, "truncated": truncated}
 
+    async def get_relationships(self, *, owner_hidden: bool = False, families: Optional[Collection[str]] = None,
+                                support: str = "all", min_docs: int = 1, entity: Optional[str] = None,
+                                neighbor: Optional[str] = None, after: str = "", limit: int = 500) -> dict:
+        """Every directed entity relationship Overview summarizes, one per source~type~target, in key order.
+
+        Same scope as `get_overview` without its entity cap: no Documents, evidence types or self-links. Filters apply
+        to each relationship; `total` counts every match, and `next` is the key to pass as `after` for the next page.
+        `version` identifies the archive's whole relationship set, whatever the filters.
+        """
+        # shortcut: reads and filters the whole archive per page; move filters and paging into Cypher above ~100k relationships.
+        _, owner, _ = await self.get_owner_matches()
+        async with self.driver.session() as session:
+            result = await session.run("""
+                MATCH (a)-[r]->(b)
+                WHERE a.uuid IS NOT NULL AND b.uuid IS NOT NULL AND NOT a:Document AND NOT b:Document
+                      AND a <> b AND NOT type(r) IN $evidence
+                RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props,
+                       head(labels(a)) AS source_label, coalesce(toStringOrNull(a.name), toStringOrNull(a.title), '') AS source_name,
+                       head(labels(b)) AS target_label, coalesce(toStringOrNull(b.name), toStringOrNull(b.title), '') AS target_name
+            """, evidence=EVIDENCE_TYPES)
+            merged, nodes = {}, {}
+            async for row in result:
+                key = f"{row['source']}~{row['type']}~{row['target']}"
+                # Parallel edges of one type are one relationship, as `get_link` reads them.
+                merged[key] = (row, merge_support_properties(merged[key][1], row["props"]) if key in merged else row["props"])
+                nodes[row["source"]] = {"label": row["source_label"], "name": row["source_name"]}
+                nodes[row["target"]] = {"label": row["target_label"], "name": row["target_name"]}
+            matches = []
+            for key in sorted(merged):
+                row, props = merged[key]
+                family = classify_relationship(row["type"])[0]
+                state = link_support(props)
+                records = support_records(props)
+                ends = (row["source"], row["target"])
+                if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
+                        or (families is not None and family not in families) \
+                        or (support == "supported" and state["support_state"] == "inferred") \
+                        or (support == "inferred" and state["support_state"] != "inferred") \
+                        or (min_docs > 1 and len(records) < min_docs):
+                    continue
+                matches.append({"key": key, "source": row["source"], "target": row["target"], "type": row["type"],
+                                "family": family, **state,
+                                "records": [{"doc_id": doc_id, "inferred": records[doc_id]["inferred"],
+                                             "confidence": records[doc_id].get("confidence")} for doc_id in sorted(records)]})
+            page = [item for item in matches if item["key"] > after][:limit]
+            more = len(page) == limit and page and page[-1]["key"] < matches[-1]["key"]
+            result = await session.run(f"""
+                MATCH (d:Document) WHERE d.paperless_id IN $ids
+                RETURN d.paperless_id AS id, d.title AS title, d.date AS date, d.doc_type AS doc_type,
+                       {_DATE_SORT_KEY.replace("n.date", "d.date")} AS parsed_date
+                ORDER BY id
+            """, ids=sorted({record["doc_id"] for item in page for record in item["records"]}))
+            documents = {str(row["id"]): {**{key: row[key] for key in ("title", "date", "doc_type")},
+                                           "parsed_date": _parsed_graph_date(row["parsed_date"])}
+                         async for row in result}
+        ends = {end for item in page for end in (item["source"], item["target"])}
+        return {"version": hashlib.sha256(json.dumps(sorted(merged)).encode()).hexdigest(), "total": len(matches),
+                "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
+                "nodes": {uuid: nodes[uuid] for uuid in sorted(ends)}, "documents": documents}
+
     async def get_node_summary(self, node_uuid: str) -> Optional[dict]:
         # shortcut: return all links; revisit server paging above about 2,000 links per entity.
         node = await self.get_node(node_uuid)

@@ -221,10 +221,12 @@ function newSubmissionId() {
 }
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Saved history after the last attempt ended: a question with no answer after it failed, and shows that failure. */
-function withFailures(messages: Message[]): Message[] {
-  return messages.flatMap((m, i) => m.role === "user" && messages[i + 1]?.role !== "assistant"
-    ? [m, { role: "assistant", content: "", failed: true }] : [m]);
+/** Saved history; the failed attempt's question gets its failure right after it. Other unanswered questions stay as saved. */
+function withFailure(messages: Message[], status: AttemptStatus | null): Message[] {
+  if (status?.state !== "failed") return messages;
+  const at = messages.findIndex(m => m.id === status.question.message_id);
+  if (at < 0 || messages[at + 1]?.role === "assistant") return messages;
+  return [...messages.slice(0, at + 1), { role: "assistant", content: "", failed: true }, ...messages.slice(at + 1)];
 }
 
 /** The new conversation's composer text: unsent typed text wins over a draft link's text. */
@@ -421,8 +423,9 @@ function QueryContent() {
   /**
    * Reads an attempt's status (the latest one without an ID) until it ends. Returns null when the server has no
    * such attempt, and undefined when the view changed. Transport errors show Reconnecting and read again; this never sends.
+   * With `showQuestion`, a running attempt's question joins the transcript if it is not there yet.
    */
-  const followAttempt = async (convId: string, attemptId: string | undefined, isCurrent: () => boolean): Promise<AttemptStatus | null | undefined> => {
+  const followAttempt = async (convId: string, attemptId: string | undefined, isCurrent: () => boolean, showQuestion = false): Promise<AttemptStatus | null | undefined> => {
     for (;;) {
       let status: AttemptStatus;
       try {
@@ -438,6 +441,9 @@ function QueryContent() {
       if (!isCurrent()) return undefined;
       attemptId = status.attempt_id;
       if (status.state !== "running") return status;
+      const question = status.question;
+      if (showQuestion) setMessages(current => current.some(m => m.id === question.message_id) ? current
+        : [...current, { id: question.message_id, role: "user", content: question.content }]);
       startTimer(status.elapsed_ms);
       setStatusMessage(status.step || "Starting");
       setSubmitted({ mode: status.mode, model: status.model });
@@ -446,20 +452,30 @@ function QueryContent() {
     }
   };
 
-  /** Shows the attempt's outcome, reading history again only when it lacks that outcome. */
-  const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean) => {
-    const outcome = status && (status.assistant_message_id ?? status.question.message_id);
-    while (outcome && !history.some(m => m.id === outcome)) {
+  /** Reads the saved history, showing Reconnecting and reading again after a transport error. A 404 is thrown. */
+  const readHistory = async (convId: string, isCurrent: () => boolean): Promise<Message[] | undefined> => {
+    for (;;) {
       try {
-        history = (await getConversation(convId)).messages || [];
+        const full = await getConversation(convId);
+        return isCurrent() ? full.messages || [] : undefined;
       } catch (e) {
         if (!isCurrent() || (e instanceof ApiError && e.status === 404)) throw e;
         setStatusMessage("Reconnecting…");
         await sleep(2000);
+        if (!isCurrent()) return undefined;
       }
-      if (!isCurrent()) return;
     }
-    setMessages(withFailures(history));
+  };
+
+  /** Shows the attempt's outcome, reading history again only when it lacks that outcome. */
+  const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean) => {
+    const outcome = status && (status.assistant_message_id ?? status.question.message_id);
+    if (outcome && !history.some(m => m.id === outcome)) {
+      const fresh = await readHistory(convId, isCurrent);
+      if (!fresh) return;
+      history = fresh;
+    }
+    setMessages(withFailure(history, status));
     setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
   };
 
@@ -537,10 +553,13 @@ function QueryContent() {
       // Without a saved conversation the question is not sent; the failure below offers Retry.
       if (!convId) throw new Error("The conversation could not be saved");
       // A deliberate resend of a question whose acceptance was never confirmed keeps its ID, so the server runs it at most once.
-      const model = selectedModel || undefined;
+      let model = selectedModel || undefined;
       const { pending } = readTab();
-      submissionId = pending && pending.conversation === convId && pending.question === q && pending.mode === mode
-        && pending.model === model ? pending.id : newSubmissionId();
+      // A send made before the model list loaded omitted the model; the loaded default is the same request.
+      const reuse = pending && pending.conversation === convId && pending.question === q && pending.mode === mode
+        && (pending.model === model || (pending.model === undefined && model === defaultModel));
+      if (reuse) model = pending.model;
+      submissionId = reuse ? pending.id : newSubmissionId();
       writeTab({ conversation: convId, pending: { id: submissionId, conversation: convId, question: q, mode, model } });
       const submitted = convId;
       const accepted = () => {
@@ -620,7 +639,8 @@ function QueryContent() {
       }
       if (convId && attemptId) {
         try {
-          const status = await followAttempt(convId, attemptId, isCurrent);
+          // Another reader's question is not on screen yet; this tab's own question already is.
+          const status = await followAttempt(convId, attemptId, isCurrent, attemptId !== submissionId);
           if (status === undefined) return;
           if (status) {
             if (status.attempt_id === submissionId) { settlePending(submissionId); accepted(convId, q); }
@@ -697,28 +717,31 @@ function QueryContent() {
     setLoading(true);
     setStatusMessage("Loading conversation...");
     try {
-      const full = await getConversation(conv.id);
-      if (!isCurrent()) return;
-      const history: Message[] = full.messages || [];
+      const history = await readHistory(conv.id, isCurrent);
+      if (!history) return;
       setMessages(history);
       setShowHistory(false);
-      // Send stays disabled until the status read shows whether a question is still running here.
+      // Send stays disabled until the status reads show whether a question is still running here.
       const { pending } = readTab();
       const mine = pending?.conversation === conv.id ? pending : undefined;
-      let status = await followAttempt(conv.id, mine?.id, isCurrent);
-      if (status === undefined) return;
-      if (mine && status === null) {
-        // Never accepted: offer it again with its settings. Send reuses its submission ID.
-        setInput(mine.question);
-        writeDraft(conv.id, mine.question);
-        setQueryMode(mine.mode);
-        if (mine.model) setSelectedModel(mine.model);
-        status = await followAttempt(conv.id, undefined, isCurrent);
-        if (status === undefined) return;
-      } else if (mine && status) {
-        settlePending(mine.id);
-        accepted(conv.id, mine.question);
+      if (mine) {
+        const own = await followAttempt(conv.id, mine.id, isCurrent);
+        if (own === undefined) return;
+        const draft = (readDrafts()[conv.id] ?? "").trim();
+        if (own) {
+          settlePending(mine.id);
+          accepted(conv.id, mine.question);
+        } else if (!draft || draft === mine.question) {
+          // Never accepted and not edited since: offer it again with its settings. Send reuses its submission ID.
+          setInput(mine.question);
+          writeDraft(conv.id, mine.question);
+          setQueryMode(mine.mode);
+          if (mine.model) setSelectedModel(mine.model);
+        }
       }
+      // The latest attempt can be another reader's, newer than this tab's own.
+      const status = await followAttempt(conv.id, undefined, isCurrent, true);
+      if (status === undefined) return;
       await showOutcome(conv.id, history, status, isCurrent);
     } catch (e) {
       if (!isCurrent()) return;

@@ -154,13 +154,19 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   await composer.press("Enter");
   await status.getByText(STEP).waitFor();
   const conversation = await currentConversation(page);
+  const firstAttempt = (await attemptStatus(context, conversation)).attempt_id;
 
-  // Send stays disabled while the status read is still out.
+  // Send stays disabled while the history and status reads are out, and a failed history read reconnects.
+  let historyFailures = 1;
+  await page.route(`**/api/conversations/${conversation}`, route => historyFailures-- > 0
+    ? route.fulfill({ status: 502, json: { detail: "Backend request failed" } }) : route.fallback());
   let releaseStatus;
   const statusHeld = new Promise(resolve => { releaseStatus = resolve; });
   t.after(releaseStatus);
   await page.route("**/api/conversations/*/status*", async route => { await statusHeld; await route.fallback(); });
   await page.reload();
+  await status.getByText("Reconnecting…").waitFor();
+  assert.equal(await composer.isDisabled(), true);
   await page.getByRole("heading", { name: "Winning question hold", exact: true }).waitFor();
   assert.equal(await composer.isDisabled(), true);
   assert.equal(await page.getByRole("button", { name: "Send question", exact: true }).isDisabled(), true);
@@ -187,6 +193,15 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   await conflict;
   await loser.status.getByText(STEP).waitFor();
   assert.equal(await loser.page.getByRole("heading", { name: "Racing question hold" }).count(), 0, "The losing question is not shown as sent");
+  await loser.page.getByRole("heading", { name: "Second winner hold", exact: true }).waitFor();
+  // A saved pending ID of a finished attempt must not hide a newer running attempt from this tab.
+  const winnerTab = await askPage(context);
+  await winnerTab.page.goto(`${base}/query`);
+  await winnerTab.page.evaluate(([conversation, id]) => sessionStorage.setItem("ask-tab", JSON.stringify({ conversation,
+    pending: { id, conversation, question: "Winning question hold", mode: "strict" } })), [conversation, firstAttempt]);
+  await winnerTab.page.reload();
+  await winnerTab.status.getByText(STEP).waitFor();
+  assert.equal(await winnerTab.composer.isDisabled(), true);
   await control(context, { finish: "succeed" });
   await loser.page.getByRole("heading", { name: "Second winner hold", exact: true }).waitFor();
   await loser.ready();
@@ -209,18 +224,35 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   assert.equal(await page.getByText(FAILED).count(), 0);
 
   // Never accepted: the question and settings stay, and Retry rechecks with the same submission ID.
+  // The send happens before the model list loads, so it omits the model; the resend must still match it.
   await page.unroute("**/api/query/stream");
   await page.route("**/api/query/stream", route => route.abort());
+  let releaseModels;
+  const modelsHeld = new Promise(resolve => { releaseModels = resolve; });
+  t.after(releaseModels);
+  await page.route("**/api/models", async route => { await modelsHeld; await route.fallback(); });
+  await page.reload();
+  await ready();
   await page.getByRole("group", { name: "Query mode" }).getByRole("button", { name: "Timeline", exact: true }).click();
   await composer.fill("Unconfirmed question");
   await composer.press("Enter");
   await page.getByText(FAILED).waitFor();
   await ready();
   assert.equal(await composer.inputValue(), "Unconfirmed question");
+  releaseModels();
+  await page.unroute("**/api/models");
   await page.reload();
   await ready();
   assert.equal(await composer.inputValue(), "Unconfirmed question", "A refresh rechecks and keeps the unconfirmed question");
   assert.equal(await page.getByRole("group", { name: "Query mode" }).getByRole("button", { name: "Timeline", exact: true }).getAttribute("aria-pressed"), "true");
+  // An edit made after the failed send survives a refresh.
+  await composer.fill("Edited after the failure");
+  await page.reload();
+  await ready();
+  assert.equal(await composer.inputValue(), "Edited after the failure");
+  await composer.fill("Unconfirmed question");
+  // The edit is newer than the failed send, so the settings are chosen again with it.
+  await page.getByRole("group", { name: "Query mode" }).getByRole("button", { name: "Timeline", exact: true }).click();
   await page.unroute("**/api/query/stream");
   await composer.press("Enter");
   await page.getByRole("heading", { name: "Unconfirmed question", exact: true }).waitFor();
@@ -228,6 +260,8 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   const ids = counts.payloads.filter(body => body.question === "Unconfirmed question").map(body => body.submission_id);
   assert.equal(ids.length, 2);
   assert.equal(ids[0], ids[1], "The deliberate resend reuses the submission ID");
+  const models = counts.payloads.filter(body => body.question === "Unconfirmed question").map(body => body.model);
+  assert.deepEqual(models, [undefined, undefined], "The resend keeps the original model field");
 });
 
 test("an outcome reached while away shows on its own turn, and reads resume after a transport error", async t => {
@@ -264,11 +298,10 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   await page.unroute("**/api/conversations/*/status*");
   await status.getByText(STEP).waitFor();
   await control(context, { finish: "succeed" });
-  // The earlier failure keeps its place before the later answer.
-  const answer = page.getByRole("article", { name: "Answer" }).nth(2);
-  await answer.waitFor();
+  const answer = page.getByRole("article", { name: "Answer" }).nth(1);
+  await page.getByRole("heading", { name: "Away success hold", exact: true }).waitFor();
   await answer.getByRole("list").first().waitFor();
-  assert.equal(await page.getByRole("article", { name: "Answer" }).nth(1).getByText(FAILED).count(), 1);
+  await ready();
   assert.equal(counts.streams, 3, "Reconnecting never sends the question again");
   assert.equal(counts.titles, titles, "An arriving reader starts no title generation");
 });

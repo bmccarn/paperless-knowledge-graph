@@ -117,10 +117,15 @@ test("a question lost with its API process shows Interrupted to every reader, an
   await first.page.getByText("The answer failed. Your question was not answered.").waitFor();
   await first.page.unroute("**/api/query/stream");
   assert.equal(await firstRetry.count(), 1);
+  // Never accepted, so the composer keeps it to send again; a recovered transcript shows only saved turns.
+  assert.equal(await composer.inputValue(), LATER);
 
-  // Both readers retry at once, one by keyboard: one new attempt, followed by both, with a fresh timer.
+  // The first reader retries by keyboard; the second, still shown Interrupted, retries the same attempt and follows the
+  // first one's (tests/test_ask_attempts.py races two retries exactly). One new attempt with a fresh timer.
   await firstRetry.focus();
-  await Promise.all([first.page.keyboard.press("Enter"), secondRetry.click()]);
+  await first.page.keyboard.press("Enter");
+  await first.status.getByText(STEP).waitFor();
+  await secondRetry.click();
   for (const { status } of [first, second]) await status.getByText(STEP).waitFor();
   for (const { page } of [first, second]) assert.ok(await shownSeconds(page) < 5);
   assert.equal((await counts()).engine_calls, 1);

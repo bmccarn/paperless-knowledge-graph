@@ -1026,7 +1026,8 @@ class GraphStore:
 
         Same scope as `get_overview` without its entity cap: no Documents, evidence types or self-links. Filters apply
         to each relationship; `total` counts every match, and `next` is the key to pass as `after` for the next page.
-        `version` identifies the archive's whole relationship set, whatever the filters.
+        `version` identifies the archive's whole relationship set, whatever the filters: each key with the fields
+        the filters read, and the owner.
         """
         # shortcut: reads and filters the whole archive per page; move filters and paging into Cypher above ~100k relationships.
         _, owner, _ = await self.get_owner_matches()
@@ -1038,7 +1039,9 @@ class GraphStore:
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props,
                        head(labels(a)) AS source_label, coalesce(toStringOrNull(a.name), toStringOrNull(a.title), '') AS source_name,
                        head(labels(b)) AS target_label, coalesce(toStringOrNull(b.name), toStringOrNull(b.title), '') AS target_name
+                ORDER BY elementId(r)
             """, evidence=EVIDENCE_TYPES)
+            # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
             merged, nodes = {}, {}
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"
@@ -1046,13 +1049,14 @@ class GraphStore:
                 merged[key] = (row, merge_support_properties(merged[key][1], row["props"]) if key in merged else row["props"])
                 nodes[row["source"]] = {"label": row["source_label"], "name": row["source_name"]}
                 nodes[row["target"]] = {"label": row["target_label"], "name": row["target_name"]}
-            matches = []
+            matches, fingerprint = [], [owner]
             for key in sorted(merged):
                 row, props = merged[key]
                 family = classify_relationship(row["type"])[0]
                 state = link_support(props)
                 records = support_records(props)
                 ends = (row["source"], row["target"])
+                fingerprint.append([key, state["support_state"], sorted(records)])
                 if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
                         or (families is not None and family not in families) \
                         or (support == "supported" and state["support_state"] == "inferred") \
@@ -1075,7 +1079,7 @@ class GraphStore:
                                            "parsed_date": _parsed_graph_date(row["parsed_date"])}
                          async for row in result}
         ends = {end for item in page for end in (item["source"], item["target"])}
-        return {"version": hashlib.sha256(json.dumps(sorted(merged)).encode()).hexdigest(), "total": len(matches),
+        return {"version": hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest(), "total": len(matches),
                 "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
                 "nodes": {uuid: nodes[uuid] for uuid in sorted(ends)}, "documents": documents}
 

@@ -43,9 +43,10 @@ try {
   map.on('pageerror', error => errors.push(error.message));
   await map.addInitScript(() => {
     const frame = window.__overviewFrame = { texts: [], dots: [] };
-    const { clearRect, fillText, fill } = CanvasRenderingContext2D.prototype;
-    const arc = Path2D.prototype.arc;
-    Path2D.prototype.arc = function (x, y, r, ...rest) { (this.dots ??= []).push([x, y, r]); return arc.call(this, x, y, r, ...rest); };
+    const { clearRect, fillText, fill, arc } = CanvasRenderingContext2D.prototype;
+    // Each dot is one arc and one fill of the current path.
+    let pending = null;
+    CanvasRenderingContext2D.prototype.arc = function (x, y, r, ...rest) { pending = [x, y, r]; return arc.call(this, x, y, r, ...rest); };
     CanvasRenderingContext2D.prototype.clearRect = function (...args) {
       if (this.canvas.isConnected) { frame.texts = []; frame.dots = []; }
       return clearRect.apply(this, args);
@@ -58,12 +59,14 @@ try {
       frame.texts.push({ text, size, box: { x0, y0: at.y / devicePixelRatio - size / 2, x1: x0 + width, y1: at.y / devicePixelRatio + size / 2 } });
       return fillText.call(this, text, x, y, ...rest);
     };
-    CanvasRenderingContext2D.prototype.fill = function (path, ...rest) {
-      if (path instanceof Path2D && path.dots) for (const [x, y, r] of path.dots) {
+    CanvasRenderingContext2D.prototype.fill = function (...args) {
+      if (!args.length && pending && this.canvas.isConnected) {
+        const [x, y, r] = pending;
         const at = new DOMPoint(x, y).matrixTransform(this.getTransform());
         frame.dots.push({ x: at.x / devicePixelRatio, y: at.y / devicePixelRatio, r: r * this.getTransform().a / devicePixelRatio });
       }
-      return fill.call(this, path, ...rest);
+      pending = null;
+      return fill.apply(this, args);
     };
   });
   // The layout checks below were measured on the map without the owner.
@@ -128,7 +131,7 @@ try {
   assert.equal(await page.getByRole('status').filter({ hasText: 'The owner is hidden.' }).count(), 0);
   await page.goto(`${base}/graph?view=overview&owner=hide`);
   await page.getByRole('img', { name: /^Map of the archive: 2,227 entities in 61 groups and 348 small groups\.$/ }).waitFor();
-  await page.getByRole('status').filter({ hasText: '2,105 relationships match the filters. 412 entities link only to documents and 12 only to the owner. The owner is hidden.' }).waitFor();
+  await page.getByRole('status').filter({ hasText: /2,105 relationships match the filters\. 1,000 loaded: [\d,]+ drawn at this density, [\d,]+ omitted\. 1,105 not loaded yet\. 412 entities link only to documents and 12 only to the owner\. The owner is hidden\./ }).waitFor();
   await page.setViewportSize({ width: 1440, height: 600 });
   await page.getByRole('button', { name: 'Show as list' }).click();
   const table = page.getByRole('table', { name: 'Groups of the archive' });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrangeOverview, BRIDGES, bridgeLinks, drawnPair, drawnRelationships, familyLabel, GROUP_MIN, lineNear, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks, relationshipParams } from "../.test-build/graph-overview.js";
+import { accountMatches, arrangeOverview, BRIDGES, bridgeLinks, densityLinks, drawnPair, parseDensity, drawnRelationships, familyLabel, GROUP_MIN, lineNear, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks, relationshipParams } from "../.test-build/graph-overview.js";
 import { FAMILIES } from "../.test-build/graph-layout.js";
 
 const ALL = ["parties", "money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"];
@@ -164,12 +164,43 @@ test("map zoom draws the strongest links between groups, and every link of a sel
 test("a click within 5 screen pixels of a drawn line selects it, the nearest first", () => {
   const map = { positions: Float64Array.from([0, 0, 100, 0, 0, 10, NaN, NaN]), groupOf: Int32Array.from([0, 0, 1, -1]),
     links: [{ source: 0, target: 1 }, { source: 0, target: 2 }, { source: 1, target: 3 }] };
-  assert.equal(lineNear(map, new Set(), 50, 4, 1, 1), map.links[0]);
-  assert.equal(lineNear(map, new Set(), 50, 6, 1, 1), null, "more than 5 px away");
-  assert.equal(lineNear(map, new Set(), 50, 2, 0.5, 1), map.links[0], "4 graph units are 2 px at half zoom");
-  assert.equal(lineNear(map, new Set(), 0, 10, 0.5, 1), null, "map zoom draws a line between groups only as a bridge");
-  assert.equal(lineNear(map, new Set([1]), 0, 10, 0.5, 1), map.links[1]);
-  assert.equal(lineNear(map, new Set(), 0, 10, 2, 1), map.links[1], "detail zoom draws every line");
+  assert.equal(lineNear(map, new Set(), 50, 4, 1), map.links[0]);
+  assert.equal(lineNear(map, new Set(), 50, 6, 1), null, "more than 5 px away");
+  assert.equal(lineNear(map, new Set(), 50, 2, 0.5), map.links[0], "4 graph units are 2 px at half zoom");
+  assert.equal(lineNear(map, new Set(), 0, 10, 0.5), null, "a line between groups is drawn only when the density keeps it");
+  assert.equal(lineNear(map, new Set([1]), 0, 10, 0.5), map.links[1]);
+  assert.equal(lineNear(map, new Set(), 0, 10, 2), null, "detail zoom follows the same density");
+});
+
+test("a density draws the strongest pairs of groups, and Full draws every line between groups", () => {
+  const groupOf = Int32Array.from([0, 0, 1, 1, 2, 2, 3, -1, -1]);
+  const link = (source, target, weight) => ({ source, target, weight, support: 0, families: 1 });
+  const links = [link(0, 1, 9), link(0, 2, 2), link(1, 3, 3), link(0, 4, 4), link(2, 5, 4), link(4, 6, 1), link(0, 7, 6), link(7, 8, 1), link(5, 3, 1)];
+  assert.deepEqual([...densityLinks(links, groupOf, "low")], bridgeLinks(links, groupOf));
+  assert.deepEqual([...densityLinks(links, groupOf, "full")].sort((p, q) => p - q), [1, 2, 3, 4, 5, 6, 8], "every link whose ends are in different groups or the band");
+  assert.deepEqual([...densityLinks(links, groupOf, "full", 0)].sort((p, q) => p - q), [1, 2, 3, 4, 5, 6, 8]);
+  assert.equal(parseDensity("high"), "high");
+  assert.equal(parseDensity(null), "low");
+  assert.equal(parseDensity("everything"), "low");
+});
+
+test("matches are represented by drawn lines, both directions and every type of a pair; the rest are omitted", () => {
+  // Groups 0 (a, b) and 1 (c, d); e is in the band. Lines: a-b inside group 0, b-c and a-d between the groups, c-e to the band.
+  const nodes = ["a", "b", "c", "d", "e"].map(id => ({ id, label: "Person", name: id, documents: 1, links: 1 }));
+  const groupOf = Int32Array.from([0, 0, 1, 1, -1]);
+  const line = (source, target) => ({ source, target, weight: 1, support: 0, families: 1 });
+  const map = { nodes, groupOf, links: [line(0, 1), line(1, 2), line(0, 3), line(2, 4)] };
+  const rel = (source, type, target) => ({ key: `${source}~${type}~${target}`, source, target });
+  const matches = [rel("a", "KNOWS", "b"), rel("b", "EMPLOYS", "a"), rel("a", "PAYS", "b"), rel("c", "KNOWS", "b"), rel("a", "KNOWS", "d"),
+    rel("c", "KNOWS", "e"), rel("a", "KNOWS", "c"), rel("a", "KNOWS", "off-map"), rel("x", "KNOWS", "y")];
+  // Only the line b-c is kept between groups: a-d, c-e, the pair a-c without a line and both off-map ends are omitted.
+  const low = accountMatches(map, new Set([1]), matches);
+  assert.equal(low.represented, 4);
+  assert.deepEqual(low.omitted.map(item => item.key), ["a~KNOWS~d", "c~KNOWS~e", "a~KNOWS~c", "a~KNOWS~off-map", "x~KNOWS~y"]);
+  assert.deepEqual([...low.members], [[0, 3], [1, 1]], "the line a-b stands for three relationships in two directions");
+  const full = accountMatches(map, new Set([1, 2, 3]), matches);
+  assert.equal(full.represented + full.omitted.length, matches.length);
+  assert.deepEqual(full.omitted.map(item => item.key), ["a~KNOWS~c", "a~KNOWS~off-map", "x~KNOWS~y"], "Full still omits pairs without a line");
 });
 
 test("relationship queries carry only the filters that differ from the defaults", () => {

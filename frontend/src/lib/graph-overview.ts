@@ -384,6 +384,49 @@ export function bridgeLinks(links: OverviewLink[], groupOf: Int32Array, selected
   return [...shown].sort((p, q) => p - q);
 }
 
+/** How many lines between groups the map draws, at every zoom: the strongest pairs of groups, or every line. */
+export type Density = "low" | "medium" | "high" | "full";
+export const DENSITIES: readonly { id: Density; label: string; pairs: number }[] = [
+  { id: "low", label: "Low", pairs: BRIDGES }, { id: "medium", label: "Medium", pairs: 100 },
+  { id: "high", label: "High", pairs: 1000 }, { id: "full", label: "Full", pairs: Infinity },
+];
+export const parseDensity = (value: string | null): Density => DENSITIES.find(density => density.id === value)?.id ?? "low";
+
+/**
+ * The links between groups (or between a group and the small groups band) that a density draws, as indexes into
+ * `links`. Lines inside one group are always drawn and are not listed. Full draws every line.
+ */
+export function densityLinks(links: OverviewLink[], groupOf: Int32Array, density: Density, selected: number | null = null): Set<number> {
+  if (density !== "full") return new Set(bridgeLinks(links, groupOf, selected, DENSITIES.find(level => level.id === density)!.pairs));
+  const all = new Set<number>();
+  links.forEach((link, index) => { if (groupOf[link.source] !== groupOf[link.target]) all.add(index); });
+  return all;
+}
+
+/**
+ * Matching relationships against the map at a density, with no selection. A relationship is represented when the map
+ * draws a line between its two entities; a line represents every relationship of its pair, in both directions.
+ * `members` counts the represented relationships per line, by index into `map.links`; it is exact once every match is loaded.
+ */
+export function accountMatches<T extends { key: string; source: string; target: string }>(
+  map: Pick<OverviewMap, "nodes" | "links" | "groupOf">, drawn: Set<number>, relationships: T[],
+): { represented: number; omitted: T[]; members: Map<number, number> } {
+  const at = new Map(map.nodes.map((node, index) => [node.id, index]));
+  const lines = new Map<number, number>();
+  map.links.forEach((link, index) => {
+    if (map.groupOf[link.source] === map.groupOf[link.target] || drawn.has(index))
+      lines.set(Math.min(link.source, link.target) * map.nodes.length + Math.max(link.source, link.target), index);
+  });
+  const omitted: T[] = [], members = new Map<number, number>();
+  for (const item of relationships) {
+    const a = at.get(item.source), b = at.get(item.target);
+    const line = a === undefined || b === undefined ? undefined : lines.get(Math.min(a, b) * map.nodes.length + Math.max(a, b));
+    if (line === undefined) omitted.push(item);
+    else members.set(line, (members.get(line) ?? 0) + 1);
+  }
+  return { represented: relationships.length - omitted.length, omitted, members };
+}
+
 /** A selection on the map: a group, an entity, or the pair of entities of a selected link. */
 export type OverviewSelection = { group: number } | { node: number } | { pair: [number, number] };
 
@@ -430,16 +473,16 @@ export function drawnRelationships<T extends { family: string; neighbor: { id: s
 export const mainKinds = (kinds: KindCount[], words: (label: string) => string) => kinds.slice(0, 3).map(kind => words(kind.label)).join(", ");
 
 /**
- * The drawn line within 5 screen pixels of a graph point, nearest first; null if none. Below `detailZoom` the map draws
+ * The drawn line within 5 screen pixels of a graph point, nearest first; null if none. At every zoom the map draws
  * lines inside a group and, between groups, only `bridges`.
  */
-export function lineNear(map: Pick<OverviewMap, "links" | "positions" | "groupOf">, bridges: Set<number>, x: number, y: number, k: number, detailZoom: number): OverviewLink | null {
+export function lineNear(map: Pick<OverviewMap, "links" | "positions" | "groupOf">, bridges: Set<number>, x: number, y: number, k: number): OverviewLink | null {
   let best = -1, nearest = 5 / k;
   map.links.forEach((link, index) => {
     const sx = map.positions[link.source * 2], sy = map.positions[link.source * 2 + 1];
     const tx = map.positions[link.target * 2], ty = map.positions[link.target * 2 + 1];
     if (Number.isNaN(sx) || Number.isNaN(tx)) return;
-    if (k < detailZoom && map.groupOf[link.source] !== map.groupOf[link.target] && !bridges.has(index)) return;
+    if (map.groupOf[link.source] !== map.groupOf[link.target] && !bridges.has(index)) return;
     const length = (tx - sx) ** 2 + (ty - sy) ** 2;
     const t = length ? Math.max(0, Math.min(1, ((x - sx) * (tx - sx) + (y - sy) * (ty - sy)) / length)) : 0;
     const distance = Math.hypot(x - sx - t * (tx - sx), y - sy - t * (ty - sy));

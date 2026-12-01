@@ -6,7 +6,7 @@ import { Loader2 } from "lucide-react";
 import { nodeKind, nodeLabelText, type Kind } from "@/lib/categories";
 import { escapeGraphLabel } from "@/lib/graph-data";
 import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, type Box, type LabelRule } from "@/lib/graph-encoding";
-import { bridgeLinks, familyLabel, lineNear, relatedLinks, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
+import { densityLinks, familyLabel, lineNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
 import { FAMILIES } from "@/lib/graph-layout";
 import { paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
@@ -24,6 +24,11 @@ const GROUP_FONT = 15;
 const LABEL_LIMIT = 300;
 
 const kindToken = (kind: Kind) => (kind === "unknown" ? "fg-subtle" : `cat-${kind}`);
+/**
+ * A 1 px line, just under one device pixel wide: Chromium then draws it as a hairline, which stays fast while the zoom
+ * changes. At exactly 1 / k, rounding can make it a stroke that is tessellated again on every zoom frame.
+ */
+const HAIRLINE = 0.999;
 /** Lines a selection does not relate to are drawn at this opacity. */
 const FADED = 0.2;
 /** The camera of the last map, for Back: the graph point at the canvas's top-left corner and the zoom. */
@@ -52,6 +57,10 @@ interface Props {
   onDetail: (detail: boolean) => void;
   /** The canvas's accessible name. */
   name: string;
+  /** Which lines between groups are drawn, at every zoom. */
+  density: Density;
+  /** Relationships per line index, once every match is loaded; a line label shows a count above 1. */
+  members: Map<number, number> | null;
   /** Names the saved camera: the query string and the response version. */
   cameraKey: string;
 }
@@ -60,7 +69,7 @@ interface Props {
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail, cameraKey }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail, cameraKey, density, members }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -119,8 +128,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     links: [] as never[],
   }), [map]);
 
-  /** The links between groups that map zoom draws; with a group selected, all of its links too. */
-  const bridges = useMemo(() => new Set(bridgeLinks(map.links, map.groupOf, selectedGroup)), [map, selectedGroup]);
+  /** The links between groups that the density draws; with a group selected, all of its links too. */
+  const bridges = useMemo(() => densityLinks(map.links, map.groupOf, density, selectedGroup), [map, density, selectedGroup]);
   const related = useMemo(() => {
     const selection: OverviewSelection | null = selectedGroup !== null ? { group: selectedGroup } : selectedNode !== null ? { node: selectedNode }
       : selectedPair ? { pair: selectedPair } : null;
@@ -229,12 +238,13 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (Number.isNaN(sx) || Number.isNaN(tx)) return;
       if (!inView(Math.min(sx, tx), Math.min(sy, ty), Math.abs(sx - tx) + Math.abs(sy - ty))) return;
       const a = map.groupOf[link.source], b = map.groupOf[link.target];
+      // Every zoom draws only the links between groups that the density keeps; a selected group's stand out.
+      if (a !== b && !bridges.has(index) && !related?.has(index)) return;
       const between = !zoomed && a !== b;
-      // Map zoom draws only the strongest links between groups, fainter than the groups; a selected group's stand out.
-      if (between && !bridges.has(index) && !related?.has(index)) return;
       const selected = between && selectedGroup !== null && (a === selectedGroup || b === selectedGroup);
       const width = zoomed ? linkWidth(link.weight) : selected ? 1.25 : 1;
-      const dash = between ? [2, 3] : zoomed && link.support === 2 ? [6, 4] : [];
+      // Full density draws lines between groups solid: a dotted line costs Chromium several times a solid one.
+      const dash = between && density !== "full" ? [2, 3] : zoomed && link.support === 2 ? [6, 4] : [];
       const color = selected ? colors["fg-muted"] : between ? colors.border : zoomed ? colors["graph-edge"] : colors.border;
       const alpha = related && !related.has(index) ? FADED : 1;
       const style = `${width}|${dash}|${color}|${alpha}`;
@@ -246,7 +256,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     for (const { path, width, dash, color, alpha } of styles.values()) {
       ctx.setLineDash(dash.map(value => value / k));
       ctx.strokeStyle = color;
-      ctx.lineWidth = width / k;
+      ctx.lineWidth = (width === 1 ? HAIRLINE : width) / k;
       ctx.globalAlpha = alpha;
       ctx.stroke(path);
     }
@@ -263,20 +273,24 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       ctx.stroke();
     }
     if (zoomed) return;
-    // Map zoom: one dot per entity in its kind color, in one path per color.
-    const dots = new Map<string, Path2D>();
+    // Map zoom: one dot per entity in its kind color, by color. Each dot is its own fill: Chromium draws a lone circle on
+    // a fast path, while one path of thousands of circles cost about 35 ms a frame at 7,500 entities.
+    const dots = new Map<string, number[]>();
     for (const { at: index, x, y } of data.nodes) {
       if (!inView(x, y, 8 / k)) continue;
       const token = kindToken(nodeKind(map.nodes[index].label).kind);
       // The band's dots are small and alike, so its pairs and triples read as units.
       const r = (map.groupOf[index] < 0 ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
-      if (!dots.has(token)) dots.set(token, new Path2D());
-      dots.get(token)!.moveTo(x + r, y);
-      dots.get(token)!.arc(x, y, r, 0, Math.PI * 2);
+      if (!dots.has(token)) dots.set(token, []);
+      dots.get(token)!.push(x, y, r);
     }
-    for (const [token, path] of dots) {
+    for (const [token, list] of dots) {
       ctx.fillStyle = colors[token];
-      ctx.fill(path);
+      for (let at = 0; at < list.length; at += 3) {
+        ctx.beginPath();
+        ctx.arc(list[at], list[at + 1], list[at + 2], 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) {
       const [x, y] = at(selectedNode);
@@ -289,7 +303,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       ctx.lineWidth = 1.5 / k;
       ctx.stroke();
     }
-  }, [paint, map, data, bridges, related, selectedGroup, selectedNode]);
+  }, [paint, map, data, bridges, related, density, selectedGroup, selectedNode]);
 
   const paintNode = useCallback((node: NodeObject<Dot>, ctx: CanvasRenderingContext2D, k: number) => {
     const { x0, y0, x1, y1 } = view.current;
@@ -383,14 +397,19 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       // Then each line's family, at its middle, where the line is long enough on screen to carry it; with a selection,
       // only on the lines it relates to.
       const ends = new Map(shown.map(({ at, x, y }) => [at, [x * k, y * k]]));
-      const lines = map.links.flatMap((link, index) => {
+      const lines: { value: string; candidates: ReturnType<typeof labelCandidates>; rule: LabelRule; muted: boolean }[] = [];
+      // Stops at the label limit, so a dense view measures no more text than a sparse one.
+      for (let index = 0; index < map.links.length && lines.length < LABEL_LIMIT; index++) {
+        const link = map.links[index];
         const p = ends.get(link.source), q = ends.get(link.target);
-        if (!p || !q || (related && !related.has(index))) return [];
-        const value = familyLabel(link.families, FAMILIES);
+        if (!p || !q || (related && !related.has(index)) || (map.groupOf[link.source] !== map.groupOf[link.target] && !bridges.has(index) && !related?.has(index))) continue;
+        // A grouped line names how many relationships it stands for.
+        const family = familyLabel(link.families, FAMILIES);
+        const value = `${family}${(members?.get(index) ?? 0) > 1 ? ` · ${members!.get(index)} relationships` : ""}`;
         const width = ctx.measureText(value).width;
-        if (!value || Math.hypot(q[0] - p[0], q[1] - p[1]) < width + 48) return [];
-        return [{ value, candidates: labelCandidates((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, 0, width, null), rule: "optional" as LabelRule, muted: true }];
-      }).slice(0, LABEL_LIMIT);
+        if (!family || Math.hypot(q[0] - p[0], q[1] - p[1]) < width + 48) continue;
+        lines.push({ value, candidates: labelCandidates((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, 0, width, null), rule: "optional", muted: true });
+      }
       const all = [...labels.map(label => ({ ...label, muted: false })), ...lines];
       const placed = placeLabels(all, obstacles, bounds);
       ctx.textAlign = "left";
@@ -401,7 +420,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     }
     nameBoxes.current = boxes.map(({ group, box }) => ({ group, box: { x0: box.x0 - left, y0: box.y0 - top, x1: box.x1 - left, y1: box.y1 - top } }));
     ctx.restore();
-  }, [paint, map, data, size, related, selectedGroup, selectedNode, hovered]);
+  }, [paint, map, data, size, related, bridges, members, selectedGroup, selectedNode, hovered]);
 
   return (
     <div ref={container} className="relative h-full w-full overflow-hidden bg-background">
@@ -436,8 +455,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
               if (!graph) return;
               const hit = nameBoxes.current.find(({ box }) => event.offsetX >= box.x0 && event.offsetX <= box.x1 && event.offsetY >= box.y0 && event.offsetY <= box.y1);
               const { x, y } = graph.screen2GraphCoords(event.offsetX, event.offsetY);
-              // Between groups, map zoom draws the bridges and the selection's related lines.
-              const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom(), DETAIL_ZOOM);
+              // Between groups, the map draws the density's lines and the selection's related lines.
+              const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom());
               if (line) onSelectPair(line.source, line.target);
               else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}

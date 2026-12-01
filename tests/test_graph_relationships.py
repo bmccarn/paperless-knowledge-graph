@@ -132,6 +132,16 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(inferred['version'], first['version'])
         self.assertNotEqual((await self.body('/graph/relationships', owner='a'))['version'], first['version'])
 
+    async def test_parallel_edges_merge_in_a_fixed_order(self):
+        store = GraphStore()
+        session = AsyncMock()
+        session.run.side_effect = lambda query, **params: rows([])
+        store.driver = MagicMock()
+        store.driver.session.return_value.__aenter__.return_value = session
+        with patch.object(store, 'get_owner_matches', AsyncMock(return_value=('found', None, []))):
+            await store.get_relationships()
+        self.assertIn('ORDER BY elementId(r)', session.run.call_args_list[0].args[0])
+
     async def test_summary_contract_unchanged_beside_paged_result(self):
         node = lambda key: dict(id=key, label='Organization', name=key.upper(), evidence_doc_count=1, link_count=1,
                                 entity_links=1, document_links=0)

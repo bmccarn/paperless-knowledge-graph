@@ -1039,7 +1039,9 @@ class GraphStore:
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props,
                        head(labels(a)) AS source_label, coalesce(toStringOrNull(a.name), toStringOrNull(a.title), '') AS source_name,
                        head(labels(b)) AS target_label, coalesce(toStringOrNull(b.name), toStringOrNull(b.title), '') AS target_name
+                ORDER BY elementId(r)
             """, evidence=EVIDENCE_TYPES)
+            # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
             merged, nodes = {}, {}
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"

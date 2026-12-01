@@ -290,6 +290,13 @@ try {
   await cards.nth(1).getByText('Brook Lending and Avery Holdings appear in letter 6.', { exact: false }).waitFor();
   assert.deepEqual(await cards.evaluateAll(items => items.map(item => item.querySelector('header span').textContent)), ['Stated', 'Inferred']);
   await page.screenshot({ path: path.join(artifacts, 'pair-1440.png') });
+  // A pair with no match still names both entities, from the map: an empty page names no entities.
+  const empty = route => route.fulfill({ json: { version: 'v', total: 0, relationships: [], owner: 'rel-owner', next: null, nodes: {}, documents: {} } });
+  await page.route('**/api/graph/relationships?*neighbor=*', empty);
+  await page.reload();
+  await pairPanel.getByText('No relationship between them matches the filters.').waitFor();
+  assert.equal((await pairPanel.getByRole('heading').innerText()).replace(/\s+/g, ' '), 'Avery Holdings and Brook Lending');
+  await page.unroute('**/api/graph/relationships?*neighbor=*', empty);
   // Hiding the owner removes exactly its relationship; showing it restores the same identities.
   await page.goto(`${base}/graph?view=overview&sel=rel-a&owner=hide`);
   await page.getByRole('status').filter({ hasText: '6 relationships match the filters.' }).waitFor();

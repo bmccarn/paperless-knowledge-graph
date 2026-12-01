@@ -137,11 +137,12 @@ function RelationshipRow({ item, nodes, documents }: { item: ArchiveRelationship
 }
 
 /** A line between two entities: every relationship in both directions, each with its own type, support and evidence. */
-export function PairPanel({ a, b, params, onClose, onSelectNode }: {
-  a: string; b: string; params: Record<string, string>; onClose: () => void; onSelectNode: (id: string) => void;
+export function PairPanel({ a, b, params, onClose, onSelectNode, nameOf }: {
+  a: string; b: string; params: Record<string, string>; onClose: () => void; onSelectNode: (id: string) => void; nameOf: (id: string) => string;
 }) {
   const state = useRelationshipPages({ ...params, entity: a, neighbor: b });
-  const name = (id: string) => nodeName(state.nodes, id);
+  // A page with no matches names no entities; the map still does.
+  const name = (id: string) => state.nodes[id] ? nodeName(state.nodes, id) : nameOf(id);
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: relationships">
       <p className="label-13 text-fg-muted">Relationships between two entities</p>

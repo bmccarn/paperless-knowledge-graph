@@ -52,7 +52,7 @@ function useRelationshipPages(params: Record<string, string>) {
 
 /** The largest page the route serves. */
 const MATCH_PAGE = "1000";
-/** After this many restarts for a changed archive, loading stops with an error until Retry. */
+/** When the archive changes this many times in one load, loading stops with an error until Retry. */
 const RESTARTS = 3;
 
 /** One load of the matches for one query. `after` is the cursor being fetched; null while idle. */

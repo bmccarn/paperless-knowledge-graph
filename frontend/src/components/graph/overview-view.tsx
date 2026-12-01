@@ -17,7 +17,7 @@ import { displayName } from "@/lib/graph-encoding";
 import { defaultFilters, filterUrl, ownerHidden, parseFilters, type GraphFilters } from "@/lib/graph-filters";
 import { plural, rankLinks } from "@/lib/graph-inspector";
 import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
-import { accountMatches, bridgeLinks, DENSITIES, densityLinks, drawnPair, parseDensity, type Density, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { accountMatches, DENSITIES, densityLinks, drawnPair, parseDensity, type Density, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -143,8 +143,8 @@ function OverviewLegend({ map, detail, density }: { map: OverviewMap; detail: bo
     const seen = new Set(map.nodes.filter((_, at) => !Number.isNaN(map.positions[at * 2])).map(node => node.label));
     return { kinds: (Object.keys(KIND_NAMES) as Kind[]).filter(kind => [...seen].some(label => nodeKind(label).kind === kind)),
       labels: [...NODE_LABELS.filter(label => seen.has(label)), ...([...seen].some(label => nodeKind(label).kind === "unknown") ? ["Other"] : [])],
-      inferred: map.links.some(link => link.support === 2), between: bridgeLinks(map.links, map.groupOf).length > 0 };
-  }, [map]);
+      inferred: map.links.some(link => link.support === 2), between: densityLinks(map.links, map.groupOf, density).size > 0 };
+  }, [map, density]);
   const line = (dash: string | undefined, text: string, stroke = "var(--graph-edge)") => (
     <li className="flex items-center gap-2 label-12 text-fg-muted"><svg aria-hidden width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" stroke={stroke} strokeWidth={detail ? 2 : 1} strokeDasharray={dash} /></svg>{text}</li>);
   return (

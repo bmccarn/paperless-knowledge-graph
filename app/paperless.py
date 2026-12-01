@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -62,6 +63,26 @@ class PaperlessClient:
     async def get_document(self, doc_id: int) -> dict:
         """Fetch a single document by ID."""
         return await self._get(f"/api/documents/{doc_id}/")
+
+    async def visible_document_ids(self, doc_ids) -> set[int]:
+        """The ids among `doc_ids` that Paperless lists for this token, in batches of 200.
+
+        A batch that fails, or that Paperless answers with a further page, confirms none of its ids.
+        """
+        ids = sorted({int(doc_id) for doc_id in doc_ids})
+
+        async def confirmed(batch: list[int]) -> set[int]:
+            try:
+                page = await self._get("/api/documents/", params={
+                    "id__in": ",".join(map(str, batch)), "fields": "id", "page_size": len(batch)})
+            except (httpx.HTTPError, ValueError):
+                return set()
+            if page.get("next"):
+                return set()
+            return {row.get("id") for row in page.get("results") or [] if isinstance(row, dict)} & set(batch)
+
+        found = await asyncio.gather(*(confirmed(ids[at:at + 200]) for at in range(0, len(ids), 200)))
+        return set().union(*found)
 
     async def should_purge_document(self, doc_id: int, *, skip_tag_ids: set[int] | None = None) -> bool:
         """Confirm deletion or a skip tag before purging a snapshot omission."""

@@ -53,7 +53,8 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         store.driver = MagicMock()
         store.driver.session.return_value.__aenter__.return_value = session
         with patch.object(main, 'graph_store', store), \
-             patch.object(store, 'get_owner_matches', AsyncMock(return_value=('found', owner, []))):
+             patch.object(store, 'get_owner_matches', AsyncMock(return_value=('found', owner, []))), \
+             patch.object(main.paperless_client, 'visible_document_ids', AsyncMock(side_effect=lambda ids: set(map(int, ids)))):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
                 return await client.get(path)
 

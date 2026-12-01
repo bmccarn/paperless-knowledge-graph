@@ -1278,12 +1278,14 @@ async def graph_relationships(owner: Literal["show", "hide"] = "show", families:
     if neighbor and not entity:
         raise HTTPException(status_code=400, detail="neighbor requires entity")
     try:
-        return await graph_store.get_relationships(
+        page = await graph_store.get_relationships(
             owner_hidden=owner == "hide", families=None if families is None else set(families.split(",")),
             support=support, min_docs=min_docs, entity=entity or None, neighbor=neighbor or None, after=after, limit=limit)
     except (DriverError, Neo4jError) as exc:
         # No partial rows or counts leave on a datastore failure.
         raise HTTPException(status_code=503, detail="graph_unavailable") from exc
+    await readable_documents(page)
+    return page
 
 
 @app.get("/graph/mentions")
@@ -1351,11 +1353,29 @@ async def documents(q: str = "", doc_type: str = "", limit: int = 25,
     return response
 
 
+async def readable_documents(response: dict) -> set[int]:
+    """Blanks the graph's copy of title, date and type for each document Paperless does not list for this token.
+
+    The entries stay, so records, counts and paging are unchanged; the reader sees an untitled, undated document.
+    """
+    readable = await paperless_client.visible_document_ids(response["documents"])
+    response["documents"] = {key: value if int(key) in readable else dict.fromkeys(value)
+                             for key, value in response["documents"].items()}
+    return readable
+
+
 @app.get("/graph/node/{node_uuid}")
 async def graph_node(node_uuid: str, summary: bool = False):
     node = await graph_store.get_node_summary(node_uuid) if summary else await graph_store.get_node(node_uuid)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
+    if summary:
+        readable = await readable_documents(node)
+        # A Document's name is its title; one not confirmed readable keeps its id only.
+        listed = {f"doc-{doc_id}" for doc_id in readable}
+        for item in [node["focus"], *(link["neighbor"] for link in node["links"])]:
+            if item["label"] == "Document" and item["id"] not in listed:
+                item["name"] = ""
     return node
 
 
@@ -1364,7 +1384,9 @@ async def graph_subgraph(ids: str):
     entity_ids = [value.strip() for value in ids.split(",")]
     if not 2 <= len(entity_ids) <= 150 or not all(entity_ids):
         raise HTTPException(status_code=400, detail="Supply between 2 and 150 comma-separated entity ids")
-    return await graph_store.get_links_among(list(dict.fromkeys(entity_ids)))
+    links = await graph_store.get_links_among(list(dict.fromkeys(entity_ids)))
+    await readable_documents(links)
+    return links
 
 
 @app.get("/graph/link")
@@ -1372,6 +1394,11 @@ async def graph_link(source: str, type: str, target: str):
     link = await graph_store.get_link(source, type, target)
     if link is None:
         raise HTTPException(status_code=404, detail="Link not found")
+    # Quotes and rationale come from the document's text, so a document Paperless does not list keeps neither.
+    readable = await paperless_client.visible_document_ids(record["doc_id"] for record in link["records"])
+    for record in link["records"]:
+        if record["doc_id"] not in readable:
+            record.update(quotes=[], rationale=None)
     return link
 
 

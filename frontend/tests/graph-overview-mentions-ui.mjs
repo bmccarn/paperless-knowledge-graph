@@ -270,6 +270,33 @@ try {
   const late = await frame();
   assert.equal(late.segments.length, quiet.segments.length, 'no mention line after the layer was hidden');
   assert.doesNotMatch(await caption(), /document mention/);
+
+  // 8. From a mention to an entity's evidence when the reader may open none of its documents: the server sends each
+  // document with a blank title, date and type and its records without quotes, and the cards read "Untitled document".
+  await p.route('**/api/graph/node/*', async route => {
+    const response = await route.fetch(), body = await response.json();
+    for (const doc of Object.values(body.documents ?? {})) for (const key in doc) doc[key] = null;
+    await route.fulfill({ response, json: body });
+  });
+  let opened = null;
+  await p.route('**/api/graph/link?*', async route => {
+    const response = await route.fetch(), body = await response.json();
+    for (const record of body.records) Object.assign(record, { quotes: [], rationale: null });
+    opened = body;
+    await route.fulfill({ response, json: body });
+  });
+  await open(`&layer=mentions&sel=${A}`);
+  await entity.getByRole('list', { name: /^Documents that mention / }).getByRole('button', { name: /Document 7001/ }).click();
+  await document.getByRole('list', { name: 'Entities this document mentions' }).getByRole('button').filter({ hasText: name(C) }).click();
+  await p.waitForURL(url => url.searchParams.get('sel') === C);
+  await entity.getByRole('list', { name: `Links of ${name(C)}` }).getByRole('button').first().click();
+  const evidence = p.getByRole('region', { name: 'Inspector: link' });
+  await evidence.getByText('No quote stored for this document.').first().waitFor();
+  const cards = evidence.getByRole('article');
+  assert.equal(await cards.count(), opened.records.length, 'one card per record');
+  assert.deepEqual(await cards.evaluateAll(items => items.map(item => item.getAttribute('aria-label'))),
+    opened.records.map(() => 'Untitled document'));
+  assert.doesNotMatch(await evidence.innerText(), /Synthetic archive|Rationale/);
   await context.close();
 } finally { await browser.close(); }
 

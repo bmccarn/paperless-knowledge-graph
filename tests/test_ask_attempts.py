@@ -343,14 +343,36 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             request = asyncio.create_task(self.client.post(path, json=self.body(conv_id, uuid.uuid4())))
             await asyncio.wait_for(self.engine.started.wait(), 2)
             workers = list(main._background_workers)
-            for task in workers or [request]:  # shutdown cancels the stream worker; a dropped request cancels /query
-                task.cancel()
-            await asyncio.gather(request, *workers, return_exceptions=True)
+            entered, gate = asyncio.Event(), asyncio.Event()
+            with self.gate_fail_attempt(entered, gate):
+                # Shutdown cancels the stream worker; a dropped request cancels /query. Repeat it during the failure write.
+                await self.cancel_twice((workers or [request])[0], entered)
+                gate.set()
+                await asyncio.gather(request, *workers, return_exceptions=True)
             self.assertEqual((await self.status(conv_id)).json()["state"], "failed", path)
             self.engine.release.set()
             retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
             self.assertEqual(retry.status_code, 200, retry.text)
             self.engine.release.clear()
+
+    async def cancel_twice(self, task, cleanup_started=None):
+        """Cancel, wait until the cancellation handler's cleanup is under way, then cancel again."""
+        task.cancel()
+        if cleanup_started is None:
+            for _ in range(3):
+                await asyncio.sleep(0)
+        else:
+            await asyncio.wait_for(cleanup_started.wait(), 2)
+        task.cancel()
+
+    def gate_fail_attempt(self, entered, gate):
+        original = conversations.fail_attempt
+
+        async def gated(*args):
+            entered.set()
+            await gate.wait()
+            return await original(*args)
+        return patch.object(conversations, "fail_attempt", gated)
 
     async def assert_failed_and_reusable(self, conv_id, submission, label):
         db = await self.other_connection()
@@ -380,8 +402,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(conversations, "start_attempt", slow_release):
                 request = asyncio.create_task(self.client.post(path, json=self.body(conv_id, submission)))
                 await asyncio.wait_for(committed.wait(), 2)
-                request.cancel()
-                await asyncio.sleep(0)
+                await self.cancel_twice(request)  # the second cancel lands while cleanup awaits the admission
                 released.set()
                 await asyncio.gather(request, return_exceptions=True)
             self.assertTrue(request.cancelled(), path)
@@ -417,9 +438,12 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         await main.query_stream(main.QueryRequest(**self.body(conv_id, submission)))
         workers = list(main._background_workers)
         self.assertEqual(len(workers), 1)
-        for worker in workers:  # as lifespan shutdown does
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        entered, gate = asyncio.Event(), asyncio.Event()
+        with self.gate_fail_attempt(entered, gate):
+            # Lifespan shutdown cancels; the second cancel hits the failure write.
+            await self.cancel_twice(workers[0], entered)
+            gate.set()
+            await asyncio.gather(*workers, return_exceptions=True)
         await self.assert_failed_and_reusable(conv_id, submission, "stream worker")
 
     async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):

@@ -656,6 +656,7 @@ export function OverviewPage() {
         <div className="mt-4 flex flex-wrap gap-2">
           {!layerOn && <Button variant="outline" size="sm" onClick={toggleLayer}>Show document mentions</Button>}
           {mention && drawnAt(mention.entity) >= 0 && <Button variant="outline" size="sm" onClick={() => follow(mention.entity)}>Select {nameOf(map, drawnAt(mention.entity))}</Button>}
+          {mention && mentionDoc >= 0 && <Button variant="outline" size="sm" onClick={() => follow(mention.doc)}>Select {nameOf(map, mentionDoc)}</Button>}
         </div>
       </div>)
     : selectedGroup >= 0
@@ -685,6 +686,12 @@ export function OverviewPage() {
             ? <OmittedPanel key={JSON.stringify(query)} matches={matches} omitted={account.omitted} onClose={() => setOmittedOpen(false)} onSelectPair={selectPair}
                 nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
             : null;
+  // With no entity relationship to draw, the layer still shows when documents mention entities.
+  const layered = layerOn && mentions.items.length > 0;
+  const layerToggle = (
+    <div className="flex h-10 items-center rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
+      <Toggle on={layerOn} label="Document mentions" onClick={toggleLayer} />
+    </div>);
   // The notice of the last layer switch, until the next selection.
   const shownInspector = notice && !layerOn && notice.selection === state.selection
     ? <><p role="status" className="mx-4 mt-4 rounded-md border border-border px-3 py-2 label-13 text-fg md:mx-6">{notice.text}</p>{inspector}</> : inspector;
@@ -728,7 +735,7 @@ export function OverviewPage() {
         {response ? `Arranging ${count(response.nodes.length - (response.owner !== null && ownerOff ? 1 : 0))} entities` : "Loading the archive map"}
       </p>
     </Message>);
-  else if (!text!.drawn && filtering && total) body = (
+  else if (!layered && !text!.drawn && filtering && total) body = (
     <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
       <Message>
         <p className="copy-14 text-fg-muted">Your filters hide every link on the map.</p>
@@ -737,11 +744,12 @@ export function OverviewPage() {
           {/* Matches whose ends are off the map have no line, so the omitted list is the only place they show. */}
           {everyMatch()}
           {!!counts.omitted && <Button variant="outline" className="tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>Omitted {count(counts.omitted)}</Button>}
+          {layerToggle}
         </div>
       </Message>
       {side}
     </div>);
-  else if (!text!.drawn) body = (
+  else if (!layered && !text!.drawn) body = (
     <Message>
       <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
         {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
@@ -752,6 +760,7 @@ export function OverviewPage() {
           : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
       </p>
       <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
+      {layerToggle}
     </Message>);
   else if (phone && list) body = (
     <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} inspector={selectedGroup >= 0 ? null : inspector}
@@ -782,9 +791,7 @@ export function OverviewPage() {
                   <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>
                     Omitted {count(counts.omitted)}
                   </Button>
-                  <div className="flex h-10 items-center rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
-                    <Toggle on={layerOn} label="Document mentions" onClick={toggleLayer} />
-                  </div>
+                  {layerToggle}
                   {layerOn && mentions.error && <Button variant="outline" size="sm" className="h-10 bg-surface" onClick={() => mentions.retry(true)}>Retry mentions</Button>}
                 </div>
               )}

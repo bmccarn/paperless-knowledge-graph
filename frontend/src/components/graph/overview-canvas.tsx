@@ -509,7 +509,9 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
               // Between groups, the map draws the density's lines and the selection's related lines.
               const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom());
               const k = graph.zoom(), reach = (k >= DETAIL_ZOOM ? nodeRadius(1) + 2 : 5) / k;
-              const document = hit ? undefined : documents.find(node => Math.hypot(map.positions[node * 2] - x, map.positions[node * 2 + 1] - y) <= reach);
+              const distance = (node: number) => Math.hypot(map.positions[node * 2] - x, map.positions[node * 2 + 1] - y);
+              // The nearest document within reach, so documents drawn close together do not hide each other.
+              const document = hit ? undefined : documents.filter(node => distance(node) <= reach).sort((a, b) => distance(a) - distance(b))[0];
               const mention = hit || line || document !== undefined ? null : mentionNear(map, x, y, k);
               if (document !== undefined) onSelectNode(document);
               else if (line) onSelectPair(line.source, line.target);

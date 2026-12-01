@@ -196,6 +196,18 @@ try {
   await p.getByRole('button', { name: `Select ${name(C)}` }).click();
   await entity.getByRole('heading', { name: name(C) }).waitFor();
 
+  // A mention whose entity the owner filter removed still leads to its document, which stays on the map.
+  await p.goto(`${base}/graph?view=overview&layer=mentions&owner=hide&sel=${encodeURIComponent(`men:7001~${owner}`)}`);
+  await p.getByText('This document mention is no longer on the map.').waitFor();
+  await p.getByRole('button', { name: 'Select Document 7001' }).click();
+  await document.getByRole('heading', { name: 'Synthetic source 7001' }).waitFor();
+  // Filters that hide every relationship still leave the layer one click away, and the documents draw without a link.
+  await p.goto(`${base}/graph?view=overview&fam=doclinks`);
+  await p.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
+  await p.getByRole('button', { name: 'Document mentions', exact: true }).click();
+  await p.getByRole('img', { name: /^Map of the archive:/ }).waitFor();
+  await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
+
   // 6. Separate counts, and the owner filter applies to both layers; the other filters are labeled as relationship filters.
   requests.length = 0;
   await open('&layer=mentions&owner=hide');

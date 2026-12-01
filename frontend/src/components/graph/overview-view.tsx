@@ -4,7 +4,7 @@ import { startTransition, useCallback, useEffect, useMemo, useOptimistic, useRef
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, ArrowUp, CircleX, LayoutGrid, Loader2, Maximize, Minus, Plus, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleX, LayoutGrid, Loader2, Map as MapIcon, Maximize, Minus, Plus, Search, X } from "lucide-react";
 import { KindShape } from "@/components/kind-shape";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -20,7 +20,7 @@ import { bridgeLinks, drawnPair, drawnRelationships, mainKinds, overviewLinks, r
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
-import { LinkInspector, LinkRow } from "./entity-inspector";
+import { LinkInspector, LinkRow, useReturnFocus } from "./entity-inspector";
 import { filterChips, GraphFilterChips, GraphFiltersSheet } from "./graph-filters";
 import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
@@ -336,14 +336,26 @@ function GroupTable({ map, selected, onSelectGroup }: { map: OverviewMap; select
   );
 }
 
-/** Phone: no canvas. The groups as 56 px rows; a row opens a sheet with its top entities, and a row there opens Focus. */
-function PhoneGroups({ map, intro, selected, onSelectGroup, onOpen }: {
-  map: OverviewMap; intro: string; selected: number | null; onSelectGroup: (group: number | null) => void; onOpen: (node: number, view: GraphView) => void;
+/**
+ * Phone: the groups as 56 px rows, and Map for the canvas. A row opens a sheet with its top entities, and a row there opens
+ * Focus. Another selection, such as a relationship picked on the map, opens the map's inspector in the sheet. The sheet's
+ * "Show on map" keeps the selection.
+ */
+function PhoneGroups({ map, intro, selected, inspector, onSelectGroup, onOpen, onMap }: {
+  map: OverviewMap; intro: string; selected: number | null; inspector: ReactNode; onSelectGroup: (group: number | null) => void;
+  onOpen: (node: number, view: GraphView) => void; onMap: () => void;
 }) {
   const group = selected === null ? null : map.groups[selected];
+  const mapButton = useRef<HTMLButtonElement>(null);
+  // The control that had focus when the sheet opened; "Show as list" unmounts with the map, so Map takes its place.
+  const opener = useRef<Element | null>(null);
+  const showOnMap = <Button variant="outline" className="h-11 self-start" onClick={onMap}><MapIcon aria-hidden />Show on map</Button>;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <p className="border-b px-4 py-3 copy-14 text-fg-muted">{intro}</p>
+      <div className="flex items-center gap-3 border-b px-4 py-3">
+        <p className="min-w-0 flex-1 copy-14 text-fg-muted">{intro}</p>
+        <Button ref={mapButton} variant="outline" className="h-11 shrink-0" onClick={onMap}><MapIcon aria-hidden />Map</Button>
+      </div>
       <ul aria-label="Groups">
         {map.groups.map((item, index) => (
           <li key={item.id} className="border-b border-border">
@@ -358,11 +370,19 @@ function PhoneGroups({ map, intro, selected, onSelectGroup, onOpen }: {
           </li>))}
       </ul>
       {map.small.length > 0 && <p className="px-4 py-4 label-13 text-fg-muted">And {plural(map.small.length, "small group")} of fewer than 4 entities.</p>}
-      <Sheet open={group !== null} onOpenChange={open => { if (!open) onSelectGroup(null); }}>
-        <SheetContent side="bottom" className="max-h-[85vh] gap-0 overflow-y-auto rounded-t-xl px-4 pb-[calc(16px+env(safe-area-inset-bottom))] pt-4">
+      <Sheet open={group !== null || inspector !== null} onOpenChange={open => { if (!open) onSelectGroup(null); }}>
+        <SheetContent side="bottom" showCloseButton={group !== null} {...(group ? {} : { "aria-describedby": undefined })}
+          onOpenAutoFocus={() => { opener.current = document.activeElement; }}
+          onCloseAutoFocus={event => {
+            if (opener.current instanceof HTMLElement && opener.current !== document.body && opener.current.isConnected) return;
+            event.preventDefault();
+            mapButton.current?.focus();
+          }}
+          className={cn("max-h-[85vh] gap-0 overflow-y-auto rounded-t-xl", group ? "px-4 pt-4" : "p-0", "pb-[calc(16px+env(safe-area-inset-bottom))]")}>
           {group && selected !== null && <>
             <SheetTitle className="font-(family-name:--font-geist-serif-regular) text-lg font-normal">{groupName(map, selected)}</SheetTitle>
             <SheetDescription className="mt-1">{count(group.members.length)} entities and {plural(group.links, "link")}. Open one in Focus.</SheetDescription>
+            <div className="mt-3">{showOnMap}</div>
             <ul aria-label="Most documented" className="mt-3 border-t border-border">
               {group.members.slice(0, TOP_ENTITIES).map(node => (
                 <li key={node} className="border-b border-border">
@@ -375,6 +395,7 @@ function PhoneGroups({ map, intro, selected, onSelectGroup, onOpen }: {
                 </li>))}
             </ul>
           </>}
+          {!group && inspector && <><SheetTitle className="sr-only">Evidence inspector</SheetTitle><div className="px-4 pt-4">{showOnMap}</div>{inspector}</>}
         </SheetContent>
       </Sheet>
     </div>
@@ -402,7 +423,9 @@ export function OverviewPage() {
   const ownerOff = ownerHidden(filters, "overview");
   const query = useMemo(() => relationshipParams(filters), [filters]);
   const relationships = useRelationshipTotal(query);
-  const [list, setList] = useState(false);
+  // A phone opens on the list of groups; Map shows the canvas. Wider screens open on the map.
+  const [listChoice, setList] = useState<boolean | null>(null);
+  const list = listChoice ?? phone;
   const [detail, setDetail] = useState(false);
   const camera = useRef<OverviewCamera | null>(null);
   const onReady = useCallback((value: OverviewCamera | null) => { camera.current = value; }, []);
@@ -456,6 +479,44 @@ export function OverviewPage() {
   const text = map && response ? caption(map, response, ownerOff, relationships) : null;
   const filtering = filterChips(filters).length > 0;
 
+  // The selection's inspector: beside the map from 1024 px, a sheet under it below, and in the phone list's sheet.
+  const inspector = !map ? null : pair?.length === 2
+    ? <PairPanel key={pair.join("~")} a={pair[0]} b={pair[1]} params={query} onClose={() => navigate({ selection: null })} onSelectNode={follow}
+        nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
+    : selectedGroup >= 0
+    ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
+    : selectedNode >= 0
+      ? <EntityPanel map={map} node={selectedNode} links={links} params={query} onClose={() => navigate({ selection: null })} onOpen={open}
+          onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} onSelectPair={selectPair} />
+      : selectedLink
+        ? <LinkInspector summary={links.summary!} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />
+        : linkFrom
+          ? (
+            <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: link">
+              <Button variant="ghost" size="icon-sm" aria-label="Clear selection" onClick={() => navigate({ selection: null })} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
+              {links.error ? (
+                <Alert className="mt-8">
+                  <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                    This link did not load.
+                    <Button size="xs" variant="outline" onClick={links.retry}>Retry</Button>
+                  </AlertDescription>
+                </Alert>
+              ) : links.summary
+                ? <p className="mt-8 copy-14 text-fg-muted">This link is no longer in the archive.</p>
+                : <p role="status" className="mt-8 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading the link</p>}
+            </div>)
+          : null;
+  useReturnFocus(inspector !== null);
+  // A new selection or Show on map can remove the focused control; keep the keyboard position in the inspector.
+  const aside = useRef<HTMLElement>(null);
+  const shown = useRef(`${state.selection}|${list}`);
+  useEffect(() => {
+    const key = `${state.selection}|${list}`;
+    if (shown.current === key) return;
+    shown.current = key;
+    if (!document.activeElement || document.activeElement === document.body) aside.current?.focus();
+  }, [state.selection, list]);
+
   let body;
   if (error) body = (
     <Message>
@@ -492,40 +553,15 @@ export function OverviewPage() {
       </p>
       <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
     </Message>);
-  else if (phone) body = (
-    <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} onOpen={open}
+  else if (phone && list) body = (
+    <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} inspector={selectedGroup >= 0 ? null : inspector}
+      onSelectGroup={selectGroup} onOpen={open} onMap={() => setList(false)}
       intro={map.groups.length
         ? `The archive in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}, largest first. The bar shows the kinds in each group.`
         : `No group has 4 or more entities yet. The archive has ${plural(map.small.length, "small group")} of 2 or 3 entities.`} />);
   else {
-    const inspector = pair?.length === 2
-      ? <PairPanel key={pair.join("~")} a={pair[0]} b={pair[1]} params={query} onClose={() => navigate({ selection: null })} onSelectNode={follow}
-          nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
-      : selectedGroup >= 0
-      ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
-      : selectedNode >= 0
-        ? <EntityPanel map={map} node={selectedNode} links={links} params={query} onClose={() => navigate({ selection: null })} onOpen={open}
-            onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} onSelectPair={selectPair} />
-        : selectedLink
-          ? <LinkInspector summary={links.summary!} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />
-          : linkFrom
-            ? (
-              <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: link">
-                <Button variant="ghost" size="icon-sm" aria-label="Clear selection" onClick={() => navigate({ selection: null })} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
-                {links.error ? (
-                  <Alert className="mt-8">
-                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                      This link did not load.
-                      <Button size="xs" variant="outline" onClick={links.retry}>Retry</Button>
-                    </AlertDescription>
-                  </Alert>
-                ) : links.summary
-                  ? <p className="mt-8 copy-14 text-fg-muted">This link is no longer in the archive.</p>
-                  : <p role="status" className="mt-8 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading the link</p>}
-              </div>)
-            : null;
     body = (
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <section aria-label="Graph workspace" className="relative min-h-0 min-w-0 flex-1">
             {list
@@ -549,7 +585,7 @@ export function OverviewPage() {
           </section>
           {!list && <OverviewLegend map={map} detail={detail} />}
         </div>
-        {inspector && <aside aria-label="Evidence inspector" className="w-[380px] shrink-0 overflow-y-auto border-l border-border bg-background">{inspector}</aside>}
+        {inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
       </div>);
   }
 

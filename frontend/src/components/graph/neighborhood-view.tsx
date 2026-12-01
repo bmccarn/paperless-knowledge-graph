@@ -31,7 +31,7 @@ import { canvasName, documentsByDate, entityName, legendItems, linksByFamily, li
 import type { Camera } from "./force-graph-client";
 import { EvidenceShelf } from "./evidence-shelf";
 import { ExploreView } from "./explore-view";
-import { FocusInspector, GroupInspector, LinkInspector, NeighborInspector } from "./entity-inspector";
+import { FocusInspector, GroupInspector, LinkInspector, NeighborInspector, useReturnFocus } from "./entity-inspector";
 import { GraphLegend, LegendContent } from "./graph-legend";
 import { focusSummary, GraphHeader, rememberRecent } from "./graph-landing";
 import { LinkTable } from "./link-table";
@@ -246,8 +246,10 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   }
   const switcher = { views: VIEWS, current: shownView(urlState.view), focusName: summary ? entityName(summary.focus) : null, onSwitch: (view: typeof urlState.view) => navigate({ view }) };
 
+  useReturnFocus(selected);
   const sheetKey = selectedLinkId ?? selectedNodeId ?? "focus";
-  // On phone the inspector is a bottom sheet: a 300 px peek, or expanded over all but 120 px of the canvas.
+  // Below 1024 px the inspector is a bottom sheet under the evidence shelf, shown with a selection. On phone it peeks
+  // 300 px and expands over all but 120 px of the canvas, and the shelf hides behind it.
   const expanded = phone && !isTable && !isTimeline && expandedSheet === sheetKey;
   let inspector = null;
   if (summary && layout && !isPath) {
@@ -332,7 +334,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
       {isPath && <PathView focus={summary?.focus ?? null} phone={phone} />}
       {isExplore && rawSummary ? (
         <ExploreView root={rawSummary} filters={filters} url={urlState} phone={phone} navigate={navigate} onResetFilters={changeFilters} />
-      ) : !isPath && <div className="relative flex min-h-0 flex-1 flex-col md:flex-row">
+      ) : !isPath && <div className="relative flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className={`flex min-h-0 min-w-0 flex-1 flex-col ${expanded ? "max-md:h-[120px] max-md:flex-none" : ""}`}>
           {isTimeline && summary ? (
             <>
@@ -419,7 +421,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
           <aside
             key={sheetKey}
             aria-label="Evidence inspector"
-            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-md:rounded-t-xl max-md:shadow-(--shadow-overlay) md:h-auto md:w-[380px] md:border-l md:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[300px]"} ${selected || leaf ? "" : "max-md:hidden"}`}
+            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[min(300px,40dvh)]"} ${selected || leaf ? "" : "max-lg:hidden"}`}
           >
             {phone && selected && !isTable && !isTimeline && (
               <button type="button" aria-expanded={expanded} onClick={() => setExpandedSheet(expanded ? null : sheetKey)}

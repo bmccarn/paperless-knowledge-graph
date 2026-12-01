@@ -551,6 +551,8 @@ class QueryRequest(BaseModel):
     conversation_id: Optional[uuid.UUID] = None
     model: Optional[str] = None
     mode: str = "strict"
+    # Optional and additive: a client-chosen ID makes this Ask a tracked attempt.
+    submission_id: Optional[uuid.UUID] = None
 
 
 class TaskResponse(BaseModel):
@@ -952,6 +954,14 @@ async def rename_conversation(conv_id: str, req: ConversationRename):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return result
 
+@app.get("/conversations/{conv_id}/status")
+async def conversation_status(conv_id: uuid.UUID, attempt_id: Optional[uuid.UUID] = None):
+    """Read-only status of this conversation's latest (or named) Ask attempt."""
+    status = await conversations.get_attempt_status(str(conv_id), attempt_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="Ask attempt not found")
+    return status
+
 @app.delete("/conversations/{conv_id}")
 async def delete_conversation(conv_id: str):
     ok = await conversations.delete_conversation(conv_id)
@@ -1042,15 +1052,36 @@ async def _existing_conversation_id(req: QueryRequest) -> Optional[str]:
     return conv_id
 
 
+async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> Optional[str]:
+    """Save the question with a running attempt for a tracked submission, before any model call."""
+    if req.submission_id is None:
+        return None
+    if conv_id is None:
+        raise HTTPException(status_code=422, detail="submission_id requires conversation_id")
+    try:
+        accepted = await conversations.start_attempt(
+            conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model)
+    except conversations.AttemptConflict as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    return accepted["attempt_id"]
+
+
+async def _fail_attempt(attempt_id: Optional[str]) -> None:
+    if attempt_id is None:
+        return
+    try:
+        await conversations.fail_attempt(attempt_id, QUERY_FAILED)
+    except Exception:
+        logger.exception("Could not record the failed Ask attempt")
+
+
 @app.post("/query")
 async def query(req: QueryRequest):
     conv_id = await _existing_conversation_id(req)
+    # Read history before a tracked submission saves its question.
+    conv_history = await conversations.get_conversation_history(conv_id) if conv_id else None
+    attempt_id = await _accept_attempt(req, conv_id)
     try:
-        # Get conversation history if conversation_id provided
-        conv_history = None
-        if conv_id:
-            conv_history = await conversations.get_conversation_history(conv_id)
-
         result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
         paperless_base = settings.effective_paperless_external_url
         for source in result.get("sources", []):
@@ -1058,20 +1089,23 @@ async def query(req: QueryRequest):
                 source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
 
         # Save to conversation if conversation_id provided
-        if conv_id:
+        fields = dict(
+            sources=result.get("sources"),
+            entities=result.get("entities_found"),
+            confidence=result.get("confidence"),
+            follow_ups=result.get("follow_up_suggestions"),
+            metadata=_answer_metadata(result),
+        )
+        if attempt_id:
+            await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
+        elif conv_id:
             await conversations.add_message(conv_id, "user", req.question)
-            await conversations.add_message(
-                conv_id, "assistant", result["answer"],
-                sources=result.get("sources"),
-                entities=result.get("entities_found"),
-                confidence=result.get("confidence"),
-                follow_ups=result.get("follow_up_suggestions"),
-                metadata=_answer_metadata(result),
-            )
+            await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
 
         return result
     except Exception:
         logger.exception("Query failed")
+        await _fail_attempt(attempt_id)
         raise HTTPException(status_code=500, detail=QUERY_FAILED)
 
 
@@ -1087,6 +1121,8 @@ async def query_stream(req: QueryRequest):
     conv_history = None
     if conv_id:
         conv_history = await conversations.get_conversation_history(conv_id)
+    attempt_id = await _accept_attempt(req, conv_id)
+    if conv_id and attempt_id is None:
         await conversations.add_message(conv_id, "user", req.question)
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -1104,6 +1140,8 @@ async def query_stream(req: QueryRequest):
             final_metadata = None
 
             async for event in query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode):
+                if event.get("type") == "status" and attempt_id:
+                    await conversations.set_attempt_step(attempt_id, event.get("message", ""))
                 if event.get("type") == "answer_chunk":
                     full_answer_chunks.append(event.get("content", ""))
                 if event.get("type") == "answer_replace":
@@ -1125,18 +1163,17 @@ async def query_stream(req: QueryRequest):
                     full_answer = event.get("answer")
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
-                    await conversations.add_message(
-                        conv_id, "assistant", full_answer,
-                        sources=final_sources,
-                        entities=final_entities,
-                        confidence=final_confidence,
-                        follow_ups=final_follow_ups,
-                        metadata=final_metadata,
-                    )
+                    fields = dict(sources=final_sources, entities=final_entities, confidence=final_confidence,
+                                  follow_ups=final_follow_ups, metadata=final_metadata)
+                    if attempt_id:
+                        await conversations.complete_attempt(attempt_id, conv_id, full_answer, **fields)
+                    else:
+                        await conversations.add_message(conv_id, "assistant", full_answer, **fields)
 
                 await queue.put(event)
         except Exception:
             logger.exception("Streaming query failed")
+            await _fail_attempt(attempt_id)
             await queue.put({"type": "error", "message": QUERY_FAILED})
         finally:
             await queue.put(None)  # sentinel

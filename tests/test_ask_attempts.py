@@ -1,0 +1,370 @@
+"""Tracked Ask attempts use production SQL against an isolated disposable schema (opt in)."""
+
+import asyncio
+import copy
+import json
+import os
+import unittest
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import asyncpg
+import httpx
+
+from tests.runtime import configure_test_environment
+
+configure_test_environment()
+
+from app import conversations, main
+from tests.test_query_persistence import GATEWAY, final_payload
+from tests.test_storage_integrity import local_url
+
+FIRST_STEP = "Retrieving source evidence and auditing the complete answer…"
+LATER_STEP = "Source checks are still running…"
+
+
+class GatedEngine:
+    """Synthetic engine: each call waits on `release` so tests can observe a running attempt."""
+
+    model = "synthetic-default-model"
+
+    def __init__(self):
+        self.calls = 0
+        self.running = 0
+        self.peak = 0
+        self.started = asyncio.Event()
+        self.before_first_status = asyncio.Event()
+        self.release = asyncio.Event()
+        self.behavior = "complete"
+        self.hold_before_status = False
+
+    async def _run(self):
+        self.calls += 1
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        self.started.set()
+        try:
+            await self.release.wait()
+        finally:
+            self.running -= 1
+        if self.behavior == "error":
+            raise RuntimeError(f"Synthetic generation failure at {GATEWAY}")
+        payload = copy.deepcopy(final_payload())
+        if self.behavior == "missing_finalization":
+            payload.pop("finalization")
+        return payload
+
+    async def query(self, *_args, **_kwargs):
+        return await self._run()
+
+    async def query_stream(self, *_args, **_kwargs):
+        if self.hold_before_status:
+            self.before_first_status.set()
+            await self.release.wait()
+            self.release.clear()
+        yield {"type": "status", "message": FIRST_STEP}
+        yield {"type": "status", "message": LATER_STEP}
+        yield {"type": "answer_chunk", "content": "UNVERIFIED DRAFT 999 USD"}
+        task = asyncio.create_task(self._run())
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.01)
+            if not task.done():
+                yield {"type": "status", "message": LATER_STEP}
+        yield {"type": "complete", **task.result()}
+
+
+@unittest.skipUnless(os.environ.get("STORAGE_TEST_DSN"), "Set STORAGE_TEST_DSN for disposable PostgreSQL")
+class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.dsn = local_url("STORAGE_TEST_DSN")
+        self.schema = "ask_attempts_" + uuid.uuid4().hex
+        admin = await asyncpg.connect(self.dsn)
+        try:
+            await admin.execute(f"CREATE SCHEMA {self.schema}")
+        finally:
+            await admin.close()
+        self.settings = {"search_path": self.schema}
+        self.pool = await asyncpg.create_pool(self.dsn, min_size=1, max_size=6, server_settings=self.settings)
+        async with self.pool.acquire() as conn:
+            await conn.execute(conversations.INIT_SQL)
+        self.engine = GatedEngine()
+        self.patches = [patch.object(conversations, "_pool", self.pool), patch.object(main, "query_engine", self.engine),
+                        patch.object(conversations, "source_dates", AsyncMock(return_value={}))]
+        for active in self.patches:
+            active.start()
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://synthetic.local")
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.engine.release.set()
+        for worker in list(main._background_workers):
+            await asyncio.wait_for(worker, timeout=2)
+        for active in reversed(self.patches):
+            active.stop()
+        await self.pool.close()
+        admin = await asyncpg.connect(self.dsn)
+        try:
+            await admin.execute(f"DROP SCHEMA {self.schema} CASCADE")
+        finally:
+            await admin.close()
+
+    async def other_connection(self):
+        """A second connection, outside the application pool, sees only committed rows."""
+        conn = await asyncpg.connect(self.dsn, server_settings=self.settings)
+        self.addAsyncCleanup(conn.close)
+        return conn
+
+    async def conversation(self):
+        return (await conversations.create_conversation())["id"]
+
+    def body(self, conv_id, submission_id=None, **overrides):
+        body = {"question": "Synthetic question", "conversation_id": conv_id, "mode": "strict"}
+        if submission_id is not None:
+            body["submission_id"] = str(submission_id)
+        return {**body, **overrides}
+
+    async def status(self, conv_id, attempt_id=None):
+        params = {"attempt_id": str(attempt_id)} if attempt_id else {}
+        return await self.client.get(f"/conversations/{conv_id}/status", params=params)
+
+    async def wait_for_state(self, conv_id, state):
+        for _ in range(200):
+            response = await self.status(conv_id)
+            if response.status_code == 200 and response.json()["state"] == state:
+                return response.json()
+            await asyncio.sleep(0.01)
+        self.fail(f"Attempt never reached {state}: {response.text}")
+
+    async def test_status_after_acceptance_survives_disconnect_and_reports_success(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        self.engine.hold_before_status = True
+        request = asyncio.create_task(self.client.post("/query/stream", json=self.body(conv_id, submission, mode="quick")))
+        await asyncio.wait_for(self.engine.before_first_status.wait(), 2)
+        starting = (await self.status(conv_id)).json()
+        self.assertEqual(starting["step"], "Starting")
+        self.assertEqual(starting["state"], "running")
+        self.assertEqual(starting["attempt_id"], str(submission))
+        self.assertEqual(starting["mode"], "quick")
+        self.assertEqual(starting["model"], "synthetic-default-model")
+        self.assertEqual(starting["question"]["content"], "Synthetic question")
+        history = (await self.client.get(f"/conversations/{conv_id}")).json()["messages"]
+        self.assertEqual([(m["id"], m["role"]) for m in history], [(starting["question"]["message_id"], "user")])
+
+        self.engine.release.set()
+        await asyncio.wait_for(self.engine.started.wait(), 2)
+        self.engine.release.clear()
+        running = (await self.status(conv_id, submission)).json()
+        self.assertEqual(running["step"], LATER_STEP)
+        self.assertEqual(running["started_at"], starting["started_at"])
+        self.assertGreaterEqual(running["elapsed_ms"], starting["elapsed_ms"])
+        calls = self.engine.calls
+        for _ in range(3):
+            self.assertEqual((await self.status(conv_id)).json()["step"], LATER_STEP)
+        self.assertEqual(self.engine.calls, calls)
+
+        self.engine.release.set()
+        response = await asyncio.wait_for(request, 2)
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[-1]["type"], "complete")
+        done = (await self.status(conv_id)).json()
+        self.assertEqual(done["state"], "succeeded")
+        self.assertIsNone(done["error"])
+        assistant = next(m for m in (await self.client.get(f"/conversations/{conv_id}")).json()["messages"]
+                         if m["id"] == done["assistant_message_id"])
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual(assistant["content"], final_payload()["answer"])
+        self.assertEqual(assistant["finalization"], final_payload()["finalization"])
+        self.assertEqual(assistant["evidence"], final_payload()["evidence"])
+
+    async def test_second_client_reads_status_after_stream_client_disconnects(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        request_body = json.dumps(self.body(conv_id, submission)).encode()
+        request_sent = False
+
+        async def receive():
+            nonlocal request_sent
+            if not request_sent:
+                request_sent = True
+                return {"type": "http.request", "body": request_body, "more_body": False}
+            await self.engine.started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(_message):
+            pass
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.0"}, "http_version": "1.1",
+                 "method": "POST", "scheme": "http", "path": "/query/stream", "raw_path": b"/query/stream",
+                 "query_string": b"", "headers": [(b"content-type", b"application/json")],
+                 "client": ("127.0.0.1", 1), "server": ("synthetic.local", 80), "root_path": ""}
+        await asyncio.wait_for(main.app(scope, receive, send), timeout=2)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://second.local") as second:
+            running = (await second.get(f"/conversations/{conv_id}/status")).json()
+        self.assertEqual((running["attempt_id"], running["state"]), (str(submission), "running"))
+        self.engine.release.set()
+        done = await self.wait_for_state(conv_id, "succeeded")
+        self.assertIsNotNone(done["assistant_message_id"])
+        self.assertEqual(self.engine.calls, 1)
+
+    async def test_same_submission_twice_concurrently_saves_one_question_and_calls_engine_once(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        first = asyncio.create_task(self.client.post("/query", json=self.body(conv_id, submission)))
+        second = asyncio.create_task(self.client.post("/query", json=self.body(conv_id, submission)))
+        await asyncio.wait_for(self.engine.started.wait(), 2)
+        self.engine.release.set()
+        responses = sorted([await first, await second], key=lambda r: r.status_code)
+        self.assertEqual([r.status_code for r in responses], [200, 409])
+        self.assertEqual(responses[1].json()["detail"]["reason"], "already_submitted")
+        self.assertEqual(responses[1].json()["detail"]["attempt_id"], str(submission))
+        self.assertEqual(self.engine.calls, 1)
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages WHERE role = 'user'"), 1)
+
+        retry = await self.client.post("/query", json=self.body(conv_id, submission))
+        self.assertEqual((retry.status_code, retry.json()["detail"]["state"]), (409, "succeeded"))
+        changed = await self.client.post("/query", json=self.body(conv_id, submission, question="Different question"))
+        self.assertEqual(changed.json(), {"detail": {"reason": "submission_id_reused"}})
+        elsewhere = await self.client.post("/query", json=self.body(await self.conversation(), submission))
+        self.assertEqual(elsewhere.json(), {"detail": {"reason": "submission_id_reused"}})
+        self.assertEqual(self.engine.calls, 1)
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages WHERE role = 'user'"), 1)
+
+    async def test_distinct_submissions_race_for_one_conversation_but_not_across_conversations(self):
+        conv_id, other_conv = await self.conversation(), await self.conversation()
+        ids = [uuid.uuid4(), uuid.uuid4()]
+        racing = [asyncio.create_task(self.client.post("/query", json=self.body(conv_id, i))) for i in ids]
+        independent = asyncio.create_task(self.client.post("/query", json=self.body(other_conv, uuid.uuid4())))
+        rejected = next(iter((await asyncio.wait(racing, return_when=asyncio.FIRST_COMPLETED))[0])).result()
+        self.assertEqual(rejected.status_code, 409)
+        detail = rejected.json()["detail"]
+        self.assertEqual(detail["reason"], "attempt_active")
+        winner = (await self.status(conv_id)).json()["attempt_id"]
+        self.assertEqual(detail["attempt_id"], winner)
+        for _ in range(200):
+            if self.engine.running == 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.engine.peak, 2)
+
+        legacy = asyncio.create_task(self.client.post("/query/stream", json=self.body(conv_id)))
+        self.engine.release.set()
+        results = [await task for task in racing] + [await independent, await legacy]
+        self.assertEqual(sorted(r.status_code for r in results), [200, 200, 200, 409])
+        status = (await self.status(conv_id)).json()
+        self.assertEqual((status["attempt_id"], status["state"]), (winner, "succeeded"))
+        db = await self.other_connection()
+        tracked = await db.fetchrow("SELECT user_message_id, assistant_message_id FROM ask_attempts WHERE id = $1",
+                                    uuid.UUID(winner))
+        self.assertEqual(status["question"]["message_id"], str(tracked["user_message_id"]))
+        self.assertEqual(status["assistant_message_id"], str(tracked["assistant_message_id"]))
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = $1",
+                                           uuid.UUID(conv_id)), 4)
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM ask_attempts"), 2)
+
+    async def test_failure_between_question_and_attempt_writes_persists_neither(self):
+        conv_id = await self.conversation()
+        insert = conversations._insert_message
+
+        async def fail_after_user(conn, conv, role, *args, **kwargs):
+            message = await insert(conn, conv, role, *args, **kwargs)
+            raise RuntimeError("Synthetic failure between writes")
+
+        with patch.object(conversations, "_insert_message", fail_after_user), self.assertRaises(RuntimeError):
+            await self.client.post("/query/stream", json=self.body(conv_id, uuid.uuid4()))
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages"), 0)
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM ask_attempts"), 0)
+        self.assertEqual(self.engine.calls, 0)
+
+    async def test_failure_between_answer_and_success_writes_persists_neither_and_fails_safely(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        insert = conversations._insert_message
+
+        async def fail_after_assistant(conn, conv, role, *args, **kwargs):
+            message = await insert(conn, conv, role, *args, **kwargs)
+            if role == "assistant":
+                raise RuntimeError("Synthetic failure between writes")
+            return message
+
+        self.engine.release.set()
+        with patch.object(conversations, "_insert_message", fail_after_assistant), self.assertLogs("app.main", "ERROR"):
+            response = await self.client.post("/query/stream", json=self.body(conv_id, submission))
+        types = [json.loads(line[6:])["type"] for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(types[-1], "error")
+        self.assertNotIn("complete", types)
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages WHERE role = 'assistant'"), 0)
+        row = await db.fetchrow("SELECT state, assistant_message_id, error FROM ask_attempts WHERE id = $1", submission)
+        self.assertEqual((row["state"], row["assistant_message_id"]), ("failed", None))
+        status = (await self.status(conv_id)).json()
+        self.assertEqual((status["state"], status["error"]), ("failed", main.QUERY_FAILED))
+        history = (await self.client.get(f"/conversations/{conv_id}")).json()["messages"]
+        self.assertEqual([m["role"] for m in history], ["user"])
+        self.assertNotIn("999", json.dumps(history))
+
+    async def test_generation_errors_and_unfinalized_answers_leave_safe_failures(self):
+        self.engine.release.set()
+        self.engine.behavior = "error"
+        for path in ("/query", "/query/stream"):
+            conv_id, submission = await self.conversation(), uuid.uuid4()
+            with self.assertLogs("app.main", "ERROR"):
+                response = await self.client.post(path, json=self.body(conv_id, submission))
+            self.assertNotIn(GATEWAY, response.text)
+            status = (await self.status(conv_id, submission)).json()
+            self.assertEqual((status["state"], status["error"], status["assistant_message_id"]),
+                             ("failed", main.QUERY_FAILED, None))
+            self.assertNotIn(GATEWAY, json.dumps(status))
+        self.engine.behavior = "missing_finalization"
+        conv_id = await self.conversation()
+        with self.assertLogs("app.main", "ERROR"):
+            response = await self.client.post("/query/stream", json=self.body(conv_id, uuid.uuid4()))
+        self.assertNotIn('"type": "complete"', response.text)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "failed")
+        # A failed attempt frees the conversation for the next tracked submission.
+        self.engine.behavior = "complete"
+        retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
+        self.assertEqual(retry.status_code, 200, retry.text)
+
+    async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):
+        self.engine.release.set()
+        conv_id, other_conv, submission = await self.conversation(), await self.conversation(), uuid.uuid4()
+        self.assertEqual((await self.client.post("/query", json=self.body(conv_id, submission))).status_code, 200)
+        self.assertEqual((await self.status(other_conv, submission)).status_code, 404)
+        self.assertEqual((await self.status(other_conv)).status_code, 404)
+        self.assertEqual((await self.client.get(f"/conversations/{conv_id}/status?attempt_id=x")).status_code, 422)
+        self.assertEqual((await self.client.get("/conversations/x/status")).status_code, 422)
+        self.assertEqual((await self.client.delete(f"/conversations/{conv_id}")).status_code, 200)
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM ask_attempts"), 0)
+        self.assertEqual((await self.status(conv_id)).status_code, 404)
+
+    async def test_tracked_requests_keep_the_query_validation_checks(self):
+        missing, submission = str(uuid.uuid4()), uuid.uuid4()
+        for path in ("/query", "/query/stream"):
+            unknown = await self.client.post(path, json=self.body(missing, submission))
+            self.assertEqual(unknown.status_code, 404, unknown.text)
+            malformed = await self.client.post(path, json=self.body(await self.conversation(), "x"))
+            self.assertEqual(malformed.status_code, 422, malformed.text)
+            stateless = await self.client.post(path, json={"question": "Synthetic question", "submission_id": str(submission)})
+            self.assertEqual(stateless.status_code, 422, stateless.text)
+        self.assertEqual(self.engine.calls, 0)
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages"), 0)
+
+    async def test_history_saved_before_this_change_opens_and_schema_is_idempotent(self):
+        conv_id = await self.conversation()
+        async with self.pool.acquire() as conn:
+            await conn.execute("DROP TABLE ask_attempts")
+            await conn.execute("INSERT INTO conversation_messages (conversation_id, role, content) VALUES ($1, 'user', 'Old question'),"
+                               " ($1, 'assistant', 'Old answer')", uuid.UUID(conv_id))
+            await conn.execute(conversations.INIT_SQL)
+            await conn.execute(conversations.INIT_SQL)
+        history = await self.client.get(f"/conversations/{conv_id}")
+        self.assertEqual(sorted(m["content"] for m in history.json()["messages"]), ["Old answer", "Old question"])
+        self.assertEqual((await self.status(conv_id)).status_code, 404)
+        self.engine.release.set()
+        self.assertEqual((await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))).status_code, 200)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "succeeded")
+
+
+if __name__ == "__main__":
+    unittest.main()

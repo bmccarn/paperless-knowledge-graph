@@ -223,6 +223,7 @@ After changing models, test extraction on one small and one large document befor
 | `/graph/initial?limit=300` | GET | Initial graph for the explorer |
 | `/conversations` | GET, POST | Lists or creates saved conversations |
 | `/conversations/{conv_id}` | GET, PATCH, DELETE | Reads, renames or deletes a conversation |
+| `/conversations/{conv_id}/status` | GET | Reads the conversation's latest Ask attempt, or one attempt with `?attempt_id=`; starts no model calls |
 | `/generate-title` | POST | Generates a short conversation title from a message |
 
 `GET /graph/node/{uuid}?summary=1` returns `focus`, `links`, `documents`,
@@ -247,6 +248,19 @@ distinct linked Document nodes. The rule only reads the graph.
 Search rows, summary focus and neighbor rows, and path searches use the same
 owner choice. Only the chosen node has `is_owner=true`. Paths exclude the owner
 unless `include_owner=1` or the owner is a requested endpoint.
+
+`/query` and `/query/stream` also accept an optional `submission_id` (a UUID,
+only with `conversation_id`). It makes the request a tracked Ask attempt: the
+question and a running attempt are saved before the query starts, and the
+answer and success are saved together. The status endpoint returns the attempt
+ID, question message, submitted mode, resolved model, start time, latest status
+message (`Starting` before the first one), elapsed milliseconds, state
+(`running`, `succeeded` or `failed`), and the assistant message ID after
+success. A rejected submission returns 409 with a `reason`:
+`already_submitted` (same ID and inputs, with the attempt ID and state),
+`submission_id_reused` (same ID, different inputs or conversation) or
+`attempt_active` (another attempt is running in the conversation, with its ID).
+Requests without `submission_id` behave as before.
 
 `/query` and `/query/stream` accept a `mode`:
 

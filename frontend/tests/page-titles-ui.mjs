@@ -225,6 +225,17 @@ test("an unsaved report typed before Back keeps its page", { timeout: 30000 }, a
   assert.deepEqual(await recovery(page), { replaces: 1, sameDocument: true });
 });
 
+test("a changed log level does not hold a stale Logs page", { timeout: 30000 }, async t => {
+  const page = await newPage(t);
+  await page.goto(`${base}/debug`);
+  await expectTitle(page, "Logs");
+  await watchRecovery(page);
+  await page.getByRole("combobox", { name: "Minimum log level", exact: true }).selectOption("ERROR");
+  await strand(page, "/hubs");
+  await expectTitle(page, "Hubs");
+  assert.deepEqual(await recovery(page), { replaces: 1, sameDocument: true });
+});
+
 test("text typed after Back or Forward keeps the page it was typed on", { timeout: 30000 }, async t => {
   const page = await newPage(t);
   await page.goto(`${base}/documents/101`);

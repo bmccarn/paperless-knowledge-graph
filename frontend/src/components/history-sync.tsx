@@ -18,7 +18,7 @@ export function HistorySync() {
   const rendered = `${usePathname()}?${useSearchParams()}`;
   const renderedRef = useRef(rendered);
   // Fields typed into on the page shown; a new page starts empty.
-  const edited = useRef(new Set<EventTarget>());
+  const edited = useRef(new Set<HTMLInputElement | HTMLTextAreaElement>());
   useEffect(() => {
     renderedRef.current = rendered;
     edited.current.clear();
@@ -26,8 +26,12 @@ export function HistorySync() {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const onInput = (event: Event) => { if (event.target) edited.current.add(event.target); };
-    const unsaved = () => [...edited.current].some(field => field instanceof Element && field.isConnected && "value" in field && field.value);
+    // Only text fields hold drafts; a select or checkbox always has a value.
+    const onInput = (event: Event) => {
+      const field = event.target;
+      if (field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement && (field.type === "text" || field.type === "search"))) edited.current.add(field);
+    };
+    const unsaved = () => [...edited.current].some(field => field.isConnected && field.value);
     const onPopState = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {

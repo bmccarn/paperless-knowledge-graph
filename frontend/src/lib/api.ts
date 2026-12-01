@@ -112,7 +112,7 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
   throw new Error("Timed out waiting for task to finish");
 }
 
-export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict") {
+export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void) {
   const response = await fetch(`${API_URL}/query/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -122,6 +122,7 @@ export async function* postQueryStream(question: string, conversationId?: string
   if (!response.ok) {
     throw new Error(`Stream error: ${response.status} ${response.statusText}`);
   }
+  onAccepted?.();
 
   const reader = response.body?.getReader();
   if (!reader) throw new Error("No response body reader");

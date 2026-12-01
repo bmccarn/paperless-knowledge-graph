@@ -1086,10 +1086,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({'archive': body['name'], 'relationships': len(ARCHIVE['data'][1])})
             if route == '/_fixture/attempt':
                 # Moves a held attempt to a new step, or finishes it with finish='succeed' or 'fail'.
+                # A failure's optional message is the live stream error; the saved status keeps QUERY_FAILED.
                 attempt = ATTEMPTS[body['attempt_id']] if body.get('attempt_id') else list(ATTEMPTS.values())[-1]
                 attempt['step'] = body.get('step', attempt['step'])
                 if body.get('finish'):
                     attempt['outcome'] = body['finish']
+                    attempt['message'] = body.get('message', QUERY_FAILED)
                     attempt['release'].set()
                 return self.reply(attempt_status(attempt))
             if route == '/_fixture/saved-answers':
@@ -1219,7 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
                         emit({'type': 'status', 'message': sent})
                 if attempt['outcome'] == 'fail':
                     finish('failed')
-                    emit({'type': 'error', 'message': QUERY_FAILED})
+                    emit({'type': 'error', 'message': attempt['message']})
                     return
             if 'interrupt' in question.lower() or 'stream-error' in question.lower():
                 # Deliberately emulate an old/provisional producer so clients

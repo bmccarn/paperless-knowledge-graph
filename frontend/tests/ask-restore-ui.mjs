@@ -289,12 +289,15 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   await composer.press("Enter");
   await status.getByText(STEP).waitFor();
   await page.goto(`${base}/documents`);
-  await control(context, { finish: "fail" });
+  // The safe-error example from issue #76: the live stream error names a model route failure.
+  await control(context, { finish: "fail", message: "model route unavailable" });
   await page.goto(`${base}/query`);
-  await page.getByText(FAILED).waitFor();
+  const failedTurn = page.getByRole("article", { name: "Answer" }).nth(1);
+  await failedTurn.getByText(FAILED, { exact: true }).waitFor();
   const turns = await page.locator("h2.question, article[aria-label=Answer]").evaluateAll(nodes => nodes.map(node => node.tagName === "H2" ? node.textContent : node.textContent.includes("The answer failed") ? "failed" : "answer"));
   assert.deepEqual(turns, ["What premium does the January statement list?", "answer", "Failing question hold", "failed"]);
   assert.equal(await page.getByText(/Connection lost/).count(), 0, "A failure is not shown as a lost connection (issue #76)");
+  assert.equal(await page.getByText("model route unavailable").count(), 0, "Live stream error details stay with issue #76");
 
   // A transport error shows Reconnecting, then status reads resume and the answer arrives with its citations.
   await composer.fill("Away success hold");

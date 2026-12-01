@@ -327,6 +327,31 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
         self.assertEqual(retry.status_code, 200, retry.text)
 
+    async def test_failed_step_write_keeps_the_answer(self):
+        self.engine.release.set()
+        conv_id = await self.conversation()
+        with patch.object(conversations, "set_attempt_step", AsyncMock(side_effect=RuntimeError("Synthetic step failure"))), \
+                self.assertLogs("app.main", "ERROR"):
+            response = await self.client.post("/query/stream", json=self.body(conv_id, uuid.uuid4()))
+        self.assertIn('"type": "complete"', response.text)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "succeeded")
+
+    async def test_cancelled_attempts_fail_instead_of_blocking_the_conversation(self):
+        for path in ("/query", "/query/stream"):
+            conv_id = await self.conversation()
+            self.engine.started.clear()
+            request = asyncio.create_task(self.client.post(path, json=self.body(conv_id, uuid.uuid4())))
+            await asyncio.wait_for(self.engine.started.wait(), 2)
+            workers = list(main._background_workers)
+            for task in workers or [request]:  # shutdown cancels the stream worker; a dropped request cancels /query
+                task.cancel()
+            await asyncio.gather(request, *workers, return_exceptions=True)
+            self.assertEqual((await self.status(conv_id)).json()["state"], "failed", path)
+            self.engine.release.set()
+            retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
+            self.assertEqual(retry.status_code, 200, retry.text)
+            self.engine.release.clear()
+
     async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):
         self.engine.release.set()
         conv_id, other_conv, submission = await self.conversation(), await self.conversation(), uuid.uuid4()

@@ -1107,6 +1107,10 @@ async def query(req: QueryRequest):
             await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
 
         return result
+    except asyncio.CancelledError:
+        # A running row left behind would block every later tracked Ask in this conversation.
+        await _fail_attempt(attempt_id)
+        raise
     except Exception:
         logger.exception("Query failed")
         await _fail_attempt(attempt_id)
@@ -1143,7 +1147,10 @@ async def query_stream(req: QueryRequest):
 
             async for event in query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode):
                 if event.get("type") == "status" and attempt_id:
-                    await conversations.set_attempt_step(attempt_id, event.get("message", ""))
+                    try:
+                        await conversations.set_attempt_step(attempt_id, event.get("message", ""))
+                    except Exception:  # Progress is best-effort; it must not discard the answer.
+                        logger.exception("Could not record the Ask attempt step")
                 if event.get("type") == "answer_chunk":
                     full_answer_chunks.append(event.get("content", ""))
                 if event.get("type") == "answer_replace":
@@ -1173,6 +1180,9 @@ async def query_stream(req: QueryRequest):
                         await conversations.add_message(conv_id, "assistant", full_answer, **fields)
 
                 await queue.put(event)
+        except asyncio.CancelledError:
+            await _fail_attempt(attempt_id)
+            raise
         except Exception:
             logger.exception("Streaming query failed")
             await _fail_attempt(attempt_id)

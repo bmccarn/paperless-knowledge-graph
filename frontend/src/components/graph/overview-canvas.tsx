@@ -33,7 +33,7 @@ const HAIRLINE = 0.999;
 const FADED = 0.2;
 /** The camera of the last map, for Back: the graph point at the canvas's top-left corner and the zoom. */
 const CAMERA_KEY = "overview-camera";
-type SavedCamera = { key: string; left: number; top: number; k: number };
+export type SavedCamera = { key: string; left: number; top: number; k: number };
 /** A history step back or forward since the last map: only then does a new map take the saved camera instead of the fit. */
 let popped = false;
 if (typeof window !== "undefined") window.addEventListener("popstate", () => { popped = true; });
@@ -66,13 +66,15 @@ interface Props {
   members: Map<number, number> | null;
   /** Names the saved camera: the query string and the response version. */
   cameraKey: string;
+  /** The page's camera from the last time this canvas left it; a canvas with the same camera key starts there. */
+  held: { current: SavedCamera | null };
 }
 
 /** The zoom buttons, plus a move to one group or entity for the inspector and the list. */
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, density, members }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, held, density, members }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -81,6 +83,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
   const [hovered, setHovered] = useState<number | null>(null);
   /** The visible canvas in graph units, from the frame being drawn; nodes outside it are skipped. */
   const view = useRef({ x0: 0, y0: 0, x1: 0, y1: 0 });
+  /** This frame's graph-to-device transform, for drawing entity bitmaps on whole device pixels. */
+  const device = useRef({ a: 1, e: 0, f: 0 });
   /** Group name boxes in screen pixels from the last frame, for clicks on a name. */
   const nameBoxes = useRef<{ group: number; box: Box }[]>([]);
   const fitted = useRef(false);
@@ -92,10 +96,12 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     key.current = cameraKey;
     if (camera.current) camera.current.key = cameraKey;
   }, [cameraKey]);
-  // The camera outlives the map for Back; it is written when the map goes, since a pan never changes the URL.
+  // The camera outlives the map for Back and for an empty state that hides the map; it is written when the map goes,
+  // since a pan never changes the URL.
   useEffect(() => () => {
+    held.current = camera.current;
     try { if (camera.current) sessionStorage.setItem(CAMERA_KEY, JSON.stringify(camera.current)); } catch { /* the fit view is the fallback */ }
-  }, []);
+  }, [held]);
 
   useEffect(() => {
     let active = true;
@@ -170,14 +176,14 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (!graph) return;
       fitted.current = true;
       let saved: SavedCamera | null = null;
-      try { saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null") : null; } catch { saved = null; }
+      try { saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null") : held.current; } catch { saved = null; }
       popped = false;
       if (saved?.key !== key.current) return fitView(0);
       graph.zoom(saved.k, 0);
       graph.centerAt(saved.left + size.width / 2 / saved.k, saved.top + size.height / 2 / saved.k, 0);
     });
     return () => cancelAnimationFrame(frame);
-  }, [Component, paint, size, fitView]);
+  }, [Component, paint, size, fitView, held]);
 
   useEffect(() => {
     const duration = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 300);
@@ -233,6 +239,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     }
     const { a, d, e, f } = ctx.getTransform();
     view.current = { x0: -e / a, y0: -f / d, x1: (ctx.canvas.width - e) / a, y1: (ctx.canvas.height - f) / d };
+    device.current = { a, e, f };
     const { x0, y0, x1, y1 } = view.current;
     const inView = (x: number, y: number, margin: number) => x > x0 - margin && x < x1 + margin && y > y0 - margin && y < y1 + margin;
     const at = (node: number) => [map.positions[node * 2], map.positions[node * 2 + 1]];
@@ -356,10 +363,35 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) ring(selectedNode);
   }, [paint, map, data, documents, bridges, related, relatedMentions, density, selectedGroup, selectedNode, selectedMention]);
 
+  // Detail zoom draws each entity at a fixed screen size, so a plain entity is one bitmap per look, made once per theme:
+  // thousands of vector shapes with their rims held zoom below 30 redraws a second with the mentions layer on.
+  const sprites = useRef<{ colors: Colors | null; looks: Map<string, HTMLCanvasElement> }>({ colors: null, looks: new Map() });
   const paintNode = useCallback((node: NodeObject<Dot>, ctx: CanvasRenderingContext2D, k: number) => {
     const { x0, y0, x1, y1 } = view.current;
     if (!paint || node.x === undefined || node.y === undefined || node.x < x0 - 30 / k || node.x > x1 + 30 / k || node.y < y0 - 30 / k || node.y > y1 + 30 / k) return;
     const entity = map.nodes[node.at];
+    if (node.at !== selectedNode && node.at !== hovered) {
+      const { a, e, f } = device.current, ratio = devicePixelRatio, r = nodeRadius(entity.documents), ringed = entity.links > 100;
+      const key = `${entity.label}|${r}|${ringed}|${ratio}`;
+      if (sprites.current.colors !== paint.colors) sprites.current = { colors: paint.colors, looks: new Map() };
+      let sprite = sprites.current.looks.get(key);
+      if (!sprite) {
+        const half = Math.ceil(shapeExtent(entity.label, r) + 6);
+        sprite = document.createElement("canvas");
+        sprite.width = sprite.height = Math.ceil(2 * half * ratio);
+        const draw = sprite.getContext("2d")!;
+        draw.scale(ratio, ratio);
+        draw.translate(half, half);
+        paintShape(draw, entity.label, r, paint.colors, { selected: false, faded: false, hovered: false, keyboard: false, ringed });
+        sprites.current.looks.set(key, sprite);
+      }
+      if (sprite) {
+        // Whole device pixels keep the bitmap sharp; the shape moves by under half a pixel.
+        const size = sprite.width;
+        ctx.drawImage(sprite, (Math.round(a * node.x + e - size / 2) - e) / a, (Math.round(a * node.y + f - size / 2) - f) / a, size / a, size / a);
+        return;
+      }
+    }
     ctx.save();
     ctx.translate(node.x, node.y);
     ctx.scale(1 / k, 1 / k);

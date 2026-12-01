@@ -207,6 +207,26 @@ try {
   await p.getByRole('button', { name: 'Document mentions', exact: true }).click();
   await p.getByRole('img', { name: /^Map of the archive:/ }).waitFor();
   await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
+  // A pan and a zoom there survive hiding and showing the layer, though the map leaves for the empty state between.
+  await settle();
+  await p.getByRole('button', { name: 'Zoom in' }).click();
+  await p.getByRole('button', { name: 'Zoom in' }).click();
+  await settle();
+  const box = await p.getByRole('img', { name: /^Map of the archive:/ }).boundingBox();
+  await p.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(box.x + box.width / 2 + 120, box.y + box.height / 2 + 60, { steps: 6 });
+  await p.mouse.up();
+  await settle();
+  const moved = await camera();
+  await toggle.click();
+  await p.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
+  await toggle.click();
+  await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
+  await settle();
+  const back = await camera();
+  assert.ok(Math.abs(back[0] - moved[0]) < 1e-9 && Math.abs(back[1] - moved[1]) <= 0.5 && Math.abs(back[2] - moved[2]) <= 0.5,
+    `the camera returns to ${moved.join(', ')}, not ${back.join(', ')}`);
 
   // 6. Separate counts, and the owner filter applies to both layers; the other filters are labeled as relationship filters.
   requests.length = 0;

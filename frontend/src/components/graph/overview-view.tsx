@@ -25,7 +25,7 @@ import { LinkInspector, LinkRow, useReturnFocus } from "./entity-inspector";
 import { filterChips, GraphFilterChips, GraphFiltersSheet } from "./graph-filters";
 import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
-import type { OverviewCamera } from "./overview-canvas";
+import type { OverviewCamera, SavedCamera } from "./overview-canvas";
 import { Toggle } from "./path-view";
 import { EntityRelationships, MENTION_PAGES, OmittedPanel, PairPanel, RELATIONSHIP_PAGES, useMatches } from "./overview-relationships";
 import { HeaderViewSwitcher } from "./view-switcher";
@@ -546,6 +546,8 @@ export function OverviewPage() {
   const list = listChoice ?? phone;
   const [detail, setDetail] = useState(false);
   const camera = useRef<OverviewCamera | null>(null);
+  // Filters that hide every relationship replace the map; hiding and showing Document mentions there returns to this camera.
+  const held = useRef<SavedCamera | null>(null);
   const onReady = useCallback((value: OverviewCamera | null) => { camera.current = value; }, []);
 
   const navigate = useCallback((change: Parameters<typeof graphNavigation>[1]) => {
@@ -781,7 +783,7 @@ export function OverviewPage() {
             {list
               ? <GroupTable map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} />
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
-                  selectedPair={selectedPair} selectedMention={selectedMention >= 0 ? selectedMention : null} onSelectMention={selectMention} cameraKey={`${params.toString()}|${response.version}`}
+                  selectedPair={selectedPair} selectedMention={selectedMention >= 0 ? selectedMention : null} onSelectMention={selectMention} cameraKey={`${params.toString()}|${response.version}`} held={held}
                   onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onSelectPair={(a, b) => selectPair(map.nodes[a].id, map.nodes[b].id)} onReady={onReady}
                   detail={detail} onDetail={setDetail} density={density} members={matches.complete ? account?.members ?? null : null} />}
             {/* One row that wraps on a narrow canvas; the gaps between the controls still reach the map. */}

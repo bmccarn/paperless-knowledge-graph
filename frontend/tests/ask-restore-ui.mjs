@@ -325,6 +325,38 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   assert.equal(counts.titles, titles, "An arriving reader starts no title generation");
 });
 
+test("Retry of a tracked failure reuses its turn and keeps a matching unsent draft through acceptance and reload", async t => {
+  const { context, counts } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready, status } = await askPage(context);
+  const QUESTION = "Retry draft hold";
+  await page.goto(`${base}/query`);
+  await ready();
+  await composer.fill(QUESTION);
+  await composer.press("Enter");
+  await status.getByText(STEP).waitFor();
+  await control(context, { finish: "fail" });
+  const retry = page.getByRole("article", { name: "Answer" }).getByRole("button", { name: "Retry" });
+  await retry.waitFor();
+  await ready();
+  // An independent draft with the same text as the saved question: Retry runs the saved question, not this draft.
+  await composer.fill(QUESTION);
+  await retry.click();
+  await status.getByText(STEP).waitFor();
+  await page.reload();
+  await status.getByText(STEP).waitFor();
+  await control(context, { finish: "succeed" });
+  await page.getByRole("article", { name: "Answer" }).getByRole("list").first().waitFor();
+  await ready();
+  assert.equal(await composer.inputValue(), QUESTION, "Acceptance and restore keep the independent draft");
+  assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1, "Retry adds no turn");
+  assert.equal(counts.payloads[1].retry_of, counts.payloads[0].submission_id);
+  await page.reload();
+  await ready();
+  assert.equal(await composer.inputValue(), QUESTION);
+  assert.equal(counts.streams, 2);
+});
+
 test("a slow conversation cannot overwrite the next one, and missing or legacy conversations open cleanly", async t => {
   const { context } = await counted(t);
   await context.request.post(`${base}/api/_fixture/reset`);

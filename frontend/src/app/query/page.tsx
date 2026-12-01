@@ -583,7 +583,8 @@ function QueryContent() {
       const submitted = convId;
       const accepted = () => {
         // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
-        if (text.trim() !== q) return;
+        // A tracked Retry runs its saved question, so the composer holds an independent draft even if the text matches.
+        if (retry || text.trim() !== q) return;
         writeDraft(submitted, "", text);
         if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
       };
@@ -663,7 +664,7 @@ function QueryContent() {
           const status = await followAttempt(convId, attemptId, isCurrent, attemptId !== submissionId);
           if (status === undefined) return;
           if (status) {
-            if (status.attempt_id === submissionId) { settlePending(convId, submissionId); accepted(convId, q); }
+            if (status.attempt_id === submissionId) { settlePending(convId, submissionId); if (!retry) accepted(convId, q); }
             await showOutcome(convId, newMessages, status, isCurrent);
             if (isCurrent()) { clearStream(); loadConversations(); }
             return;
@@ -752,7 +753,7 @@ function QueryContent() {
         ownStatus = own;
         if (own) {
           settlePending(conv.id, mine.id);
-          accepted(conv.id, mine.question);
+          if (!mine.retryOf) accepted(conv.id, mine.question);
           // Its outcome shows now, even if a newer attempt runs after it.
           history = await showOutcome(conv.id, history, own, isCurrent);
           if (!history) return;

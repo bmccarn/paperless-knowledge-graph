@@ -96,7 +96,7 @@ test("a question lost with its API process shows Interrupted to every reader, an
   assert.deepEqual([api.state, api.mode, api.question.content], ["interrupted", "strict", QUESTION]);
   const interrupted = async page => {
     const outcome = page.getByRole("alert").filter({ hasText: "Interrupted" });
-    await outcome.getByText("The server stopped before it answered.", { exact: false }).waitFor();
+    await outcome.getByText("The query stopped before an answer was saved.", { exact: false }).waitFor();
     assert.equal(await outcome.getByText(`Asked in Strict mode with ${api.model}`, { exact: true }).count(), 1);
     assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1);
     return outcome.getByRole("button", { name: "Retry" });
@@ -119,6 +119,10 @@ test("a question lost with its API process shows Interrupted to every reader, an
   assert.equal(await firstRetry.count(), 1);
   // Never accepted, so the composer keeps it to send again; a recovered transcript shows only saved turns.
   assert.equal(await composer.inputValue(), LATER);
+  // Unsent drafts: the first reader's equals the retried question, the second reader's differs. Retry keeps both.
+  await composer.fill(QUESTION);
+  const UNRELATED = "An unrelated unsent draft";
+  await second.page.getByRole("textbox", { name: "Ask a question", exact: true }).fill(UNRELATED);
 
   // The first reader retries by keyboard; the second, still shown Interrupted, retries the same attempt and follows the
   // first one's (tests/test_ask_attempts.py races two retries exactly). One new attempt with a fresh timer.
@@ -138,6 +142,8 @@ test("a question lost with its API process shows Interrupted to every reader, an
     assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1);
     assert.equal(await page.getByText("Interrupted", { exact: true }).count(), 0);
   }
+  assert.equal(await composer.inputValue(), QUESTION);
+  assert.equal(await second.page.getByRole("textbox", { name: "Ask a question", exact: true }).inputValue(), UNRELATED);
   // The answer sits on the retried question's turn, above this tab's later unsent question.
   const turns = await order(first.page);
   assert.deepEqual([turns[0], turns[2], turns[3]], [QUESTION, LATER, "failed"]);

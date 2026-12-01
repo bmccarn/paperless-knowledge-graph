@@ -126,7 +126,7 @@ function reasonFor(state: AnswerState, m: AnswerMessage): string {
 /** State, reason, evidence level and the prose to show (null when the state shows no answer text). */
 export function answerView(m: AnswerMessage): { state: AnswerState; reason: string; level?: EvidenceLevel; prose: string | null } {
   if (m.failed && m.interrupted) {
-    return { state: "interrupted", reason: "The server stopped before it answered. Your question was not answered.", prose: null };
+    return { state: "interrupted", reason: "The query stopped before an answer was saved. Your question was not answered.", prose: null };
   }
   const { state, reason } = answerState(m.failed ? null : m);
   const sent = m.evidence?.level;

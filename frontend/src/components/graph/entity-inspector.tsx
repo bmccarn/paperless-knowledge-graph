@@ -54,7 +54,7 @@ function Shell({ label, onClose, children }: { label: string; onClose?: () => vo
 }
 
 /** One link of the focus: the other entity, its kind and the relationship, and its documents. */
-function LinkRow({ link, onSelectLink, onFocusRow }: { link: SummaryLink } & RowEvents) {
+export function LinkRow({ link, onSelectLink, onFocusRow }: { link: SummaryLink } & RowEvents) {
   const name = entityName(link.neighbor);
   return (
     <li>

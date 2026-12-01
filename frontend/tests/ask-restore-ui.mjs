@@ -299,12 +299,17 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   assert.equal(await page.getByText(/Connection lost/).count(), 0, "A failure is not shown as a lost connection (issue #76)");
   assert.equal(await page.getByText("model route unavailable").count(), 0, "Live stream error details stay with issue #76");
   assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 1, "The latest tracked failure offers Retry");
+  await ready();
+  await composer.fill("What premium does the January statement list?");
+  await composer.press("Enter");
+  await page.getByRole("article", { name: "Answer" }).nth(2).waitFor();
+  assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 0, "A newer answer supersedes the failed attempt's Retry");
+  await ready();
 
   // A transport error shows Reconnecting, then status reads resume and the answer arrives with its citations.
   await composer.fill("Away success hold");
   await composer.press("Enter");
   await status.getByText(STEP).waitFor();
-  assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 0, "A newer question supersedes the failed attempt's Retry");
   await page.goto(`${base}/documents`);
   await page.route("**/api/conversations/*/status*", route => route.fulfill({ status: 502, json: { detail: "Backend request failed" } }));
   await page.goto(`${base}/query`);
@@ -312,11 +317,11 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   await page.unroute("**/api/conversations/*/status*");
   await status.getByText(STEP).waitFor();
   await control(context, { finish: "succeed" });
-  const answer = page.getByRole("article", { name: "Answer" }).nth(1);
+  const answer = page.getByRole("article", { name: "Answer" }).last();
   await page.getByRole("heading", { name: "Away success hold", exact: true }).waitFor();
   await answer.getByRole("list").first().waitFor();
   await ready();
-  assert.equal(counts.streams, 3, "Reconnecting never sends the question again");
+  assert.equal(counts.streams, 4, "Reconnecting never sends the question again");
   assert.equal(counts.titles, titles, "An arriving reader starts no title generation");
 });
 

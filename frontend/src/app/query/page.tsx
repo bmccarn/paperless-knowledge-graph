@@ -931,8 +931,9 @@ function QueryContent() {
                       {msg.attempt && <p className="label-12 [overflow-wrap:anywhere]">
                         Asked in {modeName(msg.attempt.mode)} mode with {models.find(m => m.id === msg.attempt?.model)?.name ?? msg.attempt.model}
                       </p>}
-                      {/* A tracked attempt can be retried only while it is the latest; a later turn means a newer attempt. */}
-                      {question && (!msg.attempt || i === messages.length - 1) && <Button size="sm" onClick={() => msg.attempt
+                      {/* A tracked attempt can be retried only while it is the latest: a later answer or tracked outcome means a newer attempt. */}
+                      {question && (!msg.attempt || !messages.slice(i + 1).some(m => m.role === "assistant" && (!m.failed || m.attempt)))
+                        && <Button size="sm" onClick={() => msg.attempt
                         ? handleSubmit(question, msg.attempt.mode as QueryMode, msg.attempt) : handleSubmit(question)} disabled={loading}>Retry</Button>}
                     </AlertDescription>
                   </Alert>

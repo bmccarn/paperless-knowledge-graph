@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { ChevronDown, ChevronRight, FileText, MessageSquareText, Minus, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -38,6 +38,29 @@ interface RowEvents {
   onSelectLink: (key: string) => void;
   /** Keyboard focus on a row marks its neighbor on the canvas. */
   onFocusRow: (id: string | null) => void;
+}
+
+/**
+ * When the inspector closes and focus falls to the page, focus goes back to the control that opened it, if that control
+ * is still on the page. The control is the last element focused before the inspector opened; a tap on a canvas has none.
+ */
+export function useReturnFocus(open: boolean) {
+  const last = useRef<Element | null>(null);
+  const trigger = useRef<Element | null>(null);
+  useEffect(() => {
+    const track = (event: FocusEvent) => { last.current = event.target as Element; };
+    document.addEventListener("focusin", track);
+    return () => document.removeEventListener("focusin", track);
+  }, []);
+  useEffect(() => {
+    if (open) {
+      trigger.current ??= last.current;
+      return;
+    }
+    const target = trigger.current;
+    trigger.current = null;
+    if (target instanceof HTMLElement && target.isConnected && (!document.activeElement || document.activeElement === document.body)) target.focus();
+  }, [open]);
 }
 
 function Shell({ label, onClose, children }: { label: string; onClose?: () => void; children: ReactNode }) {

@@ -48,6 +48,16 @@ const pageScroll = page => page.getByRole("heading", { level: 1 }).evaluate(elem
   return element ? { top: element.scrollTop, room: element.scrollHeight - element.clientHeight } : null;
 });
 
+const health = page => page.getByRole("complementary", { name: "App navigation" }).getByRole("status");
+const navigate = (page, label) => page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true }).click();
+/** Wait until the page has made `count` status requests, then confirm no extra one follows. */
+async function settle(page, requests, count) {
+  const deadline = Date.now() + 5000;
+  while (requests.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(requests.length, count);
+}
+
 for (const error of ["paperless down", ""]) test(`degraded first load shows ${error || "fallback"} and retry recovers`, async t => {
   const { page, healthy } = await fixturePage(t);
   let response = { status: "degraded", error };
@@ -82,22 +92,14 @@ for (const failure of ["degraded", "http", "network"]) test(`${failure} poll war
   if (failure === "degraded") assert.match(await warning.innerText(), /paperless down/);
   if (failure === "http") assert.match(await warning.innerText(), /503 status unavailable/);
   assert.equal(await summary.isVisible(), true);
+  await health(page).getByText("Backend down", { exact: true }).waitFor();
   if (artifacts) await page.screenshot({ path: `${artifacts}/${failure}-poll.png`, fullPage: true });
   fail = false;
   await page.clock.fastForward(10000);
   await warning.waitFor({ state: "hidden" });
+  await health(page).getByText("Backend up", { exact: true }).waitFor();
   assert.equal(await summary.isVisible(), true);
 });
-
-const health = page => page.getByRole("complementary", { name: "App navigation" }).getByRole("status");
-const navigate = (page, label) => page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true }).click();
-/** Wait until the page has made `count` status requests, then confirm no extra one follows. */
-async function settle(page, requests, count) {
-  const deadline = Date.now() + 5000;
-  while (requests.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
-  await new Promise(resolve => setTimeout(resolve, 500));
-  assert.equal(requests.length, count);
-}
 
 test("Status entry and coinciding polls share one status request with the sidebar (#250)", async t => {
   const { page, healthy } = await fixturePage(t);
@@ -141,6 +143,19 @@ test("a slow sidebar response cannot overwrite the newer health the Status page 
   await page.clock.runFor(10000);
   await settle(page, requests, 2);
   await answer(1);
+  await page.getByText(summaryText, { exact: false }).waitFor();
+  await health(page).getByText("Backend up", { exact: true }).waitFor();
+});
+
+test("a hung status request is abandoned after 10 seconds, so later polls still run (#250)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const requests = [];
+  await page.route("**/api/status", route => { requests.push(route); if (requests.length > 1) return route.fulfill({ json: healthy }); });
+  await page.goto(base);
+  await settle(page, requests, 1);
+  // The deadline releases the hung request before the 10-second poll, which starts a new one.
+  await page.clock.runFor(10000);
+  await settle(page, requests, 2);
   await page.getByText(summaryText, { exact: false }).waitFor();
   await health(page).getByText("Backend up", { exact: true }).waitFor();
 });

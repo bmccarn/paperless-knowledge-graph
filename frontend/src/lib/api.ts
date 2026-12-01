@@ -40,9 +40,10 @@ const statusListeners = new Set<(healthy: boolean) => void>();
 /** Callers join the request in flight, so the Status page and the sidebar share one, and its results arrive in order. */
 export function getStatus(): Promise<StatusResponse> {
   if (!statusRequest) {
-    const request: Promise<StatusResponse> = apiFetch("/status");
+    // The deadline matches the page's poll interval, so a hung request cannot hold back later polls.
+    const request: Promise<StatusResponse> = apiFetch("/status", { signal: AbortSignal.timeout(10000) });
     statusRequest = request;
-    request.then((s) => s.status === "healthy", () => false).then((healthy) => {
+    request.then((s) => s?.status === "healthy", () => false).then((healthy) => {
       statusRequest = null;
       statusListeners.forEach((listener) => listener(healthy));
     });

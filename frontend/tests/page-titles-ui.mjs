@@ -127,10 +127,11 @@ async function historyWalk(page, openMissing, rapid = false) {
   await arrive("Page not found");
   const loads = documentLoads(page);
   for (const entry of visited.slice(0, -1).reverse()) await (rapid ? rapidStep(page, () => page.goBack(), visited) : traverse(page, () => page.goBack(), entry, loads));
-  const forward = [];
+  const forward = [page.url()];
   for (const entry of visited.slice(1)) forward.push(await (rapid ? rapidStep(page, () => page.goForward(), visited) : traverse(page, () => page.goForward(), entry, loads)));
-  // A lost step may skip an entry, but Forward must still get past Hubs and Logs into Graph.
-  if (rapid) assert.ok(forward.some(url => new URL(url).pathname === "/graph"), `Forward never reached Graph: ${forward.join(" ")}`);
+  // A lost step may skip an entry, but one Forward step must still move the address from outside Graph into Graph.
+  if (rapid) assert.ok(forward.some((url, step) => step > 0 && new URL(url).pathname === "/graph" && new URL(forward[step - 1]).pathname !== "/graph"),
+    `Forward never moved into Graph: ${forward.join(" ")}`);
 }
 
 test("in-app navigation, Back and Forward update the title", { timeout: 90000 }, async t => {
@@ -205,6 +206,25 @@ test("a stale page catches up with its address once, without a reload", { timeou
   assert.deepEqual(await recovery(page), { replaces: 2, sameDocument: true });
 });
 
+test("an unsaved report typed before Back keeps its page", { timeout: 30000 }, async t => {
+  const page = await newPage(t);
+  await page.goto(`${base}/documents/101`);
+  await expectTitle(page, "January premium statement · Document 101");
+  await watchRecovery(page);
+  const note = page.getByRole("textbox", { name: "Extraction review report", exact: true });
+  await note.fill("Synthetic note typed before Back");
+  await strand(page, "/hubs");
+  await page.waitForTimeout(2500);
+  assert.equal(await note.inputValue(), "Synthetic note typed before Back");
+  assert.equal(await page.title(), `January premium statement · Document 101${suffix}`);
+  assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });
+  // Once the field is empty again, the next step catches up.
+  await note.fill("");
+  await strand(page, "/debug");
+  await expectTitle(page, "Logs");
+  assert.deepEqual(await recovery(page), { replaces: 1, sameDocument: true });
+});
+
 test("text typed after Back or Forward keeps the page it was typed on", { timeout: 30000 }, async t => {
   const page = await newPage(t);
   await page.goto(`${base}/documents/101`);
@@ -219,7 +239,7 @@ test("text typed after Back or Forward keeps the page it was typed on", { timeou
   assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });
 });
 
-test("an unsent Ask draft survives the catch-up", { timeout: 30000 }, async t => {
+test("an unsent Ask draft keeps the Ask page", { timeout: 30000 }, async t => {
   const page = await newPage(t);
   await page.goto(`${base}/query`);
   await expectTitle(page, "Ask");
@@ -227,11 +247,16 @@ test("an unsent Ask draft survives the catch-up", { timeout: 30000 }, async t =>
   const composer = page.getByRole("textbox", { name: "Ask a question", exact: true });
   await composer.fill("Synthetic unsent question");
   await strand(page, "/hubs");
+  await page.waitForTimeout(2500);
+  assert.equal(await page.title(), `Ask${suffix}`);
+  assert.equal(await composer.inputValue(), "Synthetic unsent question");
+  assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });
+  // The draft is kept per tab, so it also comes back after the reader leaves Ask and returns.
+  await page.getByRole("navigation", { name: "Main", exact: true }).getByRole("link", { name: "Hubs", exact: true }).click();
   await expectTitle(page, "Hubs");
   await page.getByRole("navigation", { name: "Main", exact: true }).getByRole("link", { name: "Ask", exact: true }).click();
   await expectTitle(page, "Ask");
   assert.equal(await composer.inputValue(), "Synthetic unsent question");
-  assert.deepEqual(await recovery(page), { replaces: 1, sameDocument: true });
 });
 
 test("ordinary, slow and superseded navigation need no catch-up", { timeout: 60000 }, async t => {
@@ -254,11 +279,13 @@ test("ordinary, slow and superseded navigation need no catch-up", { timeout: 600
     if (route.request().headers().rsc) { held++; await new Promise(resolve => setTimeout(resolve, 2000)); }
     await route.continue().catch(() => {});
   });
-  await nav.getByRole("link", { name: "Logs", exact: true }).click();
+  // The gallery has no sidebar link, so nothing prefetched it and its page data is held.
+  await page.evaluate(() => { window.next.router.push("/gallery"); });
+  while (!held) await page.waitForTimeout(20);
   await page.goBack();
   await expectTitle(page, "Ask");
   await page.waitForTimeout(3500);
-  assert.ok(held > 0, "the Logs navigation was held");
+  assert.ok(held > 0, "the gallery navigation was held");
   assert.equal(await page.title(), `Ask${suffix}`);
   assert.equal(new URL(page.url()).pathname, "/query");
   assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });

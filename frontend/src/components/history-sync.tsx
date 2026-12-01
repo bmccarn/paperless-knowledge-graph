@@ -10,32 +10,37 @@ const SETTLE_MS = 1000;
  * Next 16.4.6 can leave the previous page on screen after Back or Forward in a document that the
  * browser re-created for an older history entry: the address changes, the page does not.
  * When the rendered route still differs from the address after SETTLE_MS, this navigates the app
- * to the address. It never reloads the page, and it gives up if the reader typed since the step.
+ * to the address. It never reloads the page, and it keeps the page while a field typed into on it
+ * still holds text, so unsaved text stays on screen.
  */
 export function HistorySync() {
   const router = useRouter();
   const rendered = `${usePathname()}?${useSearchParams()}`;
   const renderedRef = useRef(rendered);
-  useEffect(() => { renderedRef.current = rendered; }, [rendered]);
+  // Fields typed into on the page shown; a new page starts empty.
+  const edited = useRef(new Set<EventTarget>());
+  useEffect(() => {
+    renderedRef.current = rendered;
+    edited.current.clear();
+  }, [rendered]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let typed = false;
-    const onType = () => { typed = true; };
+    const onInput = (event: Event) => { if (event.target) edited.current.add(event.target); };
+    const unsaved = () => [...edited.current].some(field => field instanceof Element && field.isConnected && "value" in field && field.value);
     const onPopState = () => {
       clearTimeout(timer);
-      typed = false;
       timer = setTimeout(() => {
         const address = `${location.pathname}?${new URLSearchParams(location.search)}`;
-        if (!typed && address !== renderedRef.current) router.replace(location.pathname + location.search + location.hash, { scroll: false });
+        if (address !== renderedRef.current && !unsaved()) router.replace(location.pathname + location.search + location.hash, { scroll: false });
       }, SETTLE_MS);
     };
     addEventListener("popstate", onPopState);
-    addEventListener("input", onType, true);
+    addEventListener("input", onInput, true);
     return () => {
       clearTimeout(timer);
       removeEventListener("popstate", onPopState);
-      removeEventListener("input", onType, true);
+      removeEventListener("input", onInput, true);
     };
   }, [router]);
   return null;

@@ -1,4 +1,4 @@
-import { BadgeCheck, CircleDashed, CircleMinus, Clock, Contrast, Lock, RefreshCw, TriangleAlert, type LucideIcon } from "lucide-react";
+import { BadgeCheck, CircleDashed, CircleMinus, CirclePause, Clock, Contrast, Lock, RefreshCw, TriangleAlert, type LucideIcon } from "lucide-react";
 import type { AnswerState, ClaimResult, EvidenceLevel as Level } from "@/lib/answer-state";
 import { cn } from "@/lib/utils";
 
@@ -11,6 +11,7 @@ export const STATUSES: Record<AnswerState | ClaimResult, { word: string; icon: L
   not_checked: { word: "Not checked", icon: CircleDashed, color: "var(--withheld)", line: "var(--partial-line)" },
   retry: { word: "Retry needed", icon: RefreshCw, color: "var(--partial)", line: "var(--partial-line)" },
   failed: { word: "Failed", icon: TriangleAlert, color: "var(--error)", line: "var(--error-line)" },
+  interrupted: { word: "Interrupted", icon: CirclePause, color: "var(--partial)", line: "var(--partial-line)" },
   supported: { word: "Supported", icon: BadgeCheck, color: "var(--verified)", line: "var(--verified-line)" },
   unsupported: { word: "Unsupported", icon: Lock, color: "var(--withheld)", line: "var(--withheld-line)" },
   conflicting: { word: "Conflicting", icon: TriangleAlert, color: "var(--error)", line: "var(--error-line)" },

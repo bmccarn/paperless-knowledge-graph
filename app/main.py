@@ -555,6 +555,8 @@ class QueryRequest(BaseModel):
     mode: str = "strict"
     # Optional and additive: a client-chosen ID makes this Ask a tracked attempt.
     submission_id: Optional[uuid.UUID] = None
+    # A tracked retry of this failed or interrupted attempt: it runs that attempt's saved question, mode and model.
+    retry_of: Optional[uuid.UUID] = None
 
 
 class TaskResponse(BaseModel):
@@ -1057,21 +1059,26 @@ async def _existing_conversation_id(req: QueryRequest) -> Optional[str]:
 async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> tuple[Optional[str], Optional[list]]:
     """Save a tracked submission's question and running attempt before any model call.
 
-    Returns the attempt ID and the history read at admission, or (None, None) for an untracked request."""
+    Returns the attempt ID and the history read at admission, or (None, None) for an untracked request.
+    A retry sets the request's question, mode and model to the saved ones."""
     if req.submission_id is None:
+        if req.retry_of is not None:
+            raise HTTPException(status_code=422, detail="retry_of requires submission_id")
         return None, None
     if conv_id is None:
         raise HTTPException(status_code=422, detail="submission_id requires conversation_id")
     admission = asyncio.ensure_future(conversations.start_attempt(
-        conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model))
+        conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model, req.retry_of))
     try:
-        history = await asyncio.shield(admission)
+        admitted = await asyncio.shield(admission)
     except conversations.AttemptConflict as exc:
         raise HTTPException(status_code=409, detail=exc.detail)
     except asyncio.CancelledError:
         await _finish_despite_cancel(_fail_if_admitted(admission, str(req.submission_id)))
         raise
-    return str(req.submission_id), history
+    if req.retry_of is not None:
+        req.question, req.mode, req.model = admitted["question"], admitted["mode"], admitted["model"]
+    return str(req.submission_id), admitted["history"]
 
 
 async def _fail_if_admitted(admission: asyncio.Future, attempt_id: str) -> None:
@@ -1080,7 +1087,7 @@ async def _fail_if_admitted(admission: asyncio.Future, attempt_id: str) -> None:
         await admission
     except Exception:
         return  # A conflict or a failed admission inserted no attempt for this request.
-    await _fail_attempt(attempt_id)
+    await _fail_attempt(attempt_id, interrupted=True)
 
 
 async def _finish_despite_cancel(cleanup) -> None:
@@ -1093,11 +1100,15 @@ async def _finish_despite_cancel(cleanup) -> None:
             pass
 
 
-async def _fail_attempt(attempt_id: Optional[str]) -> None:
+async def _fail_attempt(attempt_id: Optional[str], interrupted: bool = False) -> None:
+    """A cancelled worker (shutdown, or a dropped /query request) is interrupted; anything else failed."""
     if attempt_id is None:
         return
     try:
-        await conversations.fail_attempt(attempt_id, QUERY_FAILED)
+        if interrupted:
+            await conversations.fail_attempt(attempt_id, None, "interrupted")
+        else:
+            await conversations.fail_attempt(attempt_id, QUERY_FAILED)
     except Exception:
         logger.exception("Could not record the failed Ask attempt")
 
@@ -1134,7 +1145,7 @@ async def query(req: QueryRequest):
         return result
     except asyncio.CancelledError:
         # A running row left behind would block every later tracked Ask in this conversation.
-        await _finish_despite_cancel(_fail_attempt(attempt_id))
+        await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
         raise
     except Exception:
         logger.exception("Query failed")
@@ -1206,7 +1217,7 @@ async def query_stream(req: QueryRequest):
 
                 await queue.put(event)
         except asyncio.CancelledError:
-            await _finish_despite_cancel(_fail_attempt(attempt_id))
+            await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
             raise
         except Exception:
             logger.exception("Streaming query failed")

@@ -255,11 +255,28 @@ question and a running attempt are saved before the query starts, and the
 answer and success are saved together. The status endpoint returns the attempt
 ID, question message, submitted mode, resolved model, start time, latest status
 message (`Starting` before the first one), elapsed milliseconds, state
-(`running`, `succeeded` or `failed`), and the assistant message ID after
-success. A rejected submission returns 409 with a `reason`:
+(`running`, `succeeded`, `failed` or `interrupted`), and the assistant message ID after
+success. `interrupted` means the API process lost the worker before it saved an
+outcome: each boot records its own ID on its attempts, and startup interrupts the
+running attempts of earlier boots. Shutdown records the interruption itself when
+the database is available. A worker that ends during a database outage leaves
+its outcome to the next status read, which keeps an answer that was already
+committed. A restarted API never runs a query again by itself.
+
+Add `retry_of` (the ID of the conversation's latest attempt, after it failed or
+was interrupted) to a tracked request to run that attempt's saved question, mode
+and model again as a new attempt. The retry saves no new user turn, and the
+query's history ends before that question. The request's own question, mode and
+model are ignored. An answer that an older attempt delivers late is rolled back.
+
+A rejected submission returns 409 with a `reason`:
 `already_submitted` (same ID and inputs, with the attempt ID and state),
-`submission_id_reused` (same ID, different inputs or conversation) or
-`attempt_active` (another attempt is running in the conversation, with its ID).
+`submission_id_reused` (same ID, different inputs or conversation),
+`attempt_active` (another attempt is running in the conversation, with its ID) or
+`not_retryable` (`retry_of` is not the latest attempt, or that attempt did not
+fail or get interrupted, with the latest attempt's ID and state). A second reader
+who retries the same attempt gets `attempt_active` or `not_retryable` with the
+first reader's new attempt.
 Requests without `submission_id` behave as before.
 
 `/query` and `/query/stream` accept a `mode`:

@@ -119,11 +119,12 @@ export class AttemptConflict extends Error {
   }
 }
 
-export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void, submissionId?: string) {
+/** With `retryOf`, the server runs that failed or interrupted attempt's saved question, mode and model again. */
+export async function* postQueryStream(question: string, conversationId?: string, model?: string, mode = "strict", onAccepted?: () => void, submissionId?: string, retryOf?: string) {
   const response = await fetch(`${API_URL}/query/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, conversation_id: conversationId, model, mode, submission_id: submissionId }),
+    body: JSON.stringify({ question, conversation_id: conversationId, model, mode, submission_id: submissionId, retry_of: retryOf }),
   });
 
   if (response.status === 409) {
@@ -185,7 +186,7 @@ export async function getConversation(id: string) {
 
 export interface AttemptStatus {
   attempt_id: string;
-  state: "running" | "succeeded" | "failed";
+  state: "running" | "succeeded" | "failed" | "interrupted";
   step: string;
   mode: string;
   model: string;

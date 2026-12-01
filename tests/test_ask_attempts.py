@@ -38,6 +38,7 @@ class GatedEngine:
         self.behavior = "complete"
         self.hold_before_status = False
         self.histories = []
+        self.inputs = []  # the question, history, model and mode of each stream call
 
     async def _run(self):
         self.calls += 1
@@ -59,8 +60,10 @@ class GatedEngine:
         self.histories.append(kwargs.get("conversation_history"))
         return await self._run()
 
-    async def query_stream(self, *_args, **kwargs):
+    async def query_stream(self, *args, **kwargs):
         self.histories.append(kwargs.get("conversation_history"))
+        self.inputs.append({"question": args[0], "history": kwargs.get("conversation_history"),
+                            "model": kwargs.get("model_override"), "mode": kwargs.get("mode")})
         if self.hold_before_status:
             self.before_first_status.set()
             await self.release.wait()
@@ -336,7 +339,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"type": "complete"', response.text)
         self.assertEqual((await self.status(conv_id)).json()["state"], "succeeded")
 
-    async def test_cancelled_attempts_fail_instead_of_blocking_the_conversation(self):
+    async def test_cancelled_attempts_are_interrupted_instead_of_blocking_the_conversation(self):
         for path in ("/query", "/query/stream"):
             conv_id = await self.conversation()
             self.engine.started.clear()
@@ -349,7 +352,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
                 await self.cancel_twice((workers or [request])[0], entered)
                 gate.set()
                 await asyncio.gather(request, *workers, return_exceptions=True)
-            self.assertEqual((await self.status(conv_id)).json()["state"], "failed", path)
+            self.assertEqual((await self.status(conv_id)).json()["state"], "interrupted", path)
             self.engine.release.set()
             retry = await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))
             self.assertEqual(retry.status_code, 200, retry.text)
@@ -370,10 +373,10 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             return await original(*args)
         return patch.object(conversations, "fail_attempt", gated)
 
-    async def assert_failed_and_reusable(self, conv_id, submission, label):
+    async def assert_interrupted_and_reusable(self, conv_id, submission, label):
         db = await self.other_connection()
         row = await db.fetchrow("SELECT state, error FROM ask_attempts WHERE id = $1", submission)
-        self.assertEqual((row["state"], row["error"]), ("failed", main.QUERY_FAILED), label)
+        self.assertEqual((row["state"], row["error"]), ("interrupted", None), label)
         roles = await db.fetch("SELECT role FROM conversation_messages WHERE conversation_id = $1", uuid.UUID(conv_id))
         self.assertEqual([r["role"] for r in roles], ["user"], label)
         self.assertEqual(self.engine.calls, 0, label)
@@ -383,7 +386,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.engine.release.clear()
         self.engine.calls = 0
 
-    async def test_cancel_after_admission_commits_fails_the_attempt(self):
+    async def test_cancel_after_admission_commits_interrupts_the_attempt(self):
         original = conversations.start_attempt
         for path in ("/query", "/query/stream"):
             conv_id, submission = await self.conversation(), uuid.uuid4()
@@ -408,7 +411,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
                 released.set()
                 await asyncio.gather(request, return_exceptions=True)
             self.assertTrue(request.cancelled(), path)
-            await self.assert_failed_and_reusable(conv_id, submission, path)
+            await self.assert_interrupted_and_reusable(conv_id, submission, path)
 
     async def test_cancelled_duplicate_admission_leaves_the_owner_running(self):
         conv_id, submission = await self.conversation(), uuid.uuid4()
@@ -434,7 +437,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.status(conv_id, submission)).json()["state"], "succeeded")
         self.assertEqual(self.engine.calls, 1)
 
-    async def test_stream_worker_cancelled_before_its_first_step_fails_the_attempt(self):
+    async def test_stream_worker_cancelled_before_its_first_step_interrupts_the_attempt(self):
         conv_id, submission = await self.conversation(), uuid.uuid4()
         # Call the endpoint directly: its worker exists, and nothing has yielded to the loop since.
         await main.query_stream(main.QueryRequest(**self.body(conv_id, submission)))
@@ -446,7 +449,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             await self.cancel_twice(workers[0], entered)
             gate.set()
             await asyncio.gather(*workers, return_exceptions=True)
-        await self.assert_failed_and_reusable(conv_id, submission, "stream worker")
+        await self.assert_interrupted_and_reusable(conv_id, submission, "stream worker")
 
     async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):
         self.engine.release.set()
@@ -473,6 +476,213 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.calls, 0)
         db = await self.other_connection()
         self.assertEqual(await db.fetchval("SELECT COUNT(*) FROM conversation_messages"), 0)
+
+    def replace_process(self):
+        """Act as the replacement API process: a new boot ID and no live workers. The old workers keep the old boot's
+        writes, which the fence must reject."""
+        for active in (patch.object(conversations, "OWNER", uuid.uuid4()), patch.object(conversations, "_live", set())):
+            active.start()
+            self.addCleanup(active.stop)
+        return conversations.reconcile_prior_boots()
+
+    async def held_stream(self, conv_id, submission, **overrides):
+        self.engine.started.clear()
+        request = asyncio.create_task(self.client.post("/query/stream", json=self.body(conv_id, submission, **overrides)))
+        await asyncio.wait_for(self.engine.started.wait(), 2)
+        return request
+
+    async def messages(self, conv_id):
+        return (await self.client.get(f"/conversations/{conv_id}")).json()["messages"]
+
+    async def test_replacement_process_interrupts_the_held_attempt_and_rejects_its_late_answer(self):
+        # An answered conversation and one saved before tracked attempts.
+        self.engine.release.set()
+        answered = await self.conversation()
+        self.assertEqual((await self.client.post("/query", json=self.body(answered, uuid.uuid4()))).status_code, 200)
+        legacy = await self.conversation()
+        await conversations.add_message(legacy, "user", "Old question")
+        self.engine.release.clear()
+
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        request = await self.held_stream(conv_id, submission, mode="quick", model="synthetic-chosen-model")
+        self.assertEqual((await self.status(conv_id)).json()["state"], "running")
+        self.assertEqual(await self.replace_process(), 1)
+        calls = self.engine.calls
+
+        for _ in range(3):  # refresh, a second reader, a restored connection
+            status = (await self.status(conv_id)).json()
+            self.assertEqual((status["attempt_id"], status["state"], status["error"]), (str(submission), "interrupted", None))
+            self.assertEqual((status["mode"], status["model"]), ("quick", "synthetic-chosen-model"))
+            self.assertEqual(status["question"]["content"], "Synthetic question")
+        self.assertEqual([(m["role"], m["content"]) for m in await self.messages(conv_id)], [("user", "Synthetic question")])
+        self.assertEqual(self.engine.calls, calls)
+
+        # The old worker finishes after the replacement: its answer must not be saved.
+        with self.assertLogs("app.main", "ERROR"):
+            self.engine.release.set()
+            response = await asyncio.wait_for(request, 2)
+        self.assertNotIn('"type": "complete"', response.text)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "interrupted")
+        self.assertEqual([m["role"] for m in await self.messages(conv_id)], ["user"])
+
+        # Finished and legacy conversations are never reclassified.
+        done = (await self.status(answered)).json()
+        self.assertEqual(done["state"], "succeeded")
+        self.assertEqual([m["id"] for m in await self.messages(answered) if m["role"] == "assistant"],
+                         [done["assistant_message_id"]])
+        self.assertEqual((await self.status(legacy)).status_code, 404)
+        self.assertEqual(await conversations.reconcile_prior_boots(), 0)
+
+    async def test_retry_runs_the_saved_question_once_and_two_readers_start_one_attempt(self):
+        self.engine.release.set()
+        conv_id = await self.conversation()
+        self.assertEqual((await self.client.post("/query", json=self.body(conv_id, uuid.uuid4(), question="Earlier question"))).status_code, 200)
+        self.engine.release.clear()
+        old = uuid.uuid4()
+        request = await self.held_stream(conv_id, old, mode="quick", model="synthetic-chosen-model")
+        workers = list(main._background_workers)
+        workers[0].cancel()  # graceful shutdown cancels the worker
+        await asyncio.gather(request, *workers, return_exceptions=True)
+        interrupted = (await self.status(conv_id)).json()
+        self.assertEqual(interrupted["state"], "interrupted")
+        calls = self.engine.calls
+
+        # Two readers press Retry at once; the request settings are ignored in favour of the saved ones.
+        self.engine.started.clear()
+        ids = [uuid.uuid4(), uuid.uuid4()]
+        retries = [asyncio.create_task(self.client.post("/query/stream", json=self.body(
+            conv_id, i, retry_of=str(old), question="Edited text", mode="deep"))) for i in ids]
+        await asyncio.wait_for(self.engine.started.wait(), 2)
+        rejected = next(iter((await asyncio.wait(retries, return_when=asyncio.FIRST_COMPLETED))[0])).result()
+        self.assertEqual(rejected.status_code, 409)
+        running = (await self.status(conv_id)).json()
+        self.assertEqual(rejected.json()["detail"], {"reason": "attempt_active", "attempt_id": running["attempt_id"]})
+        self.assertIn(uuid.UUID(running["attempt_id"]), ids)
+        self.assertEqual((running["state"], running["mode"], running["model"]), ("running", "quick", "synthetic-chosen-model"))
+        self.assertEqual(running["question"], interrupted["question"])
+        self.assertGreater(running["started_at"], interrupted["started_at"])
+        self.assertLess(running["elapsed_ms"], interrupted["elapsed_ms"] + 1000)
+
+        self.engine.release.set()
+        results = [await task for task in retries]
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409])
+        self.assertEqual(self.engine.calls, calls + 1)
+        sent = self.engine.inputs[-1]
+        self.assertEqual((sent["question"], sent["mode"], sent["model"]), ("Synthetic question", "quick", "synthetic-chosen-model"))
+        self.assertEqual([m["content"] for m in sent["history"]], ["Earlier question", final_payload()["answer"]])
+        done = (await self.status(conv_id)).json()
+        self.assertEqual(done["state"], "succeeded")
+        self.assertEqual([(m["role"], m["content"]) for m in await self.messages(conv_id)][2:],
+                         [("user", "Synthetic question"), ("assistant", final_payload()["answer"])])
+
+        # The old attempt and the succeeded retry cannot run again.
+        for target in (old, uuid.UUID(done["attempt_id"])):
+            again = await self.client.post("/query/stream", json=self.body(conv_id, uuid.uuid4(), retry_of=str(target)))
+            self.assertEqual(again.json()["detail"], {"reason": "not_retryable", "attempt_id": done["attempt_id"],
+                                                      "state": "succeeded"})
+        unknown = await self.client.post("/query", json=self.body(await self.conversation(), uuid.uuid4(), retry_of=str(old)))
+        self.assertEqual(unknown.json()["detail"], {"reason": "not_retryable", "attempt_id": None, "state": None})
+        stateless = await self.client.post("/query", json=self.body(conv_id, retry_of=str(old)))
+        self.assertEqual(stateless.status_code, 422)
+        self.assertEqual(self.engine.calls, calls + 1)
+
+        # "Ask again in Deep mode" is a new submission: it saves a new user turn.
+        self.assertEqual((await self.client.post("/query", json=self.body(conv_id, uuid.uuid4(), mode="deep"))).status_code, 200)
+        self.assertEqual([m["role"] for m in await self.messages(conv_id)].count("user"), 3)
+
+    async def test_retry_of_a_tracked_failure_reuses_its_turn(self):
+        self.engine.release.set()
+        self.engine.behavior = "error"
+        conv_id, failed = await self.conversation(), uuid.uuid4()
+        with self.assertLogs("app.main", "ERROR"):
+            await self.client.post("/query/stream", json=self.body(conv_id, failed))
+        self.engine.behavior = "complete"
+        retry = await self.client.post("/query/stream", json=self.body(conv_id, uuid.uuid4(), retry_of=str(failed)))
+        self.assertIn('"type": "complete"', retry.text)
+        self.assertEqual(self.engine.inputs[-1]["history"], [])
+        self.assertEqual([m["role"] for m in await self.messages(conv_id)], ["user", "assistant"])
+
+    async def test_worker_that_ends_during_a_database_outage_settles_when_storage_returns(self):
+        class Outage:
+            def acquire(self):
+                raise ConnectionRefusedError("Synthetic database outage")
+
+        # The answer cannot be saved, nor the failure: the next read after recovery saves the failure.
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        request = await self.held_stream(conv_id, submission)
+        with patch.object(conversations, "_pool", Outage()), self.assertLogs("app.main", "ERROR"):
+            self.engine.release.set()
+            await asyncio.wait_for(request, 2)
+            for worker in list(main._background_workers):
+                await asyncio.wait_for(worker, 2)
+        db = await self.other_connection()
+        self.assertEqual(await db.fetchval("SELECT state FROM ask_attempts WHERE id = $1", submission), "running")
+        status = (await self.status(conv_id)).json()
+        self.assertEqual((status["state"], status["error"]), ("failed", main.QUERY_FAILED))
+        self.assertEqual([m["role"] for m in await self.messages(conv_id)], ["user"])
+
+        # The answer commits but its acknowledgement is lost, then the failure write meets the outage.
+        self.engine.release.clear()
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        request = await self.held_stream(conv_id, submission)
+        original, pool = conversations.complete_attempt, self.pool
+
+        async def committed_then_lost(*args, **kwargs):
+            await original(*args, **kwargs)
+            conversations._pool = Outage()
+            raise ConnectionResetError("Synthetic lost commit acknowledgement")
+
+        with patch.object(conversations, "complete_attempt", committed_then_lost), self.assertLogs("app.main", "ERROR"):
+            self.engine.release.set()
+            await asyncio.wait_for(request, 2)
+            for worker in list(main._background_workers):
+                await asyncio.wait_for(worker, 2)
+        conversations._pool = pool
+        status = (await self.status(conv_id)).json()
+        self.assertEqual(status["state"], "succeeded")
+        self.assertEqual([m["id"] for m in await self.messages(conv_id) if m["role"] == "assistant"],
+                         [status["assistant_message_id"]])
+
+    async def test_connection_release_failure_after_admission_does_not_leave_the_attempt_running(self):
+        conv_id, submission = await self.conversation(), uuid.uuid4()
+        real = self.pool
+
+        class ReleaseFails:
+            def acquire(self):
+                context = real.acquire()
+
+                class Acquired:
+                    async def __aenter__(self):
+                        return await context.__aenter__()
+
+                    async def __aexit__(self, *exc):
+                        await context.__aexit__(*exc)
+                        raise ConnectionResetError("Synthetic failure releasing the connection")
+                return Acquired()
+
+        start = conversations.start_attempt
+
+        async def admit_then_fail_release(*args):
+            with patch.object(conversations, "_pool", ReleaseFails()):
+                return await start(*args)
+
+        with patch.object(conversations, "start_attempt", admit_then_fail_release), self.assertRaises(ConnectionResetError):
+            await self.client.post("/query/stream", json=self.body(conv_id, submission))
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual((await self.status(conv_id)).json()["state"], "interrupted")
+
+    async def test_startup_upgrades_the_table_and_interrupts_running_rows_of_earlier_boots(self):
+        conv_id = await self.conversation()
+        message = await conversations.add_message(conv_id, "user", "Question from before the upgrade")
+        async with self.pool.acquire() as conn:
+            await conn.execute("ALTER TABLE ask_attempts DROP COLUMN owner")
+            await conn.execute("""INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model)
+                                  VALUES ($1, $2, $3, 'd', 'strict', 'm')""",
+                               uuid.uuid4(), uuid.UUID(conv_id), uuid.UUID(message["id"]))
+        with patch.object(conversations.asyncpg, "create_pool", AsyncMock(return_value=self.pool)):
+            await conversations.init()
+        status = (await self.status(conv_id)).json()
+        self.assertEqual((status["state"], status["question"]["content"]), ("interrupted", "Question from before the upgrade"))
 
     async def test_history_saved_before_this_change_opens_and_schema_is_idempotent(self):
         conv_id = await self.conversation()

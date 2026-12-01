@@ -1167,14 +1167,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self, body):
         question, conv_id, submission = body.get('question', ''), body.get('conversation_id'), body.get('submission_id')
-        attempt = None
+        attempt = target = None
+        retry_of = submission and body.get('retry_of')
         with LOCK:
             conv = CONVERSATIONS.get(conv_id)
             if submission:
                 if not conv:
                     return self.reply({'detail': 'Conversation not found'}, 404)
                 # The same rules as conversations.start_attempt.
-                digest = [conv_id, question, body.get('mode', 'strict'), body.get('model')]
+                digest = [conv_id, 'retry', retry_of] if retry_of else [conv_id, question, body.get('mode', 'strict'), body.get('model')]
                 if submission in ATTEMPTS:
                     known = ATTEMPTS[submission]
                     if known['digest'] == digest:
@@ -1183,7 +1184,16 @@ class Handler(BaseHTTPRequestHandler):
                 active = next((row for row in ATTEMPTS.values() if row['conversation_id'] == conv_id and row['state'] == 'running'), None)
                 if active:
                     return self.reply({'detail': {'reason': 'attempt_active', 'attempt_id': active['attempt_id']}}, 409)
-            if conv:
+                if retry_of:
+                    # A retry reruns the latest failed or interrupted attempt's saved turn and settings.
+                    latest = ([row for row in ATTEMPTS.values() if row['conversation_id'] == conv_id] or [None])[-1]
+                    if not latest or latest['attempt_id'] != retry_of or latest['state'] not in ('failed', 'interrupted'):
+                        return self.reply({'detail': {'reason': 'not_retryable', 'attempt_id': latest and latest['attempt_id'],
+                                                      'state': latest and latest['state']}}, 409)
+                    target = latest
+                    question, message_id = target['question'], target['message_id']
+                    body = {**body, 'mode': target['mode'], 'model': target['model']}
+            if conv and not target:
                 message_id = add_message(conv, {'role': 'user', 'content': question, 'timestamp': int(datetime.fromisoformat(NOW).timestamp() * 1000)})
             if submission:
                 attempt = ATTEMPTS[submission] = {

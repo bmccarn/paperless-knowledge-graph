@@ -185,7 +185,7 @@ export function GraphSearch({ className }: { className?: string }) {
               choose(options[active]);
             }
           }} />
-        <Kbd aria-hidden className="hidden md:inline-flex">/</Kbd>
+        <Kbd aria-hidden className="hidden lg:inline-flex">/</Kbd>
       </label>
       {open && (
         <div id="graph-results" role={options.length ? "listbox" : undefined}

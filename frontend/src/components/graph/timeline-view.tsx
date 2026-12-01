@@ -59,7 +59,7 @@ export function TimelineView({ summary, unfilteredTotal, filters, phone, selecti
   }).join("; ");
 
   const legend = (
-    <div aria-label="Timeline legend" className={cn("flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-t border-border px-4 py-3 label-12 text-fg-muted", phone && "max-h-28 overflow-y-auto")}>
+    <div role="group" aria-label="Timeline legend" className={cn("flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-t border-border px-4 py-3 label-12 text-fg-muted", phone && "max-h-28 overflow-y-auto")}>
         <span className="flex items-center gap-2"><span className="size-2 rounded-full bg-fg-muted" />Stated document</span>
         <span className="flex items-center gap-2"><span className="size-2 rounded-full border-2 border-fg-muted" />Inferred document</span>
         <span className="flex items-center gap-2"><span className="w-6 border-t-2 border-graph-edge" />Supported link</span>

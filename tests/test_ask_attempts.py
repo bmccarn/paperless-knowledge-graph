@@ -355,14 +355,10 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(retry.status_code, 200, retry.text)
             self.engine.release.clear()
 
-    async def cancel_twice(self, task, cleanup_started=None):
+    async def cancel_twice(self, task, cleanup_started):
         """Cancel, wait until the cancellation handler's cleanup is under way, then cancel again."""
         task.cancel()
-        if cleanup_started is None:
-            for _ in range(3):
-                await asyncio.sleep(0)
-        else:
-            await asyncio.wait_for(cleanup_started.wait(), 2)
+        await asyncio.wait_for(cleanup_started.wait(), 2)
         task.cancel()
 
     def gate_fail_attempt(self, entered, gate):
@@ -391,7 +387,7 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         original = conversations.start_attempt
         for path in ("/query", "/query/stream"):
             conv_id, submission = await self.conversation(), uuid.uuid4()
-            committed, released = asyncio.Event(), asyncio.Event()
+            committed, released, cleanup_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
             async def slow_release(*args):
                 history = await original(*args)
@@ -399,10 +395,16 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
                 await released.wait()  # the connection release after COMMIT
                 return history
 
-            with patch.object(conversations, "start_attempt", slow_release):
+            async def fail_if_admitted(*args):
+                cleanup_started.set()
+                return await original_cleanup(*args)
+
+            original_cleanup = main._fail_if_admitted
+            with patch.object(conversations, "start_attempt", slow_release), \
+                    patch.object(main, "_fail_if_admitted", fail_if_admitted):
                 request = asyncio.create_task(self.client.post(path, json=self.body(conv_id, submission)))
                 await asyncio.wait_for(committed.wait(), 2)
-                await self.cancel_twice(request)  # the second cancel lands while cleanup awaits the admission
+                await self.cancel_twice(request, cleanup_started)  # the second cancel lands while cleanup awaits the admission
                 released.set()
                 await asyncio.gather(request, return_exceptions=True)
             self.assertTrue(request.cancelled(), path)

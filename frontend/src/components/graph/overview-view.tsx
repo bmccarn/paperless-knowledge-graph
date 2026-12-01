@@ -28,7 +28,7 @@ import { GraphLegend } from "./graph-legend";
 import type { OverviewCamera } from "./overview-canvas";
 import { Toggle } from "./path-view";
 import { EntityRelationships, OmittedPanel, PairPanel, useMatches } from "./overview-relationships";
-import { ViewSheet, ViewSwitcher } from "./view-switcher";
+import { HeaderViewSwitcher } from "./view-switcher";
 
 const OverviewCanvas = dynamic(() => import("./overview-canvas").then(module => module.OverviewCanvas), { ssr: false });
 
@@ -635,10 +635,9 @@ export function OverviewPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      <GraphHeader controls={<><ViewSwitcher {...switcher} />{filterSheet}</>}>
+      <GraphHeader controls={<><HeaderViewSwitcher {...switcher} />{filterSheet}</>}>
         {text && <p role="status" className="mt-1 max-w-3xl text-sm text-muted-foreground max-md:sr-only">{text.text}</p>}
       </GraphHeader>
-      <div className="flex h-14 shrink-0 items-center justify-between border-b px-4 md:hidden"><ViewSheet {...switcher} />{filterSheet}</div>
       <GraphFilterChips filters={filters} onChange={changeFilters} />
       {body}
     </div>

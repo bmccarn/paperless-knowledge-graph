@@ -112,6 +112,8 @@ test("Ask controls expose their labels and one selected mode", async t => {
   const models = (await response.json()).models;
   assert.equal(payload.model, models.find(model => selectedName.startsWith(model.name)).id);
   assert.equal(await page.getByRole("textbox", { name: "Ask a question", exact: true }).evaluate(el => getComputedStyle(el).fontSize), "16px");
+  await page.setViewportSize({ width: 768, height: 900 });
+  assert.ok(await model.evaluate(el => el.getBoundingClientRect().right <= innerWidth), "Model fits the tablet composer");
 });
 
 for (const theme of ["dark", "light"]) test(`${theme} empty Ask fetches only its two visible faces; answers and logs load theirs`, async t => {

@@ -21,7 +21,7 @@ import {
 import { cn, errMsg } from "@/lib/utils";
 import { iconData } from "./canvas-icons";
 import { GraphHeader } from "./graph-landing";
-import { ViewSheet, ViewSwitcher } from "./view-switcher";
+import { HeaderViewSwitcher } from "./view-switcher";
 
 const heading = "mt-6 mb-2 label-13 font-semibold text-fg";
 const nameOf = (node: PathNode | undefined) => (node ? entityName(node) : "");
@@ -474,8 +474,7 @@ export function PathPage() {
     onSwitch: (view: Parameters<typeof graphNavigation>[1]["view"]) => router.push(graphNavigation(new URLSearchParams(params), { view }).href, { scroll: false }) };
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      <GraphHeader controls={<ViewSwitcher {...switcher} />} />
-      <div className="flex h-14 shrink-0 items-center border-b px-4 md:hidden"><ViewSheet {...switcher} /></div>
+      <GraphHeader controls={<HeaderViewSwitcher {...switcher} />} />
       <PathView focus={null} phone={phone} />
     </div>
   );

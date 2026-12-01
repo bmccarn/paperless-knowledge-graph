@@ -43,7 +43,7 @@ export function SourceList({ id, sources, claims = [], sourceDates, active, pape
           const current = active != null && supports.includes(active) || undefined;
           return (
             <li key={i} aria-current={current}
-              className="group grid grid-cols-[28px_1fr] gap-x-2 gap-y-0.5 border-b border-border py-2.5 aria-[current=true]:shadow-[inset_2px_0_0_var(--mark-line)] md:grid-cols-[28px_1fr_auto]">
+              className="group grid grid-cols-[28px_1fr] wrap-anywhere gap-x-2 gap-y-0.5 border-b border-border py-2.5 aria-[current=true]:shadow-[inset_2px_0_0_var(--mark-line)] md:grid-cols-[28px_1fr_auto]">
               <span className="pl-1 pt-px label-13 font-semibold text-fg-muted tabular-nums group-aria-[current=true]:text-fg">{i + 1}</span>
               <button type="button" onClick={() => onOpen(source)} className="doc-title min-h-11 text-left text-fg hover:underline hover:underline-offset-3 md:min-h-0">{title}</button>
               <span className="col-start-2 flex flex-wrap items-center gap-x-3 label-12 text-fg-subtle tabular-nums">

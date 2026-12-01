@@ -59,7 +59,7 @@ export function TimelineView({ summary, unfilteredTotal, filters, phone, selecti
   }).join("; ");
 
   const legend = (
-    <div aria-label="Timeline legend" className={cn("flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-t border-border px-4 py-3 label-12 text-fg-muted", phone && "max-h-28 overflow-y-auto")}>
+    <div role="group" aria-label="Timeline legend" className={cn("flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-t border-border px-4 py-3 label-12 text-fg-muted", phone && "max-h-28 overflow-y-auto")}>
         <span className="flex items-center gap-2"><span className="size-2 rounded-full bg-fg-muted" />Stated document</span>
         <span className="flex items-center gap-2"><span className="size-2 rounded-full border-2 border-fg-muted" />Inferred document</span>
         <span className="flex items-center gap-2"><span className="w-6 border-t-2 border-graph-edge" />Supported link</span>
@@ -74,9 +74,9 @@ export function TimelineView({ summary, unfilteredTotal, filters, phone, selecti
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 md:px-6">
         <p role="status" className="label-13 text-fg-muted">Timeline of {entityName(summary.focus)}: {plural(links.length, "link")}, {plural(documents.length, "document")}.
           {(filters.from || filters.to) && ` ${documents.filter(doc => inRange(documentMonth(doc.date), filters.from, filters.to)).length} documents fall in the date range.`}</p>
-        <div role="group" aria-label="Timeline date range" className="flex items-center gap-2 label-12 text-fg-muted">
-          <label htmlFor="timeline-from">From</label><Input id="timeline-from" type="month" value={filters.from} max={filters.to || undefined} onChange={event => onRange(event.target.value, filters.to)} className="h-11 w-36 text-xs md:h-9 md:text-sm" />
-          <label htmlFor="timeline-to">To</label><Input id="timeline-to" type="month" value={filters.to} min={filters.from || undefined} onChange={event => onRange(filters.from, event.target.value)} className="h-11 w-36 text-xs md:h-9 md:text-sm" />
+        <div role="group" aria-label="Timeline date range" className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center sm:flex sm:w-auto gap-2 label-12 text-fg-muted">
+          <label htmlFor="timeline-from">From</label><Input id="timeline-from" type="month" value={filters.from} max={filters.to || undefined} onChange={event => onRange(event.target.value, filters.to)} className="sm:w-44 md:w-36" />
+          <label htmlFor="timeline-to">To</label><Input id="timeline-to" type="month" value={filters.to} min={filters.from || undefined} onChange={event => onRange(filters.from, event.target.value)} className="sm:w-44 md:w-36" />
         </div>
       </div>
       {!dated.length && <p className="border-b px-4 py-3 copy-14 text-fg-muted">None of the {documents.length} documents has a date.</p>}

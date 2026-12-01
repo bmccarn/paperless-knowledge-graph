@@ -192,6 +192,12 @@ function writeDraft(id: string, text: string, onlyIf?: string) {
   try { sessionStorage.setItem(DRAFTS, JSON.stringify(drafts)); } catch { /* storage unavailable: the text stays on screen */ }
 }
 
+/** The new conversation's composer text: unsent typed text wins over a draft link's text. */
+function newConversationDraft(link = "") {
+  const kept = readDrafts()[""] ?? "";
+  return kept.trim() || !link ? kept : link;
+}
+
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
@@ -283,7 +289,7 @@ function QueryContent() {
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   // The page renders only in the browser (useSearchParams under Suspense), so tab storage is readable on the first render.
-  const [input, setInput] = useState(() => selectedConversation ? "" : initialDraft || readDrafts()[""] || "");
+  const [input, setInput] = useState(() => selectedConversation ? "" : newConversationDraft(initialDraft));
   const [loading, setLoading] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showHistoryDesktop, setShowHistoryDesktop] = useState(true);
@@ -525,8 +531,9 @@ function QueryContent() {
       if (draft) {
         url.searchParams.delete("draft");
         window.history.replaceState(null, "", url);
-        setInput(draft);
-        writeDraft("", draft);
+        const text = newConversationDraft(draft);
+        setInput(text);
+        writeDraft("", text);
         textareaRef.current?.focus();
         return;
       }

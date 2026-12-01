@@ -433,6 +433,50 @@ test("a draft link fills the composer once and a returning draft never sends", a
   assert.deepEqual(sent, [], "A draft link and a returning draft send nothing");
 });
 
+test("a draft link keeps unsent typed text and fills only an empty composer", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  await savedConversations(context, "Draft A");
+  const sent = writes(context);
+  const { page, composer, ready, open } = await draftPage(t, context);
+  const typed = "Typed question\nkept", linked = "What are my current insurance policies?";
+  const followLink = async () => {
+    await page.goto(`${base}/hubs`);
+    await page.getByRole("link", { name: linked, exact: true }).click();
+    await page.waitForURL(url => url.pathname === "/query");
+    await composer.waitFor();
+  };
+  await page.goto(`${base}/query`);
+  await ready();
+  await composer.fill(typed);
+  await open("Draft A");
+  await composer.fill("A draft");
+
+  await followLink();
+  assert.equal(await composer.inputValue(), typed, "The first render keeps the typed text");
+  await ready();
+  await page.waitForFunction(() => !new URL(location.href).searchParams.has("draft"));
+  assert.equal(await composer.inputValue(), typed, "The draft link does not replace typed text");
+  await page.reload();
+  await ready();
+  assert.equal(await composer.inputValue(), typed);
+  await open("Draft A");
+  assert.equal(await composer.inputValue(), "A draft", "The draft link leaves a saved conversation's draft alone");
+
+  await page.getByRole("button", { name: "New conversation", exact: true }).first().click();
+  await followLink();
+  await ready();
+  await page.waitForFunction(() => !new URL(location.href).searchParams.has("draft"));
+  assert.equal(await composer.inputValue(), linked, "An empty composer takes the link text");
+  await page.reload();
+  await ready();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await composer.inputValue(), linked);
+  await open("Draft A");
+  assert.equal(await composer.inputValue(), "A draft");
+  assert.deepEqual(sent, [], "Neither path sends a question or a draft");
+});
+
 test("a slow earlier conversation list cannot hide a conversation created by Send", async t => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   t.after(() => context.close());

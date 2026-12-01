@@ -40,8 +40,8 @@ const statusListeners = new Set<(healthy: boolean) => void>();
 /** Callers join the request in flight, so the Status page and the sidebar share one, and its results arrive in order. */
 export function getStatus(): Promise<StatusResponse> {
   if (!statusRequest) {
-    // The deadline matches the page's poll interval, so a hung request cannot hold back later polls.
-    const request: Promise<StatusResponse> = apiFetch("/status", { signal: AbortSignal.timeout(10000) });
+    // An uncached status reads all of Paperless and can outlast a 10-second poll; 30 seconds only frees a hung request.
+    const request: Promise<StatusResponse> = apiFetch("/status", { signal: AbortSignal.timeout(30000) });
     statusRequest = request;
     request.then((s) => s?.status === "healthy", () => false).then((healthy) => {
       statusRequest = null;

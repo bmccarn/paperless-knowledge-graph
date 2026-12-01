@@ -147,16 +147,24 @@ test("a slow sidebar response cannot overwrite the newer health the Status page 
   await health(page).getByText("Backend up", { exact: true }).waitFor();
 });
 
-test("a hung status request is abandoned after 10 seconds, so later polls still run (#250)", async t => {
+test("a slow status reply still lands, and a hung one is abandoned after 30 seconds (#250)", async t => {
   const { page, healthy } = await fixturePage(t);
   const requests = [];
-  await page.route("**/api/status", route => { requests.push(route); if (requests.length > 1) return route.fulfill({ json: healthy }); });
+  await page.route("**/api/status", route => { requests.push(route); if (requests.length > 2) return route.fulfill({ json: healthy }); });
   await page.goto(base);
   await settle(page, requests, 1);
-  // The deadline releases the hung request before the 10-second poll, which starts a new one.
-  await page.clock.runFor(10000);
-  await settle(page, requests, 2);
+  // The 10-second poll joins the slow first request, which answers at 15 seconds.
+  await page.clock.runFor(15000);
+  await settle(page, requests, 1);
+  await requests[0].fulfill({ json: healthy });
   await page.getByText(summaryText, { exact: false }).waitFor();
+  await health(page).getByText("Backend up", { exact: true }).waitFor();
+  // The 20-second poll hangs. Polls join it until the deadline at 50 seconds; the 60-second poll starts a new request.
+  await page.clock.runFor(5000);
+  await settle(page, requests, 2);
+  await page.clock.runFor(40000);
+  await settle(page, requests, 3);
+  await page.getByRole("alert").filter({ hasText: "Showing the last successful status" }).waitFor({ state: "hidden" });
   await health(page).getByText("Backend up", { exact: true }).waitFor();
 });
 

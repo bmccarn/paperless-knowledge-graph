@@ -102,7 +102,7 @@ function useOverviewMap(filters: GraphFilters) {
   return {
     response, map: current?.map ?? null,
     error: load?.attempt === attempt && load.error ? { step: "load" as const, message: load.error } : current?.error ? { step: "arrange" as const, message: current.error } : null,
-    retry: () => setAttempt(value => value + 1),
+    retry: useCallback(() => setAttempt(value => value + 1), []),
   };
 }
 
@@ -426,6 +426,8 @@ export function OverviewPage() {
   };
   const query = useMemo(() => relationshipParams(filters), [filters]);
   const matches = useMatches(query);
+  // A restart means the archive changed, so the map the matches are counted against loads again too.
+  useEffect(() => { if (matches.restarts) retry(); }, [matches.restarts, retry]);
   const [omittedOpen, setOmittedOpen] = useState(false);
   // A phone opens on the list of groups; Map shows the canvas. Wider screens open on the map.
   const [listChoice, setList] = useState<boolean | null>(null);
@@ -528,6 +530,10 @@ export function OverviewPage() {
     if (!document.activeElement || document.activeElement === document.body) aside.current?.focus();
   }, [state.selection, list]);
 
+  // Omitted opens in place of any selection's inspector.
+  const omittedShown = omittedOpen && !state.selection;
+  const toggleOmitted = () => { if (omittedShown) setOmittedOpen(false); else { setOmittedOpen(true); navigate({ selection: null }); } };
+  const side = inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>;
   let body;
   if (error) body = (
     <Message>
@@ -548,10 +554,17 @@ export function OverviewPage() {
       </p>
     </Message>);
   else if (!text!.drawn && filtering && total) body = (
-    <Message>
-      <p className="copy-14 text-fg-muted">Your filters hide every link on the map.</p>
-      <Button variant="outline" onClick={() => changeFilters(defaultFilters())}>Reset filters</Button>
-    </Message>);
+    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <Message>
+        <p className="copy-14 text-fg-muted">Your filters hide every link on the map.</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <Button variant="outline" onClick={() => changeFilters(defaultFilters())}>Reset filters</Button>
+          {/* Matches whose ends are off the map have no line, so the omitted list is the only place they show. */}
+          {!!counts.omitted && <Button variant="outline" className="tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>Omitted {count(counts.omitted)}</Button>}
+        </div>
+      </Message>
+      {side}
+    </div>);
   else if (!text!.drawn) body = (
     <Message>
       <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
@@ -594,8 +607,7 @@ export function OverviewPage() {
                     onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
                     {matches.error ? "Retry loading matches" : "Show every match"}
                   </Button>
-                  <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedOpen && !state.selection}
-                    onClick={() => { if (omittedOpen && !state.selection) setOmittedOpen(false); else { setOmittedOpen(true); navigate({ selection: null }); } }}>
+                  <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>
                     Omitted {count(counts.omitted)}
                   </Button>
                 </div>
@@ -616,7 +628,7 @@ export function OverviewPage() {
           </section>
           {!list && <OverviewLegend map={map} detail={detail} density={density} />}
         </div>
-        {inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
+        {side}
       </div>);
   }
 

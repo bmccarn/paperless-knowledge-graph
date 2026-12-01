@@ -130,7 +130,8 @@ try {
   const settle = () => p.waitForTimeout(700);
   let version = () => 'archive-1';
   let hook = async () => {};
-  await p.route('**/api/graph/overview', route => route.fulfill({ json: data.overview }));
+  let overviews = 0;
+  await p.route('**/api/graph/overview', route => { overviews++; return route.fulfill({ json: data.overview }); });
   await p.route('**/api/graph/relationships?*', async route => {
     const url = new URL(route.request().url());
     const result = await hook(url, route);
@@ -264,9 +265,11 @@ try {
   let served = 0;
   version = () => (++served >= 3 ? 'archive-2' : 'archive-1');
   await open('&density=full');
+  overviews = 0;
   await p.getByRole('button', { name: 'Show every match' }).click();
   await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
   assert.match(await caption(), /The archive changed while matches loaded, so loading started again\./);
+  assert.equal(overviews, 1, 'the restart loads the map again, so the counts are of the changed archive');
   served = 0;
   version = () => `archive-${++served}`;
   await open('&density=full');
@@ -303,12 +306,20 @@ try {
   assert.ok(shorted);
   assert.match(await caption(), /The archive changed while matches loaded, so loading started again\./);
   hook = async () => {};
+
+  // 7. Filters that hide every line on the map still reach the matches whose ends are off the map.
+  await p.goto(`${base}/graph?view=overview&support=inferred`);
+  await p.getByText('Your filters hide every link on the map.').waitFor();
+  await p.getByRole('button', { name: /^Omitted / }).click();
+  const inferred = data.relationships.filter(item => item.support_state === 'inferred').map(item => item.key);
+  assert.equal(inferred.length, 820);
+  assert.deepEqual(new Set(await omittedKeys()), new Set(inferred), 'every inferred match is in the omitted list');
   await p.unroute('**/api/graph/overview');
   await p.unroute('**/api/graph/relationships?*');
   await context.close();
 } finally { await browser.close(); }
 
-// 7. The desktop gate: 15,000 relationships on distinct pairs from the synthetic service, at 1440 x 900 and scale 1.
+// 8. The desktop gate: 15,000 relationships on distinct pairs from the synthetic service, at 1440 x 900 and scale 1.
 const gpu = process.env.UI_PERF_GPU === '1';
 const perf = await chromium.launch(gpu ? { channel: 'chromium', args: ['--enable-gpu', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl-egl'] } : {});
 const post = (route, body) => fetch(`${base}/api${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });

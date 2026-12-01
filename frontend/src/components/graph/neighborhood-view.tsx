@@ -37,7 +37,7 @@ import { focusSummary, GraphHeader, rememberRecent } from "./graph-landing";
 import { LinkTable } from "./link-table";
 import { TimelineView } from "./timeline-view";
 import { PathView } from "./path-view";
-import { HeaderViewSwitcher, ViewSheet } from "./view-switcher";
+import { HeaderViewSwitcher } from "./view-switcher";
 
 const ForceGraphClient = dynamic(
   () => import("./force-graph-client").then((module) => module.ForceGraphClient),
@@ -309,11 +309,6 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
           </p>
         )}
       </GraphHeader>
-      {VIEWS.length > 1 && (
-        <div className="flex h-14 shrink-0 items-center justify-between border-b px-4 md:hidden"><ViewSheet {...switcher} />
-          {summary && <GraphFiltersSheet summary={rawSummary!} filters={filters} view={view} onChange={changeFilters} />}
-        </div>
-      )}
       <GraphFilterChips filters={filters} onChange={changeFilters} />
       {summary && filtering && !isTable && !isPath && !isTimeline && <p role="status" className="border-b px-4 py-2 label-13 tabular-nums text-fg-muted">
         {drawableLinks(summary).length} of {rawTotal} links match, {drawableLinks(summary).filter(link => link.support_state === "inferred").length} inferred.

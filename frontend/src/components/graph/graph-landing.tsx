@@ -246,19 +246,29 @@ export function GraphSearch({ className }: { className?: string }) {
 
 /** The graph page header: title, entity search, then the view controls on the right. */
 export function GraphHeader({ controls, children }: { controls?: React.ReactNode; children?: React.ReactNode }) {
-  const preview = useSearchParams().get("view") !== "overview";
+  const previewLink = useSearchParams().get("view") !== "overview" && (
+    <Link href="/graph?view=overview" className="inline-flex min-h-11 items-center justify-center text-center label-13 text-fg underline underline-offset-3 hover:text-fg-muted md:min-h-6">
+      Preview archive map
+    </Link>
+  );
   return (
-    <header className="relative border-b px-4 py-1 md:px-5 lg:py-3">
-      <div className="flex items-center gap-3 lg:gap-6">
-        <h1 className="page-title">Graph</h1>
-        <GraphSearch className="min-w-0 flex-1 md:max-w-[300px]" />
-        {controls && <div className="ml-auto flex shrink-0 items-center gap-3 max-md:hidden">{controls}</div>}
-      </div>
-      <div className="flex items-baseline justify-between gap-3">
-        {children}
-        {preview && <Link href="/graph?view=overview" className="inline-flex min-h-11 shrink-0 items-center label-13 text-fg underline underline-offset-3 hover:text-fg-muted md:min-h-6">Preview archive map</Link>}
-      </div>
-    </header>
+    <>
+      <header className="relative border-b px-4 py-1 md:px-5 lg:py-3">
+        <div className="flex items-center gap-3 lg:gap-6">
+          <h1 className="page-title">Graph</h1>
+          <GraphSearch className="min-w-0 flex-1 md:max-w-[300px]" />
+          {controls && <div className="ml-auto flex shrink-0 items-center gap-3 max-md:hidden">{controls}</div>}
+        </div>
+        <div className="flex items-baseline justify-between gap-3">
+          {children}
+          {previewLink && <div className={controls ? "hidden shrink-0 md:block" : "shrink-0"}>{previewLink}</div>}
+        </div>
+      </header>
+      {controls && <div className="flex min-h-14 shrink-0 items-center justify-between gap-1 border-b px-4 md:hidden [&_button]:gap-1 [&_button:has(>svg)]:px-1.5">
+        {controls}
+        {previewLink}
+      </div>}
+    </>
   );
 }
 

@@ -98,7 +98,7 @@ export function ViewSheet(props: SwitcherProps) {
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetTrigger asChild>
           <Button variant="outline" data-graph-view="sheet" className={cn("h-11 gap-2 text-sm", className)}>
-            View: <b className="font-semibold">{label}</b><ChevronDown className="size-4" aria-hidden="true" />
+            <span className="max-[360px]:sr-only">View:</span> <b className="font-semibold">{label}</b><ChevronDown className="size-4" aria-hidden="true" />
           </Button>
         </SheetTrigger>
         <SheetContent side="bottom" aria-describedby={undefined} className="gap-1 rounded-t-xl px-4 pb-[calc(16px+env(safe-area-inset-bottom))] pt-3">

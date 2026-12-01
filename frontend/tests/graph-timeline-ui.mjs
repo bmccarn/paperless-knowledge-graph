@@ -118,6 +118,10 @@ try {
   await page.setViewportSize({ width: 320, height: 844 });
   const endMonth = page.getByRole('group', { name: 'Timeline date range' }).getByLabel('To', { exact: true });
   assert.ok(await endMonth.evaluate(el => el.getBoundingClientRect().right <= innerWidth), 'the To field fits at 320 px');
+  await page.goto(`${base}/graph?focus=nb-timeline&view=timeline&fam=coverage`);
+  await page.getByRole('button', { name: /^Filters\s*1$/ }).waitFor();
+  const preview = page.getByRole('link', { name: 'Preview archive map' });
+  assert.ok(await preview.evaluate(el => el.getBoundingClientRect().right <= innerWidth), 'the preview fits beside active filters at 320 px');
   for (const width of [1440, 390]) for (const theme of ['dark', 'light']) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);

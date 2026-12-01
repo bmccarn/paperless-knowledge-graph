@@ -225,6 +225,11 @@ try {
   await toggle.click();
   await p.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
   assert.equal(new URL(p.url()).searchParams.get('sel'), null, 'hiding the layer clears the selection');
+  // A resize past the phone width and back, while the empty state shows, keeps the camera too.
+  await p.setViewportSize({ width: 700, height: 900 });
+  await p.waitForTimeout(300);
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await p.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
   // A mention the archive drops while the layer is hidden does not come back when the layer shows again.
   const dropped = MENTIONS.splice(MENTIONS.findIndex(item => item.doc_id === 7002), 1);
   await toggle.click();

@@ -548,8 +548,9 @@ export function OverviewPage() {
   const camera = useRef<OverviewCamera | null>(null);
   // Filters that hide every relationship replace the map; hiding and showing Document mentions there returns to this camera.
   const held = useRef<SavedCamera | null>(null);
-  // The list draws a new map at the fit view, so switching it drops the held camera.
-  useEffect(() => { held.current = null; }, [list]);
+  // Leaving the list draws a new map at the fit view, so switching it drops the held camera; a resize past the phone
+  // width does not.
+  useEffect(() => { held.current = null; }, [listChoice]);
   const onReady = useCallback((value: OverviewCamera | null) => { camera.current = value; }, []);
 
   const navigate = useCallback((change: Parameters<typeof graphNavigation>[1]) => {

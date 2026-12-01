@@ -145,7 +145,8 @@ try {
   await settle();
   const paired = await frame();
   await anchored(zoomed, paired, 'selecting a pair');
-  assert.ok(full(paired).length >= 1 && full(paired).length < full(selected).length && full(paired).every(touches), 'only the pair\'s line stays at full strength');
+  assert.equal(full(paired).length, 1, 'only the pair\'s line stays at full strength');
+  assert.ok(full(paired).every(touches), 'the full-strength line is the selected entity\'s');
   const pairUrl = page.url();
   // The pair's first name follows back to the selected entity, in place.
   await page.getByRole('region', { name: 'Inspector: relationships' }).getByRole('heading').getByRole('button').first().click();
@@ -231,7 +232,7 @@ try {
   await canvas.waitFor();
   await settle();
   const reloaded = await frame();
-  assert.ok(full(reloaded).length >= 1, 'a fresh entry on a pair keeps its line at full strength');
+  assert.equal(full(reloaded).length, 1, 'a fresh entry on a pair keeps only its line at full strength');
   assert.ok(reloaded.strokes.some(stroke => stroke.alpha < 0.5 && stroke.segments.length), 'a fresh entry on a pair fades the other lines');
   await page.screenshot({ path: path.join(artifacts, 'pair-1440.png') });
 

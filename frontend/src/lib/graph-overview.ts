@@ -399,6 +399,11 @@ export function relatedLinks(links: OverviewLink[], groupOf: Int32Array, selecti
   return related;
 }
 
+/** Two drawn entities as a selected pair, only when the map draws a line between them; otherwise nothing fades. */
+export function drawnPair(links: OverviewLink[], a: number, b: number): [number, number] | null {
+  return a >= 0 && b >= 0 && links.some(({ source, target }) => (source === a && target === b) || (source === b && target === a)) ? [a, b] : null;
+}
+
 /** A merged pair's label on the map: its first family's name, and "+N" for its other families. */
 export function familyLabel(families: number, names: readonly (readonly [string, string])[]): string {
   const shown = OVERVIEW_FAMILIES.filter((_, bit) => families & (1 << bit));

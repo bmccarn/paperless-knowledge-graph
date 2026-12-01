@@ -16,7 +16,7 @@ import { displayName } from "@/lib/graph-encoding";
 import { defaultFilters, filterUrl, ownerHidden, parseFilters, type GraphFilters } from "@/lib/graph-filters";
 import { plural, rankLinks } from "@/lib/graph-inspector";
 import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
-import { bridgeLinks, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { bridgeLinks, drawnPair, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -248,7 +248,8 @@ function EntityPanel({ map, node, links, params, onClose, onSelectGroup, onOpen,
   const group = map.groupOf[node];
   const [all, setAll] = useState(false);
   // The relationships behind the lines the map draws under the current filters; the owner's only while it is shown.
-  const rows = links.summary ? rankLinks(links.summary, drawnRelationships(drawableLinks(links.summary), node, map)) : [];
+  // Focus leaves out the owner's links to its possible duplicates; the map draws them, so the list keeps them.
+  const rows = links.summary ? rankLinks(links.summary, drawnRelationships(drawableLinks({ ...links.summary, owner_duplicates: [] }), node, map)) : [];
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: entity">
       <KindShape label={entity.label} className="label-13 text-fg-muted" />
@@ -427,9 +428,9 @@ export function OverviewPage() {
   const selectedLink = linkFrom && links.summary?.focus.id === linkFrom ? links.summary.links.find(link => link.key === state.selection) ?? null : null;
   // A line's two ends, as `pair:<a>~<b>`; the pair panel reads its relationships from the server, so any two ids hold.
   const pair = state.selection?.startsWith("pair:") ? state.selection.slice(5).split("~") : null;
-  // A selected link or pair with both ends on the map highlights their line.
+  // A selected link or pair whose line the map draws highlights that line.
   const ends = pair?.length === 2 ? [drawnAt(pair[0]), drawnAt(pair[1])] : linkEnds;
-  const selectedPair: [number, number] | null = ends[0] >= 0 && ends[1] >= 0 ? [ends[0], ends[1]] : null;
+  const selectedPair = map ? drawnPair(map.links, ends[0], ends[1]) : null;
   const selectGroup = useCallback((group: number | null) => {
     if (!map) return;
     navigate({ selection: group === null ? null : `grp:${map.groups[group].id}` });

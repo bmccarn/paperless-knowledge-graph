@@ -568,7 +568,13 @@ function QueryContent() {
       submissionId = reuse ? pending.id : newSubmissionId();
       writeTab({ conversation: convId, pending: { ...tab.pending, [convId]: { id: submissionId, question: q, mode, model } } });
       const submitted = convId;
-      for await (const event of postQueryStream(q, convId, model, mode, () => accepted(submitted, q), submissionId)) {
+      const accepted = () => {
+        // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
+        if (text.trim() !== q) return;
+        writeDraft(submitted, "", text);
+        if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
+      };
+      for await (const event of postQueryStream(q, convId, model, mode, accepted, submissionId)) {
         if (!isCurrent()) return;
         switch (event.type) {
           case "status":

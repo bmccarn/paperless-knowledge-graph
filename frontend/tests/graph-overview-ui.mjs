@@ -1,4 +1,4 @@
-/** Overview: group selection in the URL, the top entities, the sortable list, the phone sheet, the states and the timings. */
+/** Overview: group selection in the URL, the top entities, the sortable list, the phone sheet, the states, individual relationships and the timings. */
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -66,7 +66,8 @@ try {
       return fill.call(this, path, ...rest);
     };
   });
-  await map.goto(`${base}/graph?view=overview`);
+  // The layout checks below were measured on the map without the owner.
+  await map.goto(`${base}/graph?view=overview&owner=hide`);
   await map.getByRole('img', { name: /^Map of the archive: 2,227 entities in 61 groups and 348 small groups\.$/ }).waitFor();
   // The fit view draws group names, which detail zoom does not.
   await map.waitForFunction(() => window.__overviewFrame.texts.some(text => text.size === 15));
@@ -121,9 +122,13 @@ try {
   await map.close();
 
   // Selecting a group writes sel=grp:<id> and lists its 10 entities with the most evidence documents.
+  // The owner is on the map by default; hiding it removes exactly its 15 relationships.
   await page.goto(`${base}/graph?view=overview`);
+  await page.getByRole('status').filter({ hasText: '2,120 relationships match the filters.' }).waitFor();
+  assert.equal(await page.getByRole('status').filter({ hasText: 'The owner is hidden.' }).count(), 0);
+  await page.goto(`${base}/graph?view=overview&owner=hide`);
   await page.getByRole('img', { name: /^Map of the archive: 2,227 entities in 61 groups and 348 small groups\.$/ }).waitFor();
-  await page.getByRole('status').filter({ hasText: '412 entities link only to documents and 12 only to the owner. The owner is hidden.' }).waitFor();
+  await page.getByRole('status').filter({ hasText: '2,105 relationships match the filters. 412 entities link only to documents and 12 only to the owner. The owner is hidden.' }).waitFor();
   await page.setViewportSize({ width: 1440, height: 600 });
   await page.getByRole('button', { name: 'Show as list' }).click();
   const table = page.getByRole('table', { name: 'Groups of the archive' });
@@ -156,7 +161,9 @@ try {
   await page.waitForURL(url => !url.searchParams.get('sel')?.startsWith('grp:'));
   const entity = page.getByRole('region', { name: 'Inspector: entity' });
   await entity.getByRole('heading', { name: 'Vehicle 1014' }).waitFor();
-  await entity.getByRole('button', { name: 'Harbor Mutual Insurance' }).click();
+  // The lead is also a neighbor row in Relationships, which opens the pair; the exact name is the group link.
+  await entity.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button', { name: /^Harbor Mutual Insurance/ }).waitFor();
+  await entity.getByRole('button', { name: 'Harbor Mutual Insurance', exact: true }).click();
   await page.waitForURL(url => url.searchParams.get('sel') === 'grp:nb-money-0');
   await group.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
   await page.screenshot({ path: path.join(artifacts, 'group-1440.png') });
@@ -167,12 +174,12 @@ try {
   assert.equal(await page.getByRole('region', { name: /^Inspector:/ }).count(), 0);
 
   // Filters regroup the map; a filter that hides every link offers a reset.
-  await page.goto(`${base}/graph?view=overview&fam=places`);
+  await page.goto(`${base}/graph?view=overview&owner=hide&fam=places`);
   await page.getByRole('status').filter({ hasText: /Your filters hide the links of \d+ entities\./ }).waitFor();
   await page.goto(`${base}/graph?view=overview&fam=doclinks`);
   await page.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Reset filters' }).last().click();
-  await page.getByRole('img', { name: /^Map of the archive: 2,227 entities/ }).waitFor();
+  await page.getByRole('img', { name: /^Map of the archive: \d[\d,]* entities/ }).waitFor();
 
   // Empty, load error with Retry, and an arranging error.
   await page.route('**/api/graph/overview', route => route.fulfill({ json: { ...synthetic(1, 0), nodes: [], unlinked: 5 } }));
@@ -199,7 +206,7 @@ try {
   const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   phone.setDefaultTimeout(15000);
   phone.on('pageerror', error => errors.push(error.message));
-  await phone.goto(`${base}/graph?view=overview`);
+  await phone.goto(`${base}/graph?view=overview&owner=hide`);
   const rows = phone.getByRole('list', { name: 'Groups' }).getByRole('button');
   await rows.first().waitFor();
   assert.equal(await phone.getByRole('img', { name: /^Map of the archive:/ }).count(), 0);
@@ -213,6 +220,112 @@ try {
   await sheet.getByRole('button', { name: /^Vehicle 1014/ }).click();
   await phone.waitForURL(url => !url.searchParams.has('view') && url.searchParams.has('focus'));
   await phone.close();
+
+  // Individual relationships: two from A to B of different types, one from B to A and one from the owner. Three
+  // documents support one of them, which still counts once. Pages hold two relationships, so A's list has two pages.
+  const ids = ['rel-a', 'rel-b', 'rel-c', 'rel-d', 'rel-e', 'rel-owner'];
+  const entityNames = { 'rel-a': 'Avery Holdings', 'rel-b': 'Brook Lending', 'rel-c': 'Cedar Title', 'rel-d': 'Dune Escrow', 'rel-e': 'Elm Appraisal', 'rel-owner': 'Rowan Vale' };
+  const rel = (source, type, target, family, state, records) => ({ key: `${source}~${type}~${target}`, source, target, type, family,
+    support_state: state, stated_count: records.filter(record => !record.inferred).length, inferred_count: records.filter(record => record.inferred).length, records });
+  const record = (doc_id, inferred = false) => ({ doc_id, inferred, confidence: 0.9 });
+  const archive = [
+    rel('rel-a', 'EMPLOYED_BY', 'rel-b', 'parties', 'supported', [record(1), record(2), record(3)]),
+    rel('rel-a', 'PAID_TO', 'rel-b', 'money', 'inferred', [record(4, true)]),
+    rel('rel-b', 'COVERS', 'rel-a', 'coverage', 'mixed', [record(5), record(6, true)]),
+    rel('rel-owner', 'RELATED_TO', 'rel-a', 'loose', 'supported', [record(7)]),
+    ...['rel-c', 'rel-d', 'rel-e'].map((target, at) => rel('rel-a', 'ASSOCIATED_WITH', target, 'other', 'supported', [record(8 + at)])),
+  ].sort((p, q) => (p.key < q.key ? -1 : 1));
+  let denied = false;
+  const requests = [];
+  await page.route('**/api/graph/overview', route => route.fulfill({ json: { version: 'relationships', columns: ['id', 'label', 'name', 'evidence_doc_count', 'link_count'],
+    nodes: ids.map(id => [id, id === 'rel-owner' ? 'Person' : 'Organization', entityNames[id], 3, 1]), link_columns: ['source', 'target', 'weight', 'support', 'families'],
+    links: [[0, 1, 6, 1, 0b111], [0, 2, 1, 0, 1 << 9], [0, 3, 1, 0, 1 << 9], [0, 4, 1, 0, 1 << 9], [0, 5, 1, 0, 1 << 8]], owner: 5, unlinked: 0, truncated: false } }));
+  await page.route('**/api/graph/relationships?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    requests.push(Object.fromEntries(query));
+    if (denied) return route.fulfill({ status: 503, json: { detail: 'graph_unavailable' } });
+    const ends = item => [item.source, item.target];
+    const matches = archive.filter(item => !(query.get('owner') === 'hide' && ends(item).includes('rel-owner'))
+      && (!query.get('entity') || ends(item).includes(query.get('entity'))) && (!query.get('neighbor') || ends(item).includes(query.get('neighbor'))));
+    const page = matches.filter(item => item.key > (query.get('after') ?? '')).slice(0, Math.min(2, Number(query.get('limit'))));
+    route.fulfill({ json: { version: 'v', total: matches.length, relationships: page, owner: 'rel-owner',
+      next: page.length && page.at(-1).key < matches.at(-1).key ? page.at(-1).key : null,
+      nodes: Object.fromEntries(page.flatMap(ends).map(id => [id, { label: 'Organization', name: entityNames[id] }])),
+      documents: Object.fromEntries(page.flatMap(item => item.records).map(({ doc_id }) => [doc_id, { title: `Synthetic letter ${doc_id}`, date: '2026-03-04', doc_type: 'letter' }])) } });
+  });
+  await page.route('**/api/graph/link?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    const item = archive.find(entry => entry.key === `${query.get('source')}~${query.get('type')}~${query.get('target')}`);
+    route.fulfill({ json: { records: item.records.map(({ doc_id, inferred, confidence }) => ({ doc_id, inferred, confidence,
+      quotes: [`${entityNames[item.source]} and ${entityNames[item.target]} appear in letter ${doc_id}.`], rationale: inferred ? 'Read from the payment terms.' : null })) } });
+  });
+  await page.goto(`${base}/graph?view=overview&sel=rel-a`);
+  await page.getByRole('status').filter({ hasText: '7 relationships match the filters.' }).waitFor();
+  const inspected = page.getByRole('region', { name: 'Inspector: entity' });
+  const relationships = inspected.getByRole('region', { name: 'Relationships' });
+  await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByText('1 relationship loaded').first().waitFor();
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).click();
+  await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).click();
+  await relationships.getByRole('button', { name: 'Load more (6 of 7)' }).click();
+  const neighborRows = relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button');
+  await neighborRows.nth(4).waitFor();
+  assert.deepEqual((await neighborRows.allInnerTexts()).map(text => text.split('\n')[0]),
+    ['Cedar Title', 'Dune Escrow', 'Elm Appraisal', 'Brook Lending', 'Rowan Vale'], 'one row per neighbor in key order, no duplicates across pages');
+  await neighborRows.filter({ hasText: 'Brook Lending' }).getByText('3 relationships').waitFor();
+  await neighborRows.filter({ hasText: 'Brook Lending' }).click();
+  await page.waitForURL(url => url.searchParams.get('sel') === 'pair:rel-a~rel-b');
+  const pairPanel = page.getByRole('region', { name: 'Inspector: relationships' });
+  await pairPanel.getByText('3 relationships match the filters. Each type and direction counts once, however many documents support it.').waitFor();
+  await pairPanel.getByRole('button', { name: 'Load more (2 of 3)' }).click();
+  const rows3 = pairPanel.getByRole('list', { name: 'Individual relationships' }).locator(':scope > li');
+  await rows3.nth(2).waitFor();
+  assert.deepEqual(await rows3.evaluateAll(items => items.map(item => item.dataset.key)), ['rel-a~EMPLOYED_BY~rel-b', 'rel-a~PAID_TO~rel-b', 'rel-b~COVERS~rel-a']);
+  const texts3 = (await rows3.allInnerTexts()).map(text => text.replace(/\s+/g, ' '));
+  assert.match(texts3[0], /^Avery Holdings Brook Lending Employed by Supported 3 documents/);
+  assert.match(texts3[1], /^Avery Holdings Brook Lending Paid to Inferred 1 document/);
+  assert.match(texts3[2], /^Brook Lending Avery Holdings Covers Mixed Stated in 1, inferred in 1 2 documents/);
+  await rows3.nth(2).getByRole('button', { name: /^Show evidence/ }).click();
+  const cards = rows3.nth(2).getByRole('article');
+  await cards.nth(1).getByText('Brook Lending and Avery Holdings appear in letter 6.', { exact: false }).waitFor();
+  assert.deepEqual(await cards.evaluateAll(items => items.map(item => item.querySelector('header span').textContent)), ['Stated', 'Inferred']);
+  await page.screenshot({ path: path.join(artifacts, 'pair-1440.png') });
+  // A pair with no match still names both entities, from the map: an empty page names no entities.
+  const empty = route => route.fulfill({ json: { version: 'v', total: 0, relationships: [], owner: 'rel-owner', next: null, nodes: {}, documents: {} } });
+  await page.route('**/api/graph/relationships?*neighbor=*', empty);
+  await page.reload();
+  await pairPanel.getByText('No relationship between them matches the filters.').waitFor();
+  assert.equal((await pairPanel.getByRole('heading').innerText()).replace(/\s+/g, ' '), 'Avery Holdings and Brook Lending');
+  await page.unroute('**/api/graph/relationships?*neighbor=*', empty);
+  // Hiding the owner removes exactly its relationship; showing it restores the same identities.
+  await page.goto(`${base}/graph?view=overview&sel=rel-a&owner=hide`);
+  await page.getByRole('status').filter({ hasText: '6 relationships match the filters.' }).waitFor();
+  await relationships.getByRole('heading', { name: 'Relationships 6' }).waitFor();
+  await page.goto(`${base}/graph?view=overview&sel=rel-a&owner=show`);
+  await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  assert.ok(requests.some(query => query.owner === 'hide') && requests.every(query => query.owner === 'hide' || query.owner === 'show'));
+  // An access failure shows neither relationships nor counts, and Retry recovers.
+  denied = true;
+  await page.goto(`${base}/graph?view=overview&sel=rel-a`);
+  await page.getByRole('status').filter({ hasText: 'The relationship count did not load.' }).waitFor();
+  await relationships.getByText('The relationships did not load.', { exact: false }).waitFor();
+  assert.equal(await relationships.getByRole('heading', { name: 'Relationships' }).innerText(), 'Relationships');
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 0);
+  denied = false;
+  await relationships.getByRole('button', { name: 'Retry' }).click();
+  await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  // A later page that fails keeps the loaded rows and the outstanding count; Retry loads the same page once.
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).waitFor();
+  denied = true;
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).click();
+  await relationships.getByText('More relationships did not load: 2 loaded, 5 remaining.', { exact: false }).waitFor();
+  await relationships.getByRole('heading', { name: 'Relationships 7' }).waitFor();
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 2);
+  denied = false;
+  await relationships.getByRole('button', { name: 'Retry' }).click();
+  await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).waitFor();
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 4);
+  for (const pattern of ['**/api/graph/overview', '**/api/graph/relationships?*', '**/api/graph/link?*']) await page.unroute(pattern);
 
   // Timings on large synthetic archives, reported for the thresholds (worker 1.5 s, 30 fps, response 1.5 MB).
   for (const [count, pairs] of [[2500, 2300], [3500, 3100], [8000, 6000]]) {

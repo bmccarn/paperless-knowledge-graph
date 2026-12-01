@@ -1,7 +1,7 @@
 /** Overview: groups by label propagation and a fixed map layout, from `GET /graph/overview`. Pure; runs in a Web Worker. */
 import { forceCenter, forceCollide, forceLink, forceManyBody, forceSimulation } from "d3-force-3d";
 import { nodeLabel, nodeRadius } from "./graph-encoding";
-import type { GraphFilters } from "./graph-filters";
+import { ownerHidden, type GraphFilters } from "./graph-filters";
 
 export interface OverviewResponse {
   version: string;
@@ -57,16 +57,31 @@ export function readOverview(response: OverviewResponse): { nodes: OverviewNode[
   };
 }
 
+export type OverviewFilters = Pick<GraphFilters, "families" | "support" | "minDocs" | "owner">;
+/** The owner's index when the filters hide it, else null. */
+const hiddenOwner = (owner: number | null, filters: OverviewFilters) => ownerHidden(filters as GraphFilters, "overview") ? owner : null;
+
 /**
- * The pairs the map draws: never the owner's; the family filter hides a pair only when none of its families is shown,
- * and each pair keeps only its shown families. Dates, document types and confidence do not apply to merged pairs.
+ * The pairs the map draws: the owner's unless the filters hide the owner; the family filter hides a pair only when
+ * none of its families is shown, and each pair keeps only its shown families. Dates, document types and confidence do
+ * not apply to merged pairs.
  */
-export function overviewLinks(links: OverviewLink[], owner: number | null, filters: Pick<GraphFilters, "families" | "support" | "minDocs">): OverviewLink[] {
+export function overviewLinks(links: OverviewLink[], owner: number | null, filters: OverviewFilters): OverviewLink[] {
   const shown = OVERVIEW_FAMILIES.reduce((mask, family, bit) => filters.families.includes(family) ? mask | (1 << bit) : mask, 0);
-  return links.filter(link => link.source !== owner && link.target !== owner && (link.families & shown) !== 0
+  const hidden = hiddenOwner(owner, filters);
+  return links.filter(link => (hidden === null || (link.source !== hidden && link.target !== hidden)) && (link.families & shown) !== 0
     && (filters.support === "all" || (filters.support === "supported" ? link.support !== 2 : link.support === 2))
     // A pair without document records stays at the default of 1 document.
     && (filters.minDocs <= 1 || link.weight >= filters.minDocs)).map(link => ({ ...link, families: link.families & shown }));
+}
+
+/** The query of `GET /graph/relationships` for the filters the map uses; defaults are left out. */
+export function relationshipParams(filters: OverviewFilters): Record<string, string> {
+  const params: Record<string, string> = { owner: hiddenOwner(0, filters) === null ? "show" : "hide" };
+  if (!OVERVIEW_FAMILIES.every(family => filters.families.includes(family))) params.families = filters.families.join(",");
+  if (filters.support !== "all") params.support = filters.support;
+  if (filters.minDocs > 1) params.min_docs = String(filters.minDocs);
+  return params;
 }
 
 /**
@@ -123,7 +138,7 @@ export interface OverviewMap {
   groups: OverviewGroup[];
   /** Sets of 2 or 3 entities (1 only if propagation stopped early), largest first, then name. */
   small: number[][];
-  /** Entities, not drawn, whose only entity links lead to the owner. */
+  /** Entities, not drawn, whose only entity links lead to the hidden owner. */
   ownerOnly: number;
   /** Entities, not drawn, whose links the filters hide. */
   hidden: number;
@@ -236,7 +251,7 @@ export function packCircles(radii: number[], gap = GROUP_GAP, names: ({ w: numbe
 }
 
 /** Groups, the per-group layout and the small groups band, for one response and filter. */
-export function arrangeOverview(response: OverviewResponse, filters: Pick<GraphFilters, "families" | "support" | "minDocs">, now = () => performance.now()): OverviewMap {
+export function arrangeOverview(response: OverviewResponse, filters: OverviewFilters, now = () => performance.now()): OverviewMap {
   const start = now();
   const { nodes, links: all } = readOverview(response);
   const owner = response.owner !== null && response.owner >= 0 && response.owner < nodes.length ? response.owner : null;
@@ -267,9 +282,10 @@ export function arrangeOverview(response: OverviewResponse, filters: Pick<GraphF
   const small = ranked.filter(members => members.length < GROUP_MIN)
     .sort((a, b) => b.length - a.length || (nameKey(nodes[a[0]]) < nameKey(nodes[b[0]]) ? -1 : nameKey(nodes[a[0]]) > nameKey(nodes[b[0]]) ? 1 : a[0] - b[0]));
   const linked = new Uint8Array(nodes.length);
-  for (const link of all) if (link.source !== owner && link.target !== owner) linked[link.source] = linked[link.target] = 1;
-  const ownerOnly = nodes.filter((_, index) => index !== owner && !linked[index]).length;
-  const hidden = nodes.filter((_, index) => linked[index] && !shown[index]).length;
+  const hidden = hiddenOwner(owner, filters);
+  for (const link of all) if (link.source !== hidden && link.target !== hidden) linked[link.source] = linked[link.target] = 1;
+  const ownerOnly = hidden === null ? 0 : nodes.filter((_, index) => index !== hidden && !linked[index]).length;
+  const filtered = nodes.filter((_, index) => linked[index] && !shown[index]).length;
   const grouped = now();
 
   const positions = new Float64Array(nodes.length * 2).fill(NaN);
@@ -337,7 +353,7 @@ export function arrangeOverview(response: OverviewResponse, filters: Pick<GraphF
     });
     band = { x0, y0, x1, y1 };
   }
-  return { scale, nodes, links, positions, groups, small, ownerOnly, hidden, band, bounds, groupOf,
+  return { scale, nodes, links, positions, groups, small, ownerOnly, hidden: filtered, band, bounds, groupOf,
     timings: { groups: grouped - start, layout: now() - grouped } };
 }
 
@@ -383,6 +399,11 @@ export function relatedLinks(links: OverviewLink[], groupOf: Int32Array, selecti
   return related;
 }
 
+/** Two drawn entities as a selected pair, only when the map draws a line between them; otherwise nothing fades. */
+export function drawnPair(links: OverviewLink[], a: number, b: number): [number, number] | null {
+  return a >= 0 && b >= 0 && links.some(({ source, target }) => (source === a && target === b) || (source === b && target === a)) ? [a, b] : null;
+}
+
 /** A merged pair's label on the map: its first family's name, and "+N" for its other families. */
 export function familyLabel(families: number, names: readonly (readonly [string, string])[]): string {
   const shown = OVERVIEW_FAMILIES.filter((_, bit) => families & (1 << bit));
@@ -407,3 +428,22 @@ export function drawnRelationships<T extends { family: string; neighbor: { id: s
 
 /** "Person, organization, financial item": the three most common kinds of a group, in words. */
 export const mainKinds = (kinds: KindCount[], words: (label: string) => string) => kinds.slice(0, 3).map(kind => words(kind.label)).join(", ");
+
+/**
+ * The drawn line within 5 screen pixels of a graph point, nearest first; null if none. Below `detailZoom` the map draws
+ * lines inside a group and, between groups, only `bridges`.
+ */
+export function lineNear(map: Pick<OverviewMap, "links" | "positions" | "groupOf">, bridges: Set<number>, x: number, y: number, k: number, detailZoom: number): OverviewLink | null {
+  let best = -1, nearest = 5 / k;
+  map.links.forEach((link, index) => {
+    const sx = map.positions[link.source * 2], sy = map.positions[link.source * 2 + 1];
+    const tx = map.positions[link.target * 2], ty = map.positions[link.target * 2 + 1];
+    if (Number.isNaN(sx) || Number.isNaN(tx)) return;
+    if (k < detailZoom && map.groupOf[link.source] !== map.groupOf[link.target] && !bridges.has(index)) return;
+    const length = (tx - sx) ** 2 + (ty - sy) ** 2;
+    const t = length ? Math.max(0, Math.min(1, ((x - sx) * (tx - sx) + (y - sy) * (ty - sy)) / length)) : 0;
+    const distance = Math.hypot(x - sx - t * (tx - sx), y - sy - t * (ty - sy));
+    if (distance < nearest) [best, nearest] = [index, distance];
+  });
+  return best < 0 ? null : map.links[best];
+}

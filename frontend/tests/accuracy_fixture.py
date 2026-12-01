@@ -452,6 +452,42 @@ def ov_summary(uid):
             'owner_status': 'chosen', 'owner_duplicates': []}
 
 
+
+def overview_relationships():
+    """GET /graph/relationships for OVERVIEW: the OV_LINKS relationships, keyed and sorted as the route keys them."""
+    items = []
+    for key, (start, rel_type, end, family, records) in sorted(OV_LINKS.items()):
+        inferred = sum(flag for _, flag, _ in records)
+        items.append({'key': key, 'source': start, 'target': end, 'type': rel_type, 'family': family,
+                      'support_state': 'supported' if not inferred else 'inferred' if inferred == len(records) else 'mixed',
+                      'stated_count': len(records) - inferred, 'inferred_count': inferred,
+                      'records': [{'doc_id': doc, 'inferred': flag, 'confidence': score} for doc, flag, score in records]})
+    return items
+
+
+RELATIONSHIPS = overview_relationships()
+
+
+def relationship_page(get):
+    owner = OVERVIEW['nodes'][OVERVIEW['owner']][0]
+    families = get('families', None)
+    entity, neighbor, support, min_docs = get('entity'), get('neighbor'), get('support', 'all'), int(get('min_docs', '1'))
+    matches = [item for item in RELATIONSHIPS
+               if not (get('owner') == 'hide' and owner in (item['source'], item['target']))
+               and (families is None or item['family'] in families.split(','))
+               and (not entity or entity in (item['source'], item['target']))
+               and (not neighbor or neighbor in (item['source'], item['target']))
+               and (support == 'all' or (item['support_state'] == 'inferred') == (support == 'inferred'))
+               and (min_docs <= 1 or len(item['records']) >= min_docs)]
+    limit = int(get('limit', '500'))
+    page = [item for item in matches if item['key'] > get('after', '')][:limit]
+    names = {row[0]: {'label': row[1], 'name': row[2]} for row in OVERVIEW['nodes']}
+    docs = sorted({record['doc_id'] for item in page for record in item['records']})
+    return {'version': OVERVIEW['version'], 'total': len(matches), 'relationships': page,
+            'next': page[-1]['key'] if page and page[-1]['key'] < matches[-1]['key'] else None, 'owner': owner,
+            'nodes': {end: names[end] for item in page for end in (item['source'], item['target'])},
+            'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in docs}}
+
 LOCK = threading.RLock()
 NOW = '2026-09-04T12:00:00+00:00'
 clock_tick = 0
@@ -861,6 +897,8 @@ class Handler(BaseHTTPRequestHandler):
                                    'documents': {str(doc): {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in documents}})
             if route == '/graph/overview':
                 return self.reply(OVERVIEW)
+            if route == '/graph/relationships':
+                return self.reply(relationship_page(get))
             if route == '/graph/paths':
                 max_len, k = int(get('max_len', '4')), int(get('k', '5'))
                 if not get('a') or not get('b') or not 2 <= max_len <= 4 or not 1 <= k <= 5:

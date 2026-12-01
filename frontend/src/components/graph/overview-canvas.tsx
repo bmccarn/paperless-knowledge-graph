@@ -280,7 +280,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     for (let index = 0; index < pairs.length / 2; index++) {
       const sx = positions[pairs[index * 2] * 2], sy = positions[pairs[index * 2] * 2 + 1];
       const tx = positions[pairs[index * 2 + 1] * 2], ty = positions[pairs[index * 2 + 1] * 2 + 1];
-      if (!inView(Math.min(sx, tx), Math.min(sy, ty), Math.abs(sx - tx) + Math.abs(sy - ty))) continue;
+      // A segment whose box misses the view draws nothing.
+      if (Math.max(sx, tx) < x0 || Math.min(sx, tx) > x1 || Math.max(sy, ty) < y0 || Math.min(sy, ty) > y1) continue;
       const path = index === selectedMention ? mentionStyle("mention|selected", 2, 1)
         : relatedMentions && !relatedMentions.has(index) ? mentionStyle("mention|faded", 1, FADED) : mentionStyle("mention", 1, 1);
       path.moveTo(sx, sy);

@@ -162,7 +162,7 @@ function NodeList({ map, nodes, label, current, onSelect }: { map: OverviewMap; 
             className="grid w-full grid-cols-[16px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md px-2 py-1.5 text-left hover:bg-raised aria-[current]:bg-mark aria-[current]:text-on-mark">
             <KindShape label={map.nodes[node].label} bare />
             <span className="truncate label-13">{nameOf(map, node)}</span>
-            <span className="col-start-2 label-12 text-fg-subtle">{nodeLabelText(map.nodes[node].label)}</span>
+            {map.nodes[node].label !== "Document" && <span className="col-start-2 label-12 text-fg-subtle">{nodeLabelText(map.nodes[node].label)}</span>}
           </button>
         </li>))}
     </ul>
@@ -208,8 +208,8 @@ function DocumentPanel({ map, node, mention, onClose, onSelect }: {
         </div>
       </> : (
         <p className="mt-2 copy-14 text-fg-muted">
-          {source.state === "denied" ? "Paperless does not share this document's source, so its details and links stay hidden."
-            : "This document's source is missing from Paperless, so it has no details or links."}
+          {source.state === "denied" ? "Paperless refused access to this document's source, so its details and links stay hidden."
+            : "Paperless does not return this document's source: it is missing, or not visible to the archive. Its details and links stay hidden."}
         </p>
       )}
       <h3 className="mt-6 mb-2 label-13 font-semibold text-fg">Mentions <span className="ml-1 font-normal tabular-nums text-fg-muted">{count(entities.length)}</span></h3>
@@ -549,6 +549,7 @@ export function OverviewPage() {
   const onReady = useCallback((value: OverviewCamera | null) => { camera.current = value; }, []);
 
   const navigate = useCallback((change: Parameters<typeof graphNavigation>[1]) => {
+    setNotice(null);
     const { href, method } = graphNavigation(new URLSearchParams(params), change);
     router[method](href, { scroll: false });
   }, [params, router]);
@@ -598,18 +599,24 @@ export function OverviewPage() {
     const pairs = map!.layer!.mentions;
     navigate({ selection: mentionSelection(Number(map!.nodes[pairs[at * 2]].id.slice(4)), map!.nodes[pairs[at * 2 + 1]].id) });
   };
-  // Hiding the layer keeps every other selection; a selected mention moves to its entity when the map still draws it.
+  // Hiding the layer keeps every other selection. A selected mention moves to its entity when the map still draws it;
+  // an entity that only documents placed leaves the map, and a notice says why.
   const toggleLayer = () => {
     const url = new URLSearchParams(params);
     if (layerOn) url.delete("layer");
     else url.set("layer", "mentions");
     let selection = state.selection;
-    if (layerOn && mention && base) {
-      const at = base.nodes.findIndex(node => node.id === mention.entity);
-      if (at >= 0 && !Number.isNaN(base.positions[at * 2])) {
-        selection = mention.entity;
-        setNotice({ selection, text: "Document mentions are hidden, so the selection moved from the mention to this entity." });
-      }
+    setNotice(null);
+    const onBase = (id: string) => {
+      const at = base?.nodes.findIndex(node => node.id === id) ?? -1;
+      return at >= 0 && !Number.isNaN(base!.positions[at * 2]);
+    };
+    if (layerOn && mention && onBase(mention.entity)) {
+      selection = mention.entity;
+      setNotice({ selection, text: "Document mentions are hidden, so the selection moved from the mention to this entity." });
+    } else if (layerOn && selectedNode >= 0 && !isDocument(selectedNode) && !onBase(map!.nodes[selectedNode].id)) {
+      selection = null;
+      setNotice({ selection, text: `Document mentions are hidden, so ${nameOf(map!, selectedNode)}, which only documents place on the map, is no longer shown.` });
     }
     const { href } = graphNavigation(url, { selection });
     router.replace(href, { scroll: false });
@@ -678,7 +685,8 @@ export function OverviewPage() {
             ? <OmittedPanel key={JSON.stringify(query)} matches={matches} omitted={account.omitted} onClose={() => setOmittedOpen(false)} onSelectPair={selectPair}
                 nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
             : null;
-  const shownInspector = inspector && notice && notice.selection === state.selection
+  // The notice of the last layer switch, until the next selection.
+  const shownInspector = notice && !layerOn && notice.selection === state.selection
     ? <><p role="status" className="mx-4 mt-4 rounded-md border border-border px-3 py-2 label-13 text-fg md:mx-6">{notice.text}</p>{inspector}</> : inspector;
   useReturnFocus(inspector !== null);
   // A new selection or Show on map can remove the focused control; keep the keyboard position in the inspector.
@@ -700,7 +708,7 @@ export function OverviewPage() {
       onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
       {matches.error ? "Retry loading matches" : "Show every match"}
     </Button>);
-  const side = inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{shownInspector}</aside>;
+  const side = shownInspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{shownInspector}</aside>;
   let body;
   if (error) body = (
     <Message>
@@ -774,7 +782,9 @@ export function OverviewPage() {
                   <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>
                     Omitted {count(counts.omitted)}
                   </Button>
-                  <Button variant="outline" size="sm" className="h-10 bg-surface" aria-pressed={layerOn} onClick={toggleLayer}>Document mentions</Button>
+                  <div className="flex h-10 items-center rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
+                    <Toggle on={layerOn} label="Document mentions" onClick={toggleLayer} />
+                  </div>
                   {layerOn && mentions.error && <Button variant="outline" size="sm" className="h-10 bg-surface" onClick={() => mentions.retry(true)}>Retry mentions</Button>}
                 </div>
               )}

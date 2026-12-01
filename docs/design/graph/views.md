@@ -269,6 +269,21 @@ The whole-archive data for Overview, in a compact form.
 - Size limit: under 1.5 MB for a synthetic archive of 6,250 entities and 3,125 links, asserted by a test. The proxy passes the body through uncompressed.
 - At most 8,000 nodes, the ones with the most links, then `truncated: true`.
 
+### `GET /graph/mentions`
+
+The Document mentions layer of Overview, in pages of up to 1,000 rows (#245).
+
+- One row per Document and entity that a `MENTIONS` edge joins, keyed `<doc_id>~<uuid>` and sorted by key. Other edges from a document, such as `ISSUED_BY`, are relationships, not mentions.
+- Only the owner filter applies (`owner=hide`). Family, support and evidence-document filters apply to entity relationships only.
+- `total` counts every match; `next` is the `after` of the next page. `version` covers every key and the owner, whatever the filter, so a reader can tell when the archive changed during paging.
+- Rows carry document ids, never titles or dates. The map labels a document by its id, and the inspector asks `GET /graph/document-source/{doc_id}`, which returns a title and date only when Paperless serves the document.
+
+```json
+{ "version": "41d0…", "total": 12000, "next": "20412~…",
+  "mentions": [{"key": "20001~…", "doc_id": 20001, "entity": "…"}],
+  "owner": "…", "nodes": {"…": {"label": "Organization", "name": "Harbor Mutual Insurance"}} }
+```
+
 ## Performance budgets
 
 Budgets for an archive of 7,400 nodes and 14,900 links with one entity of 660 links. A ticket's tests assert the size limits; the times are checked by hand in the pull request.

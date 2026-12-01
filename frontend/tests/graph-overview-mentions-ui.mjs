@@ -140,9 +140,13 @@ try {
   await document.getByRole('list', { name: 'Entities this document mentions' }).getByRole('button', { name: /Quarry Lane Clinic/ }).click();
   await entity.getByRole('heading', { name: 'Quarry Lane Clinic' }).waitFor();
   await entity.getByText('Placed beside a document that mentions it.').waitFor();
+  // Hiding the layer takes that entity off the map, and a notice says so in place of its inspector.
+  await toggle.click();
+  await p.waitForURL(url => !url.searchParams.has('layer') && !url.searchParams.has('sel'));
+  await p.getByRole('status').filter({ hasText: 'Document mentions are hidden, so Quarry Lane Clinic, which only documents place on the map, is no longer shown.' }).waitFor();
 
   // 4. Source states: a denied or missing source shows no title and no links; a failed request offers Retry.
-  for (const [doc, text] of [[7003, 'Paperless does not share this document'], [7004, 'missing from Paperless'], [7005, 'The source details did not load.']]) {
+  for (const [doc, text] of [[7003, 'Paperless refused access to this document'], [7004, 'it is missing, or not visible to the archive'], [7005, 'The source details did not load.']]) {
     await p.goto(`${base}/graph?view=overview&layer=mentions&sel=doc:${doc}`);
     await document.getByText(text, { exact: false }).waitFor();
     assert.equal(await document.getByRole('heading', { level: 2 }).textContent(), `Document ${doc}`);
@@ -175,6 +179,11 @@ try {
   await toggle.click();
   await p.waitForURL(url => url.searchParams.get('sel') === C && !url.searchParams.has('layer'));
   await p.getByRole('status').filter({ hasText: 'Document mentions are hidden, so the selection moved from the mention to this entity.' }).waitFor();
+  await entity.getByRole('heading', { name: name(C) }).waitFor();
+  // Showing the layer again keeps the entity and drops the notice.
+  await toggle.click();
+  await p.waitForURL(/layer=mentions/);
+  await p.getByRole('status').filter({ hasText: 'Document mentions are hidden' }).waitFor({ state: 'detached' });
   await entity.getByRole('heading', { name: name(C) }).waitFor();
   // A document selected while the layer is off says so, and offers the layer back.
   await p.goto(`${base}/graph?view=overview&sel=doc:7001`);

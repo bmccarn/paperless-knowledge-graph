@@ -24,12 +24,19 @@ export function readColors(element: Element): Colors {
 
 export interface ShapeState { selected: boolean; faded: boolean; hovered: boolean; keyboard: boolean; ringed: boolean }
 
+/** Shape paths by label and radius: a map frame paints thousands, and building each from its SVG string is costly. */
+const shapes = new Map<string, Path2D>();
+
 /** One entity's shape, icon and rings around (0, 0), in screen pixels. */
 export function paintShape(ctx: CanvasRenderingContext2D, label: string, r: number, colors: Colors, { selected, faded, hovered, keyboard, ringed }: ShapeState) {
   const { kind, outlined } = nodeKind(label);
   const extent = shapeExtent(label, r);
   const color = faded ? colors["graph-faded"] : kind === "unknown" ? colors["fg-subtle"] : colors[`cat-${kind}`];
-  const shape = (radius: number) => new Path2D(shapePath(label, radius));
+  const shape = (radius: number) => {
+    const key = `${label}|${radius}`;
+    if (!shapes.has(key)) shapes.set(key, new Path2D(shapePath(label, radius)));
+    return shapes.get(key)!;
+  };
   const ring = (path: Path2D, stroke: string, width: number, dash: number[] = []) => {
     ctx.setLineDash(dash);
     ctx.strokeStyle = stroke;

@@ -23,14 +23,15 @@ MENTIONS = [mention(1, 'a'), mention(1, 'c'), mention(2, 'a'), mention(2, 'owner
 
 
 class MentionTests(unittest.IsolatedAsyncioTestCase):
-    async def get(self, path, mentions=MENTIONS, owner='owner'):
+    async def get(self, path, mentions=MENTIONS, owner='owner', overview=None):
         store = GraphStore()
         session = AsyncMock()
         if isinstance(mentions, Exception):
             session.run.side_effect = mentions
         else:
             session.run.side_effect = lambda query, **params: rows(
-                mentions if ':MENTIONS' in query else [] if 'MATCH (d:Document)' in query else ARCHIVE)
+                mentions if ':MENTIONS' in query else [] if 'MATCH (d:Document)' in query
+                else overview.pop(0) if overview else ARCHIVE)
         store.driver = MagicMock()
         store.driver.session.return_value.__aenter__.return_value = session
         with patch.object(main, 'graph_store', store), \
@@ -74,6 +75,17 @@ class MentionTests(unittest.IsolatedAsyncioTestCase):
         relationships = await self.body('/graph/relationships')
         self.assertEqual(relationships['total'], 4)
         self.assertNotIn('1~a', {item['key'] for item in relationships['relationships']})
+
+    async def test_overview_summary_unchanged_beside_mentions(self):
+        node = lambda key: dict(id=key, label='Organization', name=key.upper(), evidence_doc_count=1, link_count=1,
+                                entity_links=1, document_links=1)
+        queued = [[node('a'), node('b'), node('owner')], ARCHIVE]
+        summary = await self.body('/graph/overview', mentions=MENTIONS, overview=queued)
+        self.assertEqual(set(summary), {'version', 'columns', 'nodes', 'links', 'link_columns', 'owner', 'unlinked', 'truncated'})
+        self.assertEqual((len(summary['nodes']), len(summary['links'])), (3, 2))
+        # Documents stay off the summary: the layer comes only from the mentions route.
+        self.assertFalse(any(row[1] == 'Document' for row in summary['nodes']))
+        self.assertEqual((await self.body('/graph/mentions'))['total'], 5)
 
     async def test_bad_parameters_and_access_failure_withhold_results(self):
         for query in ('limit=0', 'limit=5000', 'owner=maybe'):

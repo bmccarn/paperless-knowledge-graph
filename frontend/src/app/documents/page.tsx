@@ -35,6 +35,7 @@ import { Search, RefreshCw, Loader2, ExternalLink, ChevronRight, ArrowUp, ArrowD
 import type { GraphNode } from "@/lib/types";
 import { displayName } from "@/lib/graph-encoding";
 import { parseDocumentDate } from "@/lib/answer-state";
+import { PageTitle } from "@/components/page-title";
 
 interface DocumentRow extends GraphNode {
   entity_count?: number;
@@ -108,9 +109,12 @@ function SortHeader({ field, label, sortField, sortDir, onSort, className }: {
 
 export default function DocumentsPage() {
   return (
-    <Suspense fallback={null}>
-      <DocumentsTable />
-    </Suspense>
+    <>
+      <PageTitle name="Documents" />
+      <Suspense fallback={null}>
+        <DocumentsTable />
+      </Suspense>
+    </>
   );
 }
 

@@ -109,6 +109,15 @@ test("a question lost with its API process shows Interrupted to every reader, an
   const secondRetry = await interrupted(second.page);
   assert.equal((await counts()).engine_calls, 0, "Refresh and a second reader start no model call");
 
+  // A newer question that never reaches the server leaves Retry on the interrupted one.
+  const LATER = "Which renewal date does the synthetic notice show?";
+  await first.page.route("**/api/query/stream", route => route.abort());
+  await composer.fill(LATER);
+  await composer.press("Enter");
+  await first.page.getByText("The answer failed. Your question was not answered.").waitFor();
+  await first.page.unroute("**/api/query/stream");
+  assert.equal(await firstRetry.count(), 1);
+
   // Both readers retry at once, one by keyboard: one new attempt, followed by both, with a fresh timer.
   await firstRetry.focus();
   await Promise.all([first.page.keyboard.press("Enter"), secondRetry.click()]);
@@ -117,11 +126,17 @@ test("a question lost with its API process shows Interrupted to every reader, an
   assert.equal((await counts()).engine_calls, 1);
 
   assert.equal((await fetch(`${backend}/_test/release`, { method: "POST" })).status, 200);
+  const order = page => page.locator("h2.question, article[aria-label=Answer]").evaluateAll(nodes => nodes.map(node =>
+    node.tagName === "H2" ? node.textContent : node.querySelector("[data-status]")?.getAttribute("data-status")));
   for (const { page } of [first, second]) {
-    await page.getByRole("article", { name: "Answer" }).getByTestId("verdict").waitFor();
+    await page.locator("article[aria-label=Answer] [data-testid=verdict] [data-status]:not([data-status=failed]):not([data-status=interrupted])").waitFor();
     assert.equal(await page.getByRole("heading", { name: QUESTION, exact: true }).count(), 1);
     assert.equal(await page.getByText("Interrupted", { exact: true }).count(), 0);
   }
+  // The answer sits on the retried question's turn, above this tab's later unsent question.
+  const turns = await order(first.page);
+  assert.deepEqual([turns[0], turns[2], turns[3]], [QUESTION, LATER, "failed"]);
+  assert.notEqual(turns[1], "failed");
   const after = await counts();
   assert.deepEqual([after.engine_calls, after.workers, after.user_turns, after.answers], [1, 1, 2, 2]);
   assert.deepEqual([after.last_input.question, after.last_input.history, after.last_input.mode, after.last_input.model],

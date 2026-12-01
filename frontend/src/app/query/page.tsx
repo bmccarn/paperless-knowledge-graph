@@ -551,6 +551,10 @@ function QueryContent() {
 
     const userMsg: Message = { role: "user", content: q, timestamp: Date.now() };
     const newMessages = retry ? messages.filter(m => m.attempt !== retry) : [...messages, userMsg];
+    // A retry's outcome takes the retried outcome's place, right after its question, even if later turns follow.
+    const at = retry ? messages.findIndex(m => m.attempt === retry) : -1;
+    const withOutcome = (outcome: Message) => at < 0 ? [...newMessages, outcome]
+      : [...newMessages.slice(0, at), outcome, ...newMessages.slice(at)];
     setMessages(newMessages);
 
     const startTime = Date.now();
@@ -616,7 +620,7 @@ function QueryContent() {
       if (!completed) throw new Error("Stream ended before final verification");
       settlePending(convId, submissionId);
       const followUps = acc.follow_ups || [];
-      const allMessages = [...newMessages, snapshot()];
+      const allMessages = withOutcome(snapshot());
       setMessages(allMessages);
       clearStream();
       setFollowUpSuggestions(followUps);
@@ -668,7 +672,7 @@ function QueryContent() {
         if (!isCurrent()) return;
       }
       // Not accepted: the composer keeps the question, and Retry resends it with the same submission ID.
-      setMessages([...newMessages, { role: "assistant", content: "", failed: true, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }]);
+      setMessages(withOutcome({ role: "assistant", content: "", failed: true, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
       clearStream();
     } finally {
       if (isCurrent()) { busy.current = false; setLoading(false); }

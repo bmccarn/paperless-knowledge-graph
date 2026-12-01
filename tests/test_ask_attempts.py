@@ -37,6 +37,7 @@ class GatedEngine:
         self.release = asyncio.Event()
         self.behavior = "complete"
         self.hold_before_status = False
+        self.histories = []
 
     async def _run(self):
         self.calls += 1
@@ -54,10 +55,12 @@ class GatedEngine:
             payload.pop("finalization")
         return payload
 
-    async def query(self, *_args, **_kwargs):
+    async def query(self, *_args, **kwargs):
+        self.histories.append(kwargs.get("conversation_history"))
         return await self._run()
 
-    async def query_stream(self, *_args, **_kwargs):
+    async def query_stream(self, *_args, **kwargs):
+        self.histories.append(kwargs.get("conversation_history"))
         if self.hold_before_status:
             self.before_first_status.set()
             await self.release.wait()
@@ -362,8 +365,14 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(m["content"] for m in history.json()["messages"]), ["Old answer", "Old question"])
         self.assertEqual((await self.status(conv_id)).status_code, 404)
         self.engine.release.set()
-        self.assertEqual((await self.client.post("/query", json=self.body(conv_id, uuid.uuid4()))).status_code, 200)
-        self.assertEqual((await self.status(conv_id)).json()["state"], "succeeded")
+        for path in ("/query", "/query/stream"):
+            self.assertEqual((await self.client.post(path, json=self.body(conv_id, uuid.uuid4()))).status_code, 200)
+            self.assertEqual((await self.status(conv_id)).json()["state"], "succeeded")
+        # Each tracked query sees the earlier answers, read at admission, and not its own question.
+        first, second = self.engine.histories
+        self.assertEqual([m["content"] for m in first], ["Old question", "Old answer"])
+        self.assertEqual([m["content"] for m in second],
+                         ["Old question", "Old answer", "Synthetic question", final_payload()["answer"]])
 
 
 if __name__ == "__main__":

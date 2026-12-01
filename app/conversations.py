@@ -363,14 +363,18 @@ async def conversation_exists(conv_id: str) -> bool:
 async def get_conversation_history(conv_id: str, limit: int | None = 10) -> list[dict]:
     """Get recent model context; full saved conversations use get_conversation."""
     async with _pool.acquire() as conn:
-        msgs = await conn.fetch("""
-            SELECT role, content FROM conversation_messages
-            WHERE conversation_id = $1
-            ORDER BY created_at DESC
-            LIMIT $2
-        """, uuid.UUID(conv_id), limit)
-        # Return in chronological order
-        return [{"role": m["role"], "content": m["content"]} for m in reversed(msgs)]
+        return await _recent_history(conn, conv_id, limit)
+
+
+async def _recent_history(conn, conv_id: str, limit: int | None = 10) -> list[dict]:
+    msgs = await conn.fetch("""
+        SELECT role, content FROM conversation_messages
+        WHERE conversation_id = $1
+        ORDER BY created_at DESC
+        LIMIT $2
+    """, uuid.UUID(conv_id), limit)
+    # Return in chronological order
+    return [{"role": m["role"], "content": m["content"]} for m in reversed(msgs)]
 
 
 class AttemptConflict(Exception):
@@ -382,29 +386,35 @@ class AttemptConflict(Exception):
 
 
 async def start_attempt(conv_id: str, attempt_id: uuid.UUID, question: str, mode: str,
-                        submitted_model: Optional[str], resolved_model: str) -> dict:
-    """Save the question and its running attempt together, or neither."""
+                        submitted_model: Optional[str], resolved_model: str) -> list[dict]:
+    """Save the question and its running attempt together, or neither; return the history it follows."""
     digest = hashlib.sha256(json.dumps([conv_id, question, mode, submitted_model]).encode()).hexdigest()
     async with _pool.acquire() as conn:
         try:
             async with conn.transaction():
+                # One admission per conversation at a time, so a conflict names the attempt that caused it.
+                await conn.execute("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE", uuid.UUID(conv_id))
+                row = await conn.fetchrow(
+                    "SELECT conversation_id, request_digest, state FROM ask_attempts WHERE id = $1", attempt_id)
+                if row is not None:
+                    if str(row["conversation_id"]) == conv_id and row["request_digest"] == digest:
+                        raise AttemptConflict({"reason": "already_submitted", "attempt_id": str(attempt_id),
+                                               "state": row["state"]})
+                    raise AttemptConflict({"reason": "submission_id_reused"})
+                active = await conn.fetchval(
+                    "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
+                if active is not None:
+                    raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active)})
+                history = await _recent_history(conn, conv_id)
                 message = await _insert_message(conn, conv_id, "user", question)
                 await conn.execute("""
                     INSERT INTO ask_attempts (id, conversation_id, user_message_id, request_digest, mode, model)
                     VALUES ($1, $2, $3, $4, $5, $6)
                 """, attempt_id, uuid.UUID(conv_id), uuid.UUID(message["id"]), digest, mode, resolved_model)
-            return {"attempt_id": str(attempt_id), "user_message_id": message["id"]}
+            return history
         except asyncpg.UniqueViolationError:
-            pass
-        # A retry of a running ID breaks both constraints, so classify by reading, not by constraint name.
-        row = await conn.fetchrow("SELECT conversation_id, request_digest, state FROM ask_attempts WHERE id = $1", attempt_id)
-        if row is not None:
-            if str(row["conversation_id"]) == conv_id and row["request_digest"] == digest:
-                raise AttemptConflict({"reason": "already_submitted", "attempt_id": str(attempt_id), "state": row["state"]})
+            # The same ID was admitted at the same moment in another conversation.
             raise AttemptConflict({"reason": "submission_id_reused"})
-        active = await conn.fetchval(
-            "SELECT id FROM ask_attempts WHERE conversation_id = $1 AND state = 'running'", uuid.UUID(conv_id))
-        raise AttemptConflict({"reason": "attempt_active", "attempt_id": str(active) if active else None})
 
 
 async def set_attempt_step(attempt_id: str, step: str) -> None:

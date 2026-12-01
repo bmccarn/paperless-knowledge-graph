@@ -1052,18 +1052,20 @@ async def _existing_conversation_id(req: QueryRequest) -> Optional[str]:
     return conv_id
 
 
-async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> Optional[str]:
-    """Save the question with a running attempt for a tracked submission, before any model call."""
+async def _accept_attempt(req: QueryRequest, conv_id: Optional[str]) -> tuple[Optional[str], Optional[list]]:
+    """Save a tracked submission's question and running attempt before any model call.
+
+    Returns the attempt ID and the history read at admission, or (None, None) for an untracked request."""
     if req.submission_id is None:
-        return None
+        return None, None
     if conv_id is None:
         raise HTTPException(status_code=422, detail="submission_id requires conversation_id")
     try:
-        accepted = await conversations.start_attempt(
+        history = await conversations.start_attempt(
             conv_id, req.submission_id, req.question, req.mode, req.model, req.model or query_engine.model)
     except conversations.AttemptConflict as exc:
         raise HTTPException(status_code=409, detail=exc.detail)
-    return accepted["attempt_id"]
+    return str(req.submission_id), history
 
 
 async def _fail_attempt(attempt_id: Optional[str]) -> None:
@@ -1078,10 +1080,12 @@ async def _fail_attempt(attempt_id: Optional[str]) -> None:
 @app.post("/query")
 async def query(req: QueryRequest):
     conv_id = await _existing_conversation_id(req)
-    # Read history before a tracked submission saves its question.
-    conv_history = await conversations.get_conversation_history(conv_id) if conv_id else None
-    attempt_id = await _accept_attempt(req, conv_id)
+    attempt_id, conv_history = await _accept_attempt(req, conv_id)
     try:
+        # Get conversation history if conversation_id provided
+        if conv_id and attempt_id is None:
+            conv_history = await conversations.get_conversation_history(conv_id)
+
         result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
         paperless_base = settings.effective_paperless_external_url
         for source in result.get("sources", []):
@@ -1118,11 +1122,9 @@ async def query_stream(req: QueryRequest):
     """
 
     conv_id = await _existing_conversation_id(req)
-    conv_history = None
-    if conv_id:
-        conv_history = await conversations.get_conversation_history(conv_id)
-    attempt_id = await _accept_attempt(req, conv_id)
+    attempt_id, conv_history = await _accept_attempt(req, conv_id)
     if conv_id and attempt_id is None:
+        conv_history = await conversations.get_conversation_history(conv_id)
         await conversations.add_message(conv_id, "user", req.question)
 
     queue: asyncio.Queue = asyncio.Queue()

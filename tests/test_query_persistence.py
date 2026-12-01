@@ -244,6 +244,15 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.calls, 0)
         self.assertEqual(self.saved.messages, [])
 
+    async def test_history_read_failure_keeps_the_safe_query_error(self):
+        async def fail(*_args):
+            raise RuntimeError(f"Synthetic history failure at {GATEWAY}")
+        self.saved.get_conversation_history = fail
+        with self.assertLogs("app.main", "ERROR"):
+            response = await self.client.post("/query", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
+        self.assertEqual((response.status_code, response.json()), (500, {"detail": main.QUERY_FAILED}))
+        self.assertEqual(self.engine.calls, 0)
+
     async def test_query_without_conversation_runs_and_saves_nothing(self):
         ordinary = await self.client.post("/query", json={"question": "Synthetic question"})
         self.assertEqual(ordinary.status_code, 200, ordinary.text)

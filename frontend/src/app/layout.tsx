@@ -9,12 +9,14 @@ import { HistorySync } from "@/components/history-sync";
 import { Suspense } from "react";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
-const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
+// Empty Ask shows only Geist and Geist Serif, so Geist Mono and Source Serif 4 load on first use, not as preloads.
+const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"], preload: false });
 const sourceSerif = Source_Serif_4({
   variable: "--font-source-serif",
   subsets: ["latin"],
   style: ["normal", "italic"],
   axes: ["opsz"],
+  preload: false,
 });
 
 export const metadata: Metadata = {

@@ -42,7 +42,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
   const types = [...new Set([...DOCUMENT_TYPE_KEYS, ...Object.values(documents).flatMap(doc => doc.doc_type ? [doc.doc_type] : [])])];
   const toggle = (values: string[], key: string) => values.includes(key) ? values.filter(value => value !== key) : [...values, key];
   return <div className="space-y-5">
-    {overview && <p className="copy-14 text-fg-muted">The map does not use document dates, types or confidence. Families, support and evidence documents filter entity relationships; the owner filter applies to relationships and document mentions.</p>}
+    {overview && <p className="copy-14 text-fg-muted"><span>The map does not use document dates, types or confidence.</span> <span>Families, support and evidence documents filter entity relationships; the owner filter applies to relationships and document mentions.</span></p>}
     {path && <p className="copy-14 text-fg-muted">The path search does not use families, confidence, document counts, dates or types.</p>}
     <fieldset disabled={path} className={field}><legend>Relationship families{overview && <span className="font-normal text-fg-muted"> · entity relationships</span>}</legend>
       {FAMILIES.map(([key, name]) => <label key={key} className={row}>

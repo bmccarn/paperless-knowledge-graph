@@ -99,6 +99,7 @@ async function rapidStep(page, move, visited) {
     const entry = visited.find(entry => entry.url === location.href);
     return entry && document.title === entry.title && document.querySelector("h1")?.textContent === entry.h1;
   }, visited, { timeout: 5000 }).catch(async () => assert.fail(`page does not match its address: ${JSON.stringify(await shown(page))}`));
+  return page.url();
 }
 
 /** Opens every sidebar route, the Graph views and the gallery, then the missing route, and walks history both ways. */
@@ -126,7 +127,10 @@ async function historyWalk(page, openMissing, rapid = false) {
   await arrive("Page not found");
   const loads = documentLoads(page);
   for (const entry of visited.slice(0, -1).reverse()) await (rapid ? rapidStep(page, () => page.goBack(), visited) : traverse(page, () => page.goBack(), entry, loads));
-  for (const entry of visited.slice(1)) await (rapid ? rapidStep(page, () => page.goForward(), visited) : traverse(page, () => page.goForward(), entry, loads));
+  const forward = [];
+  for (const entry of visited.slice(1)) forward.push(await (rapid ? rapidStep(page, () => page.goForward(), visited) : traverse(page, () => page.goForward(), entry, loads)));
+  // A lost step may skip an entry, but Forward must still get past Hubs and Logs into Graph.
+  if (rapid) assert.ok(forward.some(url => new URL(url).pathname === "/graph"), `Forward never reached Graph: ${forward.join(" ")}`);
 }
 
 test("in-app navigation, Back and Forward update the title", { timeout: 90000 }, async t => {
@@ -230,7 +234,7 @@ test("an unsent Ask draft survives the catch-up", { timeout: 30000 }, async t =>
   assert.deepEqual(await recovery(page), { replaces: 1, sameDocument: true });
 });
 
-test("ordinary, slow and superseded navigation need no catch-up", { timeout: 40000 }, async t => {
+test("ordinary, slow and superseded navigation need no catch-up", { timeout: 60000 }, async t => {
   const page = await newPage(t);
   await page.goto(`${base}/query`);
   await expectTitle(page, "Ask");
@@ -245,16 +249,37 @@ test("ordinary, slow and superseded navigation need no catch-up", { timeout: 400
     await expectTitle(page, name);
   }
   // A slow navigation that Back supersedes before it arrives.
+  let held = 0;
   await page.route("**/*", async route => {
-    if (route.request().headers().rsc) await new Promise(resolve => setTimeout(resolve, 2000));
+    if (route.request().headers().rsc) { held++; await new Promise(resolve => setTimeout(resolve, 2000)); }
     await route.continue().catch(() => {});
   });
   await nav.getByRole("link", { name: "Logs", exact: true }).click();
   await page.goBack();
   await expectTitle(page, "Ask");
   await page.waitForTimeout(3500);
+  assert.ok(held > 0, "the Logs navigation was held");
   assert.equal(await page.title(), `Ask${suffix}`);
   assert.equal(new URL(page.url()).pathname, "/query");
+  assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });
+  await page.unroute("**/*");
+  // Back and Forward restore from Next's cache; the slow part is the page's own data, held past the catch-up delay.
+  await page.evaluate(() => window.next.router.push("/documents/101"));
+  await expectTitle(page, "January premium statement · Document 101");
+  await page.evaluate(() => window.next.router.push("/hubs"));
+  await expectTitle(page, "Hubs");
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  let detail = 0;
+  await page.route("**/api/document/101/detail", async route => { detail++; await released; await route.continue(); });
+  await page.goBack();
+  await expectTitle(page, "Loading document");
+  await page.waitForTimeout(2500);
+  assert.equal(detail, 1);
+  assert.equal(await page.title(), `Loading document${suffix}`);
+  release();
+  await expectTitle(page, "January premium statement · Document 101");
+  assert.equal(new URL(page.url()).pathname, "/documents/101");
   assert.deepEqual(await recovery(page), { replaces: 0, sameDocument: true });
 });
 

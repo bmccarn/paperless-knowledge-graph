@@ -41,10 +41,11 @@ test('filter URL round trip preserves view, selection, cross-links and date rang
   assert.equal(filters('from=2026-13&to=bad&minconf=nan&mindocs=-1').from, '');
 });
 test('Owner defaults follow the view and explicit overrides survive switches', () => {
-  for (const view of ['focus', 'timeline', 'table']) assert.equal(ownerHidden(filters(''), view), false);
-  for (const view of ['explore', 'path', 'overview']) assert.equal(ownerHidden(filters(''), view), true);
+  for (const view of ['focus', 'timeline', 'table', 'overview']) assert.equal(ownerHidden(filters(''), view), false);
+  for (const view of ['explore', 'path']) assert.equal(ownerHidden(filters(''), view), true);
+  assert.equal(ownerHidden(filters('owner=hide'), 'overview'), true);
   assert.equal(ownerHidden(filters('owner=show'), 'path'), false);
-  assert.equal(ownerHidden(filters('owner=show'), 'overview'), true);
+  assert.equal(ownerHidden(filters('owner=show'), 'overview'), false);
 });
 
 const { neighborhoodLayout, drawableLinks } = await import('../.test-build/graph-layout.js');
@@ -76,10 +77,11 @@ test('a retained secondary-family link keeps its neighbor in the original slot',
   assert.ok(result.links.some(link => link.key === 'focus~SECOND~0-0'));
   assert.deepEqual(result.nodes.find(node => node.id === '0-0'), layout.nodes.find(node => node.id === '0-0'));
 });
-test('Overview ignores the four disabled groups and always excludes owner endpoints', () => {
-  const active = filters('from=2030-01&dtype=medical_lab&minconf=1&noscore=0&owner=show');
+test('Overview ignores the three disabled groups and applies the owner filter', () => {
+  const active = filters('from=2030-01&dtype=medical_lab&minconf=1&noscore=0');
   assert.equal(filterLinks([link], docs, active, new Set(), 'overview').length, 1);
-  assert.equal(filterLinks([{ ...link, neighbor: { is_owner: true } }], docs, active, new Set(), 'overview').length, 0);
+  assert.equal(filterLinks([{ ...link, neighbor: { is_owner: true } }], docs, active, new Set(), 'overview').length, 1);
+  assert.equal(filterLinks([{ ...link, neighbor: { is_owner: true } }], docs, { ...active, owner: 'hide' }, new Set(), 'overview').length, 0);
 });
 
 test('Show more skips hidden links and reports only matching additions', async () => {

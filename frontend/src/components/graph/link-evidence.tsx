@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
  * the quote with both end names marked, the rationale of an inferred record and the document actions.
  * The summary draws the cards at once; quotes and rationale arrive from `GET /graph/link`.
  */
-export function LinkEvidence({ link, documents, names }: { link: SummaryLink; documents: NodeSummary["documents"]; names: string[] }) {
+export function LinkEvidence({ link, documents, names }: { link: Pick<SummaryLink, "key" | "records">; documents: NodeSummary["documents"]; names: string[] }) {
   const paperless = usePaperlessUrl();
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{ key: string; attempt: number; records: Map<number, LinkRecord> | null } | null>(null);

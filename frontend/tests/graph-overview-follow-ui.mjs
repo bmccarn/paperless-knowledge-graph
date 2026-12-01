@@ -137,6 +137,22 @@ try {
   assert.ok(selected.strokes.some(stroke => stroke.alpha < 0.5 && stroke.segments.length), 'unrelated lines fade');
   assert.ok(selected.texts.filter(text => FAMILY.test(text.text)).length <= kept.reduce((sum, stroke) => sum + stroke.segments.length, 0), 'only the selected entity\'s lines are named');
   await page.screenshot({ path: path.join(artifacts, 'entity-1440.png') });
+  // A pair opened from the entity's relationships: only their line stays, and no line end moves.
+  const full = shot => shot.strokes.filter(stroke => stroke.alpha === 1).flatMap(stroke => stroke.segments);
+  await entity.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').first().click();
+  await page.waitForURL(url => url.searchParams.get('sel')?.startsWith('pair:'));
+  await page.getByRole('region', { name: 'Inspector: relationships' }).getByRole('listitem').first().waitFor();
+  await settle();
+  const paired = await frame();
+  await anchored(zoomed, paired, 'selecting a pair');
+  assert.equal(full(paired).length, 1, 'only the pair\'s line stays at full strength');
+  assert.ok(full(paired).every(touches), 'the full-strength line is the selected entity\'s');
+  const pairUrl = page.url();
+  // The pair's first name follows back to the selected entity, in place.
+  await page.getByRole('region', { name: 'Inspector: relationships' }).getByRole('heading').getByRole('button').first().click();
+  await page.waitForURL(url => url.searchParams.get('sel') === new URL(pairUrl).searchParams.get('sel').slice(5).split('~')[0]);
+  await settle();
+  await anchored(zoomed, await frame(), 'following the pair back to its entity');
   await entity.getByRole('button', { name: 'Clear selection' }).click();
   await page.waitForURL(url => !url.searchParams.has('sel'));
   await settle();
@@ -205,8 +221,20 @@ try {
   await page.waitForURL(url => url.searchParams.get('sel') === 'nb-money-0');
   assert.equal(new URL(page.url()).searchParams.get('view'), 'overview', 'following a link keeps the archive map');
   await entity.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
-  // The inspector lists only the links the map draws: Harbor Mutual Insurance links only to the hidden owner.
+  // The inspector lists only the drawn links of the fixture's summary, whose only link for Harbor Mutual Insurance is to the owner.
+  await entity.getByRole('list', { name: 'Links of Harbor Mutual Insurance' }).getByText('Rowan Vale').waitFor();
+  await page.goto(`${base}/graph?view=overview&owner=hide&sel=nb-money-0`);
   await entity.getByText('No links to other entities.', { exact: true }).waitFor();
+
+  // A fresh entry on a pair highlights its line and fades the others.
+  await page.goto(pairUrl);
+  await page.getByRole('region', { name: 'Inspector: relationships' }).getByRole('listitem').first().waitFor();
+  await canvas.waitFor();
+  await settle();
+  const reloaded = await frame();
+  assert.equal(full(reloaded).length, 1, 'a fresh entry on a pair keeps only its line at full strength');
+  assert.ok(reloaded.strokes.some(stroke => stroke.alpha < 0.5 && stroke.segments.length), 'a fresh entry on a pair fades the other lines');
+  await page.screenshot({ path: path.join(artifacts, 'pair-1440.png') });
 
   // 6. Explicit links to the other views still open them.
   await page.goto(`${base}/graph?view=overview&sel=grp:nb-money-0`);

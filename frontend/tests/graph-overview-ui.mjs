@@ -161,7 +161,9 @@ try {
   await page.waitForURL(url => !url.searchParams.get('sel')?.startsWith('grp:'));
   const entity = page.getByRole('region', { name: 'Inspector: entity' });
   await entity.getByRole('heading', { name: 'Vehicle 1014' }).waitFor();
-  await entity.getByRole('button', { name: 'Harbor Mutual Insurance' }).click();
+  // The lead is also a neighbor row in Relationships, which opens the pair; the exact name is the group link.
+  await entity.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button', { name: /^Harbor Mutual Insurance/ }).waitFor();
+  await entity.getByRole('button', { name: 'Harbor Mutual Insurance', exact: true }).click();
   await page.waitForURL(url => url.searchParams.get('sel') === 'grp:nb-money-0');
   await group.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
   await page.screenshot({ path: path.join(artifacts, 'group-1440.png') });

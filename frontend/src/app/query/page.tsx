@@ -159,6 +159,10 @@ interface Message {
   query_time_ms?: number;
   /** No complete event arrived: a stream error, an HTTP error or a dropped stream. */
   failed?: boolean;
+  /** With `failed`: the server lost the worker before it answered. */
+  interrupted?: boolean;
+  /** With `failed`: the tracked attempt that Retry runs again, with its submitted settings. */
+  attempt?: RetryTarget;
   cached?: boolean;
   confidence?: number;
   evidence?: { score?: number; level?: string };
@@ -174,6 +178,8 @@ interface Message {
   finalization?: { disposition?: string; timeline?: TimelineReceipt; pipeline_version?: string; answer_verified?: boolean;
     question_coverage?: QuestionCoverageReceipt };
 }
+
+interface RetryTarget { id: string; mode: string; model: string }
 
 interface Conversation {
   id: string;
@@ -198,7 +204,7 @@ function writeDraft(id: string, text: string, onlyIf?: string) {
 
 // The Ask destination and, by conversation, the tracked submission not yet seen to finish, in this tab only.
 const TAB = "ask-tab";
-interface Pending { id: string; question: string; mode: QueryMode; model?: string }
+interface Pending { id: string; question: string; mode: QueryMode; model?: string; retryOf?: string }
 interface TabState { conversation?: string; pending?: Record<string, Pending> }
 function readTab(): TabState {
   try { return JSON.parse(sessionStorage.getItem(TAB) || "{}"); } catch { return {}; }
@@ -223,12 +229,14 @@ function newSubmissionId() {
 }
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Saved history; the failed attempt's question gets its failure right after it. Other unanswered questions stay as saved. */
+/** Saved history; a failed or interrupted attempt's question gets that outcome right after it. Other unanswered questions stay as saved. */
 function withFailure(messages: Message[], status: AttemptStatus | null): Message[] {
-  if (status?.state !== "failed") return messages;
+  if (status?.state !== "failed" && status?.state !== "interrupted") return messages;
   const at = messages.findIndex(m => m.id === status.question.message_id);
   if (at < 0 || messages[at + 1]?.role === "assistant") return messages;
-  return [...messages.slice(0, at + 1), { role: "assistant", content: "", failed: true }, ...messages.slice(at + 1)];
+  const outcome: Message = { role: "assistant", content: "", failed: true, interrupted: status.state === "interrupted",
+    attempt: { id: status.attempt_id, mode: status.mode, model: status.model } };
+  return [...messages.slice(0, at + 1), outcome, ...messages.slice(at + 1)];
 }
 
 /** The new conversation's composer text: unsent typed text wins over a draft link's text. */
@@ -478,8 +486,8 @@ function QueryContent() {
       if (!fresh) return undefined;
       history = fresh;
     }
-    // This tab's own earlier attempt keeps its failure when a newer attempt ends after it.
-    setMessages(withFailure(withFailure(history, earlier), status));
+    // This tab's own earlier attempt keeps its failure when a newer attempt ends after it; on a shared turn (a retry), the newer outcome wins.
+    setMessages(withFailure(withFailure(history, status), earlier));
     setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
     return history;
   };
@@ -509,7 +517,8 @@ function QueryContent() {
   };
   const handleNewConversation = () => showNewConversation("");
 
-  const handleSubmit = async (question?: string, mode: QueryMode = queryMode) => {
+  /** With `retry`, runs that tracked attempt's saved question again on its own turn instead of adding a turn. */
+  const handleSubmit = async (question?: string, mode: QueryMode = queryMode, retry?: RetryTarget) => {
     // Composer text stays, and stays saved, until the server accepts it.
     const text = input;
     const q = question || text.trim();
@@ -520,7 +529,7 @@ function QueryContent() {
     setLoading(true);
     clearStream();
     setFollowUpSuggestions([]);
-    setSubmitted({ mode, model: selectedModel || defaultModel });
+    setSubmitted(retry ? { mode: retry.mode, model: retry.model } : { mode, model: selectedModel || defaultModel });
 
     let convId = activeConversation.current;
     if (!convId) {
@@ -541,7 +550,11 @@ function QueryContent() {
     if (!isCurrent()) return;
 
     const userMsg: Message = { role: "user", content: q, timestamp: Date.now() };
-    const newMessages = [...messages, userMsg];
+    const newMessages = retry ? messages.filter(m => m.attempt !== retry) : [...messages, userMsg];
+    // A retry's outcome takes the retried outcome's place, right after its question, even if later turns follow.
+    const at = retry ? messages.findIndex(m => m.attempt === retry) : -1;
+    const withOutcome = (outcome: Message) => at < 0 ? [...newMessages, outcome]
+      : [...newMessages.slice(0, at), outcome, ...newMessages.slice(at)];
     setMessages(newMessages);
 
     const startTime = Date.now();
@@ -558,23 +571,24 @@ function QueryContent() {
       // Without a saved conversation the question is not sent; the failure below offers Retry.
       if (!convId) throw new Error("The conversation could not be saved");
       // A deliberate resend of a question whose acceptance was never confirmed keeps its ID, so the server runs it at most once.
-      let model = selectedModel || undefined;
+      let model = retry ? retry.model : selectedModel || undefined;
       const tab = readTab();
       const pending = tab.pending?.[convId];
       // A send made before the model list loaded omitted the model; the loaded default is the same request.
-      const reuse = pending && pending.question === q && pending.mode === mode
+      const reuse = pending && pending.question === q && pending.mode === mode && pending.retryOf === retry?.id
         && (pending.model === model || (pending.model === undefined && model === defaultModel));
       if (reuse) model = pending.model;
       submissionId = reuse ? pending.id : newSubmissionId();
-      writeTab({ conversation: convId, pending: { ...tab.pending, [convId]: { id: submissionId, question: q, mode, model } } });
+      writeTab({ conversation: convId, pending: { ...tab.pending, [convId]: { id: submissionId, question: q, mode, model, retryOf: retry?.id } } });
       const submitted = convId;
       const accepted = () => {
         // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
-        if (text.trim() !== q) return;
+        // A tracked Retry runs its saved question, so the composer holds an independent draft even if the text matches.
+        if (retry || text.trim() !== q) return;
         writeDraft(submitted, "", text);
         if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
       };
-      for await (const event of postQueryStream(q, convId, model, mode, accepted, submissionId)) {
+      for await (const event of postQueryStream(q, convId, model, mode, accepted, submissionId, retry?.id)) {
         if (!isCurrent()) return;
         switch (event.type) {
           case "status":
@@ -607,7 +621,7 @@ function QueryContent() {
       if (!completed) throw new Error("Stream ended before final verification");
       settlePending(convId, submissionId);
       const followUps = acc.follow_ups || [];
-      const allMessages = [...newMessages, snapshot()];
+      const allMessages = withOutcome(snapshot());
       setMessages(allMessages);
       clearStream();
       setFollowUpSuggestions(followUps);
@@ -637,7 +651,8 @@ function QueryContent() {
       if (e instanceof AttemptConflict) {
         if (convId) settlePending(convId, submissionId);
         attemptId = e.detail.attempt_id;
-        if (e.detail.reason === "attempt_active") {
+        // A losing retry follows the winning reader's attempt; its question is not a draft.
+        if (e.detail.reason === "attempt_active" && !retry) {
           // Another reader's question is running here: follow it, and keep this one as an editable draft.
           setMessages(messages);
           if (convId && text.trim() !== q) { setInput(q); writeDraft(convId, q); }
@@ -649,7 +664,7 @@ function QueryContent() {
           const status = await followAttempt(convId, attemptId, isCurrent, attemptId !== submissionId);
           if (status === undefined) return;
           if (status) {
-            if (status.attempt_id === submissionId) { settlePending(convId, submissionId); accepted(convId, q); }
+            if (status.attempt_id === submissionId) { settlePending(convId, submissionId); if (!retry) accepted(convId, q); }
             await showOutcome(convId, newMessages, status, isCurrent);
             if (isCurrent()) { clearStream(); loadConversations(); }
             return;
@@ -658,7 +673,7 @@ function QueryContent() {
         if (!isCurrent()) return;
       }
       // Not accepted: the composer keeps the question, and Retry resends it with the same submission ID.
-      setMessages([...newMessages, { role: "assistant", content: "", failed: true, timestamp: Date.now(), queryTime: Date.now() - startTime }]);
+      setMessages(withOutcome({ role: "assistant", content: "", failed: true, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
       clearStream();
     } finally {
       if (isCurrent()) { busy.current = false; setLoading(false); }
@@ -738,11 +753,11 @@ function QueryContent() {
         ownStatus = own;
         if (own) {
           settlePending(conv.id, mine.id);
-          accepted(conv.id, mine.question);
+          if (!mine.retryOf) accepted(conv.id, mine.question);
           // Its outcome shows now, even if a newer attempt runs after it.
           history = await showOutcome(conv.id, history, own, isCurrent);
           if (!history) return;
-        } else if (!draft || draft === mine.question) {
+        } else if (!mine.retryOf && (!draft || draft === mine.question)) {
           // Never accepted and not edited since: offer it again with its settings. Send reuses its submission ID.
           setInput(mine.question);
           writeDraft(conv.id, mine.question);
@@ -914,11 +929,17 @@ function QueryContent() {
                 : { ...s, doc_type: msg.evidence_pack?.items?.find(item => item.document_id === s.document_id && item.doc_type)?.doc_type });
               return (
               <article key={i} aria-label="Answer" className="space-y-4 @min-[58rem]:pr-[356px]">
-                {view.state === "failed" ? (
-                  <Alert variant="destructive" className="[&_[data-testid=verdict]]:border-0 [&_[data-testid=verdict]]:p-0">
+                {view.state === "failed" || view.state === "interrupted" ? (
+                  <Alert variant={view.state === "failed" ? "destructive" : "warning"} className="[&_[data-testid=verdict]]:border-0 [&_[data-testid=verdict]]:p-0">
                     <AlertDescription className="gap-3">
                       {verdict}
-                      {question && <Button size="sm" onClick={() => handleSubmit(question)} disabled={loading}>Retry</Button>}
+                      {msg.attempt && <p className="label-12 [overflow-wrap:anywhere]">
+                        Asked in {modeName(msg.attempt.mode)} mode with {models.find(m => m.id === msg.attempt?.model)?.name ?? msg.attempt.model}
+                      </p>}
+                      {/* A tracked attempt can be retried only while it is the latest: a later answer or tracked outcome means a newer attempt. */}
+                      {question && (!msg.attempt || !messages.slice(i + 1).some(m => m.role === "assistant" && (!m.failed || m.attempt)))
+                        && <Button size="sm" onClick={() => msg.attempt
+                        ? handleSubmit(question, msg.attempt.mode as QueryMode, msg.attempt) : handleSubmit(question)} disabled={loading}>Retry</Button>}
                     </AlertDescription>
                   </Alert>
                 ) : verdict}

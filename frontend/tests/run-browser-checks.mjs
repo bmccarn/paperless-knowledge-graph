@@ -69,11 +69,13 @@ try {
   let failed = false;
   if (process.env.STORAGE_TEST_DSN) {
     const apiPort = await freePort();
-    const api = start(process.env.PYTHON || "python3", ["../tests/ask_browser_server.py", "--port", String(apiPort)]);
+    // The check replaces this process with another on the same port and schema.
+    const schema = `ask_browser_${process.pid}_${apiPort}`;
+    const api = start(process.env.PYTHON || "python3", ["../tests/ask_browser_server.py", "--port", String(apiPort), "--schema", schema]);
     const backend = `http://127.0.0.1:${apiPort}`;
     await ready(`${backend}/_fixture`, api, "paperless-ask-real-api-v1");
     const check = start(process.execPath, ["--test", "tests/ask-restore-real-ui.mjs"], {
-      UI_TEST_BASE_URL: await frontendFor(backend, "paperless-ask-real-api-v1"), ASK_TEST_BACKEND: backend,
+      UI_TEST_BASE_URL: await frontendFor(backend, "paperless-ask-real-api-v1"), ASK_TEST_BACKEND: backend, ASK_TEST_SCHEMA: schema,
       UI_TEST_ARTIFACTS: path.join(artifacts, "ask-restore-real-ui"),
     });
     if (await check.done !== 0) { console.error("ask-restore-real-ui failed"); failed = true; }

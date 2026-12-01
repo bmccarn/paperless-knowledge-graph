@@ -1,5 +1,5 @@
 /** Answer states and evidence levels. The state comes from the backend disposition, never from the answer text. */
-export type AnswerState = "verified" | "documented" | "partial" | "withheld" | "not_checked" | "retry" | "failed";
+export type AnswerState = "verified" | "documented" | "partial" | "withheld" | "not_checked" | "retry" | "failed" | "interrupted";
 export type ClaimResult = "supported" | "unsupported" | "conflicting" | "left_out";
 export type EvidenceLevel = "high" | "medium" | "low";
 
@@ -48,6 +48,8 @@ export interface AnswerMessage {
   content: string;
   /** Set by the page when no complete event arrived. */
   failed?: boolean;
+  /** With `failed`: the server lost the worker (a restart) before it answered. */
+  interrupted?: boolean;
   confidence?: number;
   evidence?: { score?: number; level?: string };
   finalization?: { disposition?: string };
@@ -123,6 +125,9 @@ function reasonFor(state: AnswerState, m: AnswerMessage): string {
 
 /** State, reason, evidence level and the prose to show (null when the state shows no answer text). */
 export function answerView(m: AnswerMessage): { state: AnswerState; reason: string; level?: EvidenceLevel; prose: string | null } {
+  if (m.failed && m.interrupted) {
+    return { state: "interrupted", reason: "The query stopped before an answer was saved. Your question was not answered.", prose: null };
+  }
   const { state, reason } = answerState(m.failed ? null : m);
   const sent = m.evidence?.level;
   const level = state === "failed" ? undefined

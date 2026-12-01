@@ -196,20 +196,22 @@ function writeDraft(id: string, text: string, onlyIf?: string) {
   try { sessionStorage.setItem(DRAFTS, JSON.stringify(drafts)); } catch { /* storage unavailable: the text stays on screen */ }
 }
 
-// The Ask destination and the tracked submission not yet seen to finish, in this tab only.
+// The Ask destination and, by conversation, the tracked submission not yet seen to finish, in this tab only.
 const TAB = "ask-tab";
-interface Pending { id: string; conversation: string; question: string; mode: QueryMode; model?: string }
-interface TabState { conversation?: string; pending?: Pending }
+interface Pending { id: string; question: string; mode: QueryMode; model?: string }
+interface TabState { conversation?: string; pending?: Record<string, Pending> }
 function readTab(): TabState {
   try { return JSON.parse(sessionStorage.getItem(TAB) || "{}"); } catch { return {}; }
 }
 function writeTab(tab: TabState) {
   try { sessionStorage.setItem(TAB, JSON.stringify(tab)); } catch { /* storage unavailable: a reload opens a new conversation */ }
 }
-/** Forgets the pending submission once the server has decided it. */
-function settlePending(id: string) {
+/** Forgets the conversation's pending submission once the server has decided it. */
+function settlePending(convId: string, id: string) {
   const tab = readTab();
-  if (tab.pending?.id === id) writeTab({ conversation: tab.conversation });
+  if (tab.pending?.[convId]?.id !== id) return;
+  delete tab.pending[convId];
+  writeTab(tab);
 }
 /** A version 4 UUID; crypto.randomUUID needs a secure context, and the app may be served over plain HTTP. */
 function newSubmissionId() {
@@ -557,21 +559,16 @@ function QueryContent() {
       if (!convId) throw new Error("The conversation could not be saved");
       // A deliberate resend of a question whose acceptance was never confirmed keeps its ID, so the server runs it at most once.
       let model = selectedModel || undefined;
-      const { pending } = readTab();
+      const tab = readTab();
+      const pending = tab.pending?.[convId];
       // A send made before the model list loaded omitted the model; the loaded default is the same request.
-      const reuse = pending && pending.conversation === convId && pending.question === q && pending.mode === mode
+      const reuse = pending && pending.question === q && pending.mode === mode
         && (pending.model === model || (pending.model === undefined && model === defaultModel));
       if (reuse) model = pending.model;
       submissionId = reuse ? pending.id : newSubmissionId();
-      writeTab({ conversation: convId, pending: { id: submissionId, conversation: convId, question: q, mode, model } });
+      writeTab({ conversation: convId, pending: { ...tab.pending, [convId]: { id: submissionId, question: q, mode, model } } });
       const submitted = convId;
-      const accepted = () => {
-        // A suggestion leaves unrelated text; Retry of the composer's own question clears it.
-        if (text.trim() !== q) return;
-        writeDraft(submitted, "", text);
-        if (activeConversation.current === submitted) setInput(current => current === text ? "" : current);
-      };
-      for await (const event of postQueryStream(q, convId, model, mode, accepted, submissionId)) {
+      for await (const event of postQueryStream(q, convId, model, mode, () => accepted(submitted, q), submissionId)) {
         if (!isCurrent()) return;
         switch (event.type) {
           case "status":
@@ -602,7 +599,7 @@ function QueryContent() {
 
       if (!isCurrent()) return;
       if (!completed) throw new Error("Stream ended before final verification");
-      settlePending(submissionId);
+      settlePending(convId, submissionId);
       const followUps = acc.follow_ups || [];
       const allMessages = [...newMessages, snapshot()];
       setMessages(allMessages);
@@ -632,7 +629,7 @@ function QueryContent() {
       // The server decides what happened: read the attempt instead of guessing from the broken stream.
       let attemptId: string | undefined = submissionId || undefined;
       if (e instanceof AttemptConflict) {
-        settlePending(submissionId);
+        if (convId) settlePending(convId, submissionId);
         attemptId = e.detail.attempt_id;
         if (e.detail.reason === "attempt_active") {
           // Another reader's question is running here: follow it, and keep this one as an editable draft.
@@ -646,7 +643,7 @@ function QueryContent() {
           const status = await followAttempt(convId, attemptId, isCurrent, attemptId !== submissionId);
           if (status === undefined) return;
           if (status) {
-            if (status.attempt_id === submissionId) { settlePending(submissionId); accepted(convId, q); }
+            if (status.attempt_id === submissionId) { settlePending(convId, submissionId); accepted(convId, q); }
             await showOutcome(convId, newMessages, status, isCurrent);
             if (isCurrent()) { clearStream(); loadConversations(); }
             return;
@@ -725,8 +722,7 @@ function QueryContent() {
       setMessages(history);
       setShowHistory(false);
       // Send stays disabled until the status reads show whether a question is still running here.
-      const { pending } = readTab();
-      const mine = pending?.conversation === conv.id ? pending : undefined;
+      const mine = readTab().pending?.[conv.id];
       let ownStatus: AttemptStatus | null = null;
       if (mine) {
         // The first history read can precede the question's admission, so the status supplies it if needed.
@@ -735,7 +731,7 @@ function QueryContent() {
         const draft = (readDrafts()[conv.id] ?? "").trim();
         ownStatus = own;
         if (own) {
-          settlePending(mine.id);
+          settlePending(conv.id, mine.id);
           accepted(conv.id, mine.question);
           // Its outcome shows now, even if a newer attempt runs after it.
           history = await showOutcome(conv.id, history, own, isCurrent);

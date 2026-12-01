@@ -198,7 +198,7 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   const winnerTab = await askPage(context);
   await winnerTab.page.goto(`${base}/query`);
   await winnerTab.page.evaluate(([conversation, id]) => sessionStorage.setItem("ask-tab", JSON.stringify({ conversation,
-    pending: { id, conversation, question: "Winning question hold", mode: "strict" } })), [conversation, firstAttempt]);
+    pending: { [conversation]: { id, question: "Winning question hold", mode: "strict" } } })), [conversation, firstAttempt]);
   await winnerTab.page.reload();
   await winnerTab.status.getByText(STEP).waitFor();
   assert.equal(await winnerTab.composer.isDisabled(), true);
@@ -251,6 +251,15 @@ test("restoring blocks Send, a losing race keeps its draft, and a lost response 
   await ready();
   assert.equal(await composer.inputValue(), "Edited after the failure");
   await composer.fill("Unconfirmed question");
+  // An unconfirmed send in another conversation keeps this conversation's submission ID.
+  await page.getByRole("button", { name: "New conversation", exact: true }).first().click();
+  await composer.fill("Other conversation question");
+  await composer.press("Enter");
+  await page.getByText(FAILED).waitFor();
+  await ready();
+  await page.goto(`${base}/query?conversation=${conversation}`);
+  await ready();
+  assert.equal(await composer.inputValue(), "Unconfirmed question");
   // The edit is newer than the failed send, so the settings are chosen again with it.
   await page.getByRole("group", { name: "Query mode" }).getByRole("button", { name: "Timeline", exact: true }).click();
   await page.unroute("**/api/query/stream");

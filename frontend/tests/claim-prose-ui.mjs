@@ -83,6 +83,33 @@ test("selecting claim 2 marks the claim and its note; a claim number scrolls to 
   assert.ok(await note.evaluate(element => { const r = element.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }));
 });
 
+test("expanded margin notes end before the source links on a wide screen", async t => {
+  const { answer } = await ask(t, 1920, "What changed? real-answer");
+  const note = answer.getByRole("note", { name: "Claim 1 source" });
+  await answer.getByRole("button", { name: "Claim 1", exact: true }).click();
+  await note.getByRole("button", { name: /more/ }).click();
+  const { lastNote, firstSource } = await answer.evaluate(article => ({
+    lastNote: Math.max(...Array.from(article.querySelectorAll('[role="note"]'), el => el.getBoundingClientRect().bottom)),
+    firstSource: article.querySelector('[aria-label="Sources"]').getBoundingClientRect().top,
+  }));
+  assert.ok(lastNote <= firstSource, "all expanded notes clear Sources");
+  await answer.getByRole("region", { name: "Sources" }).getByRole("button").first().click();
+  await answer.page().getByRole("dialog").waitFor();
+});
+
+test("an unbroken filename fits its source row at 320 px", async t => {
+  const { answer } = await ask(t, 320);
+  const row = answer.getByRole("region", { name: "Sources" }).getByRole("listitem").first();
+  const fits = await row.evaluate(item => {
+    const title = item.querySelector("button");
+    title.textContent = "Attachment_" + "Q3FY2026_".repeat(12) + ".pdf";
+    const text = document.createRange();
+    text.selectNodeContents(title);
+    return text.getBoundingClientRect().right <= item.getBoundingClientRect().right + 1;
+  });
+  assert.ok(fits, "the filename wraps inside the row");
+});
+
 test("at 1024 px the notes run inline under their claims", async t => {
   const { page, answer } = await ask(t, 1024);
   const layout = await answer.locator('[id^="answer-"]').evaluate(element => [1, 2, 3].map(n => ({

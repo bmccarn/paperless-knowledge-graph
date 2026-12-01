@@ -49,7 +49,7 @@ export function MarginNote({ id, n, claim, sourceDates, active, onSelect }: {
   const hidden = references.length - NOTE_REFERENCES;
   return (
     <span id={id} role="note" aria-label={`Claim ${n} source`} aria-current={active || undefined} tabIndex={0} onFocus={onSelect} onClick={onSelect}
-      className="mt-1.5 mb-3.5 block border-l-2 border-(--st-line) pl-3 font-sans label-12 leading-[18px] text-fg-muted not-italic font-normal aria-[current=true]:border-mark-line max-md:not-aria-[current=true]:hidden @min-[58rem]:float-right @min-[58rem]:clear-right @min-[58rem]:mt-0.5 @min-[58rem]:-mr-[356px] @min-[58rem]:w-[300px]">
+      className="mt-1.5 mb-3.5 block wrap-anywhere border-l-2 border-(--st-line) pl-3 font-sans label-12 leading-[18px] text-fg-muted not-italic font-normal aria-[current=true]:border-mark-line max-md:not-aria-[current=true]:hidden @min-[58rem]:float-right @min-[58rem]:clear-right @min-[58rem]:mt-0.5 @min-[58rem]:-mr-[356px] @min-[58rem]:w-[300px]">
       <span className="mb-0.5 flex items-center gap-1.5">
         <span className="mr-0.5 font-semibold tabular-nums">{n}</span>
         <StatusLabel status={result} size="sm" />
@@ -143,6 +143,6 @@ export function ClaimProse({ id, text, state, claims = [], sourceDates, active, 
   }
   return (
     <div id={id} tabIndex={-1} style={{ "--st-line": STATUSES[state].line } as CSSProperties}
-      className="prose space-y-2 scroll-mt-4">{elements}</div>
+      className="prose flow-root space-y-2 scroll-mt-4">{elements}</div>
   );
 }

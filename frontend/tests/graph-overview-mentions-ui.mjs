@@ -241,6 +241,15 @@ try {
   const back = await camera();
   assert.ok(Math.abs(back[0] - moved[0]) < 1e-9 && Math.abs(back[1] - moved[1]) <= 0.5 && Math.abs(back[2] - moved[2]) <= 0.5,
     `the camera returns to ${moved.join(', ')}, not ${back.join(', ')}`);
+  // With the map drawn, the phone width replaces it with the group list; back at full width the camera returns.
+  await p.setViewportSize({ width: 700, height: 900 });
+  await p.getByRole('img', { name: /^Map of the archive:/ }).waitFor({ state: 'detached' });
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await p.getByRole('img', { name: /^Map of the archive:/ }).waitFor();
+  await settle();
+  const wide = await camera();
+  assert.ok(Math.abs(wide[0] - back[0]) < 1e-9 && Math.abs(wide[1] - back[1]) <= 0.5 && Math.abs(wide[2] - back[2]) <= 0.5,
+    `after the phone list the camera returns to ${back.join(', ')}, not ${wide.join(', ')}`);
 
   // 6. Separate counts, and the owner filter applies to both layers; the other filters are labeled as relationship filters.
   requests.length = 0;

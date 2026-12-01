@@ -1374,7 +1374,7 @@ async def graph_node(node_uuid: str, summary: bool = False):
         # A Document's name is its title; one not confirmed readable keeps its id only.
         listed = {f"doc-{doc_id}" for doc_id in readable}
         for item in [node["focus"], *(link["neighbor"] for link in node["links"])]:
-            if item["label"] == "Document" and item["id"] not in listed:
+            if (item["label"] == "Document" or str(item["id"]).startswith("doc-")) and item["id"] not in listed:
                 item["name"] = ""
     return node
 

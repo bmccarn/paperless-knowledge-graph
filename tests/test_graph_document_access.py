@@ -33,6 +33,9 @@ def summary():
              'neighbor': {'id': 'doc-11', 'label': 'Document', 'name': READABLE['title']}},
             {'key': 'doc-12~MENTIONS~org-a', 'type': 'MENTIONS', 'records': [],
              'neighbor': {'id': 'doc-12', 'label': 'Document', 'name': HIDDEN['title']}},
+            # A Document node whose first label is another one.
+            {'key': 'doc-12~REFERS_TO~org-a', 'type': 'REFERS_TO', 'records': [],
+             'neighbor': {'id': 'doc-12', 'label': 'Letter', 'name': HIDDEN['title']}},
         ],
         'documents': documents(), 'owner_status': 'found', 'owner_match_count': 1, 'owner_duplicates': [],
     }
@@ -93,8 +96,8 @@ class DocumentAccessTests(unittest.IsolatedAsyncioTestCase):
                          {key: expected[key] for key in ('version', 'total', 'next', 'relationships', 'nodes')})
         self.assertEqual(body['documents'], {'11': READABLE, '12': BLANK})
         body, _ = await self.get('/graph/node/org-a?summary=1', 'get_node_summary', summary(), listed([11]))
-        self.assertEqual([link['records'] for link in body['links']], [RECORDS, [], []])
-        self.assertEqual([link['neighbor']['name'] for link in body['links']], ['Synthetic B', READABLE['title'], ''])
+        self.assertEqual([link['records'] for link in body['links']], [RECORDS, [], [], []])
+        self.assertEqual([link['neighbor']['name'] for link in body['links']], ['Synthetic B', READABLE['title'], '', ''])
         body, _ = await self.get('/graph/link?source=org-a&type=PAYS&target=org-b', 'get_link', link(), listed([11]))
         self.assertEqual(body['records'][1], {**RECORDS[1], 'quotes': [], 'rationale': None})
 
@@ -111,6 +114,17 @@ class DocumentAccessTests(unittest.IsolatedAsyncioTestCase):
                     if 'documents' in body:
                         self.assertEqual(body['documents'], {'11': BLANK, '12': BLANK})
                     self.assertNotIn('Synthetic readable quote', text)
+
+
+    async def test_a_malformed_batch_confirms_none_of_its_ids_and_other_batches_stay(self):
+        for malformed in (None, [], {'next': None}, {'next': None, 'results': {'id': 250}},
+                          {'next': None, 'results': [{'id': '250'}, {'id': True}, 250]}):
+            with self.subTest(malformed=malformed):
+                answers = {'1': listed([1]), '201': malformed}
+                fetch = AsyncMock(side_effect=lambda path, params: answers[params['id__in'].split(',')[0]])
+                with patch.object(main.paperless_client, '_get', fetch):
+                    self.assertEqual(await main.paperless_client.visible_document_ids(range(1, 401)), {1})
+                self.assertEqual(fetch.await_count, 2)
 
 
 if __name__ == '__main__':

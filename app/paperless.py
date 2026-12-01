@@ -77,9 +77,10 @@ class PaperlessClient:
                     "id__in": ",".join(map(str, batch)), "fields": "id", "page_size": len(batch)})
             except (httpx.HTTPError, ValueError):
                 return set()
-            if page.get("next"):
+            results = page.get("results") if isinstance(page, dict) and not page.get("next") else None
+            if not isinstance(results, list):
                 return set()
-            return {row.get("id") for row in page.get("results") or [] if isinstance(row, dict)} & set(batch)
+            return {row["id"] for row in results if isinstance(row, dict) and type(row.get("id")) is int} & set(batch)
 
         found = await asyncio.gather(*(confirmed(ids[at:at + 200]) for at in range(0, len(ids), 200)))
         return set().union(*found)

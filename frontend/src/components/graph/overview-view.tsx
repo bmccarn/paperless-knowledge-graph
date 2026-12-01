@@ -179,7 +179,7 @@ function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean
   if (total !== null) {
     parts.push(`${count(total)} ${total === 1 ? "relationship matches" : "relationships match"} the filters.`);
     // A line stands for every relationship of its pair, so the drawn count is of relationships, not lines.
-    parts.push(`${complete ? `All ${count(loaded)}` : count(loaded)} loaded: ${count(represented)} drawn on the map, ${count(omitted)} omitted.`);
+    parts.push(`${complete ? `All ${count(loaded)}` : count(loaded)} loaded: ${count(represented)} drawn at this density, ${count(omitted)} omitted.`);
     if (!complete && total > loaded) parts.push(`${count(total - loaded)} not loaded yet.`);
   }
   if (error) parts.push(total !== null ? "Loading more matches stopped." : restarts ? "The archive kept changing while matches loaded." : "The relationship count did not load.");
@@ -594,7 +594,8 @@ export function OverviewPage() {
                     onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
                     {matches.error ? "Retry loading matches" : "Show every match"}
                   </Button>
-                  <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedOpen} onClick={() => setOmittedOpen(value => !value)}>
+                  <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedOpen && !state.selection}
+                    onClick={() => { if (omittedOpen && !state.selection) setOmittedOpen(false); else { setOmittedOpen(true); navigate({ selection: null }); } }}>
                     Omitted {count(counts.omitted)}
                   </Button>
                 </div>

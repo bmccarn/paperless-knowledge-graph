@@ -63,7 +63,7 @@ const fresh = (key: string, all = false, restarts = 0): Run => ({ key, token: {}
  * Every relationship that matches the filters, page by page, for the map's counts. The first page loads at once; `more`
  * loads one more and `all` loads the rest. A failed page keeps the pages before it, and Retry asks for that page again.
  * A new query starts a new run and drops any page the old one still waits for. A page from a changed archive (another
- * `version`) starts the run again from its first page, so the load is never complete across two archives.
+ * `version` or filtered total) starts the run again from its first page, so the load is never complete across two archives.
  */
 export function useMatches(params: Record<string, string>) {
   const key = JSON.stringify(params);
@@ -81,7 +81,8 @@ export function useMatches(params: Record<string, string>) {
     });
     getGraphRelationships({ ...JSON.parse(key), limit: MATCH_PAGE, ...(after ? { after } : {}) }).then(
       page => apply(current => {
-        if (current.pages.length && page.version !== current.pages[0].version)
+        // `version` covers the archive's relationship keys; an edit to support or documents changes only the filtered total.
+        if (current.pages.length && (page.version !== current.pages[0].version || page.total !== current.pages[0].total))
           return current.restarts + 1 >= RESTARTS
             ? { ...fresh(key, current.all, current.restarts + 1), after: null, error: "The archive kept changing while the matches loaded." }
             : fresh(key, current.all, current.restarts + 1);
@@ -101,7 +102,7 @@ export function useMatches(params: Record<string, string>) {
   const next = last?.next ?? null;
   return {
     relationships, nodes, total: run.pages[0]?.total ?? null, loading: run.after !== null && !run.error, error: run.error,
-    restarts: run.restarts, complete: !!last && !next && !run.error && run.after === null,
+    restarts: run.restarts, complete: !!last && !next && !run.error && run.after === null && relationships.length === last.total,
     more: next && run.after === null && !run.error ? () => setRun({ ...run, after: next }) : null,
     all: () => setRun(run.after === null && !run.error && next ? { ...run, all: true, after: next } : { ...run, all: true }),
     /** Asks again for the page that failed; `all` then also loads the rest. */

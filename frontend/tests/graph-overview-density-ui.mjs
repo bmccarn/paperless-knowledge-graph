@@ -158,12 +158,12 @@ try {
 
   // 1. Low density: counts distinguish loaded, drawn and omitted; the omitted list is every match without a line.
   await open();
-  assert.match(await caption(), /4,372 relationships match the filters\. 1,000 loaded: [\d,]+ drawn on the map, [\d,]+ omitted\. 3,372 not loaded yet\./);
+  assert.match(await caption(), /4,372 relationships match the filters\. 1,000 loaded: [\d,]+ drawn at this density, [\d,]+ omitted\. 3,372 not loaded yet\./);
   await p.getByRole('button', { name: /^Omitted / }).click();
   const low = await omittedKeys();
   assert.equal(new Set(low).size, low.length, 'no omitted row repeats');
   assert.deepEqual(new Set(low), new Set([...data.weak, ...data.offMap]), 'omitted = matching - represented: the 4 lightest ring links and every off-map match');
-  assert.match(await caption(), /All 4,372 loaded: 268 drawn on the map, 4,104 omitted\./);
+  assert.match(await caption(), /All 4,372 loaded: 268 drawn at this density, 4,104 omitted\./);
   assert.equal((await p.getByRole('button', { name: /^Omitted / }).textContent()).trim(), 'Omitted 4,104');
   await p.screenshot({ path: path.join(artifacts, 'low-omitted.png') });
 
@@ -186,7 +186,7 @@ try {
   const afterEnds = ends(after);
   assert.ok(ends(before).every(point => near(point, afterEnds)), 'every line end of the low density frame is still drawn');
   assert.equal(after.segments.length - before.segments.length, 4, 'Full adds the four omitted ring links');
-  assert.match(await caption(), /All 4,372 loaded: 272 drawn on the map, 4,100 omitted\./);
+  assert.match(await caption(), /All 4,372 loaded: 272 drawn at this density, 4,100 omitted\./);
   await p.getByRole('button', { name: /^Omitted / }).click();
   assert.deepEqual(new Set(await omittedKeys()), new Set(data.offMap), 'Full omits only the matches whose ends are off the map');
   await p.getByRole('button', { name: 'Close omitted relationships' }).click();
@@ -197,6 +197,12 @@ try {
   const pair = p.getByRole('region', { name: 'Inspector: relationships' });
   await pair.getByText('3 relationships match the filters.', { exact: false }).waitFor();
   assert.equal(await pair.getByRole('list', { name: 'Individual relationships' }).getByRole('listitem').count(), 3);
+  // Omitted replaces the open inspector and clears the selection.
+  await p.getByRole('button', { name: /^Omitted / }).click();
+  await p.getByRole('region', { name: 'Inspector: omitted relationships' }).waitFor();
+  assert.equal(new URL(p.url()).searchParams.get('sel'), null);
+  assert.equal(await p.getByRole('button', { name: /^Omitted / }).getAttribute('aria-pressed'), 'true');
+  await p.getByRole('button', { name: 'Close omitted relationships' }).click();
   await p.getByRole('button', { name: 'Show every match' }).click();
   await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
   await settle();
@@ -220,7 +226,7 @@ try {
   await open('&density=full');
   await p.getByRole('button', { name: 'Show every match' }).click();
   await p.getByRole('button', { name: 'Retry loading matches' }).waitFor();
-  assert.match(await caption(), /2,000 loaded: [\d,]+ drawn on the map, [\d,]+ omitted\. 2,372 not loaded yet\. Loading more matches stopped\./);
+  assert.match(await caption(), /2,000 loaded: [\d,]+ drawn at this density, [\d,]+ omitted\. 2,372 not loaded yet\. Loading more matches stopped\./);
   assert.doesNotMatch(await caption(), /All /);
   await p.getByRole('button', { name: 'Retry loading matches' }).click();
   await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
@@ -251,7 +257,7 @@ try {
   await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
   release();
   await p.waitForTimeout(500);
-  assert.match(await caption(), /4,372 relationships match the filters\. All 4,372 loaded: 272 drawn on the map, 4,100 omitted\./);
+  assert.match(await caption(), /4,372 relationships match the filters\. All 4,372 loaded: 272 drawn at this density, 4,100 omitted\./);
   hook = async () => {};
 
   // 6. An archive that changes during paging is loaded again from its first page; one that keeps changing never completes.
@@ -269,6 +275,19 @@ try {
   assert.doesNotMatch(await caption(), /All [\d,]+ loaded/, 'no completion across a changing archive');
   assert.match(await caption(), /The archive kept changing while matches loaded\./);
   version = () => 'archive-1';
+  // An edit that keeps the relationship keys but changes the filtered total also starts the load again.
+  served = 0;
+  hook = async (url, route) => {
+    if (++served === 3) {
+      await route.fulfill({ json: { ...page(url), total: ALL - 1 } });
+      return 'handled';
+    }
+  };
+  await open('&density=full');
+  await p.getByRole('button', { name: 'Show every match' }).click();
+  await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
+  assert.match(await caption(), /The archive changed while matches loaded, so loading started again\./);
+  hook = async () => {};
   await p.unroute('**/api/graph/overview');
   await p.unroute('**/api/graph/relationships?*');
   await context.close();
@@ -287,13 +306,23 @@ try {
   await p.addInitScript(() => {
     window.__record = true;
     window.__redraws = 0;
+    // Frames drawn at a camera other than the previous frame's: a gesture counts only frames that moved.
+    window.__moved = 0;
+    let last = '';
     const frame = window.__overviewFrame = { segments: [] };
     const { clearRect, stroke } = CanvasRenderingContext2D.prototype;
     const { moveTo, lineTo } = Path2D.prototype;
     Path2D.prototype.moveTo = function (x, y) { if (window.__record) (this.ops ??= []).push([x, y]); return moveTo.call(this, x, y); };
     Path2D.prototype.lineTo = function (x, y) { if (window.__record) (this.ops ??= []).push([x, y, true]); return lineTo.call(this, x, y); };
     CanvasRenderingContext2D.prototype.clearRect = function (...args) {
-      if (this.canvas.isConnected && this.canvas.width > 600) { window.__redraws++; if (window.__record) frame.segments = []; }
+      if (this.canvas.isConnected && this.canvas.width > 600) {
+        window.__redraws++;
+        // d3-zoom keeps the camera on the canvas; a frame is drawn for the camera it starts with.
+        const camera = this.canvas.__zoom;
+        const at = camera ? `${camera.k.toFixed(5)},${camera.x.toFixed(2)},${camera.y.toFixed(2)}` : '';
+        if (at !== last) { window.__moved++; last = at; }
+        if (window.__record) frame.segments = [];
+      }
       return clearRect.apply(this, args);
     };
     CanvasRenderingContext2D.prototype.stroke = function (path, ...rest) {
@@ -315,7 +344,7 @@ try {
   const start = Date.now();
   await p.goto(`${base}/graph?view=overview&density=full`);
   await p.getByRole('button', { name: 'Show every match' }).click();
-  await p.getByRole('status').filter({ hasText: 'All 15,000 loaded: 15,000 drawn on the map, 0 omitted.' }).waitFor();
+  await p.getByRole('status').filter({ hasText: 'All 15,000 loaded: 15,000 drawn at this density, 0 omitted.' }).waitFor();
   await p.waitForFunction(() => window.__overviewFrame.segments.length >= 15000);
   const loadMs = Date.now() - start;
   await p.waitForTimeout(800);
@@ -361,7 +390,7 @@ try {
     const { left, top, width, height } = canvas.getBoundingClientRect();
     const cx = left + width / 2, cy = top + height / 2;
     const at = (x, y) => ({ clientX: x, clientY: y, screenX: x, screenY: y, view: window, bubbles: true, cancelable: true, button: 0 });
-    const start = performance.now(), first = window.__redraws;
+    const start = performance.now(), first = window.__redraws, moved = window.__moved;
     if (kind === 'pan') canvas.dispatchEvent(new MouseEvent('mousedown', at(cx, cy)));
     let step = 0;
     const tick = now => {
@@ -370,7 +399,7 @@ try {
       else canvas.dispatchEvent(new WheelEvent('wheel', { ...at(cx, cy), deltaY: Math.floor(step / 30) % 2 ? 40 : -40 }));
       if (now - start < 5000) return requestAnimationFrame(tick);
       if (kind === 'pan') window.dispatchEvent(new MouseEvent('mouseup', at(cx, cy)));
-      resolve({ redraws: window.__redraws - first, ms: now - start });
+      resolve({ redraws: window.__redraws - first, moved: window.__moved - moved, ms: now - start });
     };
     requestAnimationFrame(tick);
   }), kind);
@@ -378,8 +407,9 @@ try {
   for (const kind of ['pan', 'zoom']) {
     await p.getByRole('button', { name: 'Fit view' }).click();
     await p.waitForTimeout(800);
-    const { redraws, ms } = await gesture(kind);
-    rates[kind] = Math.round(redraws * 10000 / ms) / 10;
+    const { moved, ms } = await gesture(kind);
+    // Only frames at a new camera position count; a redraw without movement does not.
+    rates[kind] = Math.round(moved * 10000 / ms) / 10;
   }
   const renderer = await p.evaluate(() => {
     const gl = document.createElement('canvas').getContext('webgl');

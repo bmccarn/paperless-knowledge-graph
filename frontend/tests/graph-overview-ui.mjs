@@ -131,7 +131,7 @@ try {
   assert.equal(await page.getByRole('status').filter({ hasText: 'The owner is hidden.' }).count(), 0);
   await page.goto(`${base}/graph?view=overview&owner=hide`);
   await page.getByRole('img', { name: /^Map of the archive: 2,227 entities in 61 groups and 348 small groups\.$/ }).waitFor();
-  await page.getByRole('status').filter({ hasText: /2,105 relationships match the filters\. 1,000 loaded: [\d,]+ drawn on the map, [\d,]+ omitted\. 1,105 not loaded yet\. 412 entities link only to documents and 12 only to the owner\. The owner is hidden\./ }).waitFor();
+  await page.getByRole('status').filter({ hasText: /2,105 relationships match the filters\. 1,000 loaded: [\d,]+ drawn at this density, [\d,]+ omitted\. 1,105 not loaded yet\. 412 entities link only to documents and 12 only to the owner\. The owner is hidden\./ }).waitFor();
   await page.setViewportSize({ width: 1440, height: 600 });
   await page.getByRole('button', { name: 'Show as list' }).click();
   const table = page.getByRole('table', { name: 'Groups of the archive' });

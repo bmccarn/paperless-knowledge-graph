@@ -1331,8 +1331,9 @@ async def graph_search(q: str = "", type: str = None, limit: int = 20, offset: i
     for row in page["results"]:
         row["is_owner"] = owner is not None and row["properties"].get("uuid") == owner
         row["owner_match"] = row["properties"].get("uuid") in duplicates
-    if not exclude_documents and type in (None, "", "Document"):
-        documents = [row for row in page["results"] if _is_document(row["labels"], row["properties"])]
+    # A Document can carry other labels and match a typed search, so each row is classified by its own shape.
+    documents = [row for row in page["results"] if _is_document(row["labels"], row["properties"])]
+    if documents:
         readable = await paperless_client.visible_document_ids(_cited_ids(
             [(row["labels"], row["properties"]) for row in documents], []))
         for row in documents:
@@ -1340,8 +1341,10 @@ async def graph_search(q: str = "", type: str = None, limit: int = 20, offset: i
                 row["properties"] = _document_props(row["labels"], row["properties"], readable)
                 if "matched_alias" in row:
                     row["matched_alias"] = None
-        # The type counts span every page, and the server checks only this page's documents, so none are sent.
-        # Rows, the total and paging still count each matching document, readable or not.
+    if not exclude_documents:
+        # The type counts span every page, and a matching Document may sit on a page the server does not check,
+        # so they are sent only when the search excludes every Document shape. Rows, the total and paging still
+        # count each matching document, readable or not.
         page["doc_types"] = {}
     return {"query": q, "type": type, "owner": owner, **page}
 

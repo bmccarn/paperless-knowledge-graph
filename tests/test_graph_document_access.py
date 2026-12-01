@@ -4,15 +4,21 @@ Synthetic data only: document 11 is readable, document 12 is not, and every unre
 """
 import asyncio
 import json
+import os
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlparse
 
 import httpx
+from neo4j import AsyncGraphDatabase
 
 from tests.runtime import configure_test_environment
 configure_test_environment()
 from app import main
+from app.graph import GraphStore
+
+TEST_URI = os.environ.get('NEO4J_TEST_URI', '')
 
 MARKER = 'restricted-marker-245'
 BLANK = {'title': None, 'date': None, 'doc_type': None, 'parsed_date': None}
@@ -257,14 +263,39 @@ class RawGraphAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(body['results'][3]['matched_alias'])
         self.assertEqual(body['doc_types'], {})
 
-    async def test_a_search_that_cannot_match_documents_skips_paperless(self):
+    async def test_entity_rows_make_no_paperless_request_and_only_an_excluding_search_keeps_its_facet(self):
         page = search_page()
         page['results'] = page['results'][:2]
-        for query in ('exclude_documents=1', 'type=Organization'):
+        # The facet names a document type from a matching Document on another page.
+        for query, facet in (('exclude_documents=1', page['doc_types']), ('type=Organization', {}), ('', {})):
             with self.subTest(query=query):
                 body, fetch = await self.get(f'/graph/search?q=synthetic&{query}', 'search_nodes', json.loads(json.dumps(page)), listed([]))
                 fetch.assert_not_awaited()
-                self.assertEqual(body['doc_types'], page['doc_types'])
+                self.assertEqual(body['doc_types'], facet)
+                self.assertEqual([row['properties'] for row in body['results']], [row['properties'] for row in page['results']])
+                self.assertNotIn(MARKER, json.dumps(body) if facet == {} else '')
+
+    async def test_a_typed_search_protects_documents_with_other_labels_and_ids_only(self):
+        page = search_page()
+        page['results'] = [
+            {'labels': ['Organization', 'Document'], 'properties': {'paperless_id': 12, 'uuid': 'doc-org', 'name': f'{MARKER} name',
+                                                                    'title': f'{MARKER} title', 'aliases': [f'{MARKER} alias']},
+             'evidence_doc_count': 1, 'matched_alias': f'{MARKER} alias'},
+            {'labels': ['Organization'], 'properties': {'paperless_id': 12, 'name': f'{MARKER} name'},
+             'evidence_doc_count': 1, 'matched_alias': None},
+            {'labels': ['Organization', 'Document'], 'properties': {'paperless_id': 11, 'uuid': 'doc-listed', **READABLE},
+             'evidence_doc_count': 1, 'matched_alias': None},
+            {'labels': ['Organization'], 'properties': {'uuid': 'org-a', 'name': 'Synthetic A'}, 'evidence_doc_count': 2, 'matched_alias': None},
+        ]
+        body, fetch = await self.get('/graph/search?q=synthetic&type=Organization', 'search_nodes', page, listed([11]))
+        fetch.assert_awaited_once()
+        self.assertEqual(fetch.await_args.kwargs['params']['id__in'], '11,12')
+        self.assertNotIn(MARKER, json.dumps(body))
+        self.assertEqual([row['properties'] for row in body['results']],
+                         [{'paperless_id': 12, 'uuid': 'doc-org'}, {'paperless_id': 12},
+                          {'paperless_id': 11, 'uuid': 'doc-listed', **READABLE}, {'uuid': 'org-a', 'name': 'Synthetic A'}])
+        self.assertEqual([row['matched_alias'] for row in body['results']], [None, None, None, None])
+        self.assertEqual((body['total'], body['has_more'], body['doc_types']), (9, True, {}))
 
     async def test_an_unavailable_malformed_or_stalled_answer_sends_no_document_details(self):
         for failure in (httpx.ConnectError('down'), httpx.ReadTimeout('slow'), None,
@@ -305,6 +336,57 @@ class VisibilityDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
     def test_the_lookup_deadline_is_five_seconds(self):
         self.assertEqual(main.paperless_client.VISIBILITY_SECONDS, 5.0)
+
+
+@unittest.skipUnless(TEST_URI, 'Set NEO4J_TEST_URI to a disposable localhost Bolt URI')
+class Neo4jSearchAccessTests(unittest.IsolatedAsyncioTestCase):
+    """Real search queries over a Document with a second label and a node that has only a Paperless id."""
+
+    async def asyncSetUp(self):
+        if urlparse(TEST_URI).hostname not in {'localhost', '127.0.0.1'}:
+            raise ValueError('Search access tests require a disposable localhost database')
+        self.store = GraphStore()
+        self.store.driver = AsyncGraphDatabase.driver(TEST_URI, auth=None)
+        async with self.store.driver.session() as session:
+            await (await session.run('''
+                CREATE (:Organization:Document {paperless_id: 961012, uuid: 'searchaudit-doc', name: 'Searchaudit labelled',
+                                                title: $marker, doc_type: $marker}),
+                       (:SearchAuditOrg {paperless_id: 961013, name: 'Searchaudit id only', title: $marker, doc_type: $marker}),
+                       (:Organization {uuid: 'searchaudit-org', name: 'Searchaudit entity'})
+            ''', marker=f'{MARKER} stored')).consume()
+        self.lookup = AsyncMock(return_value=set())
+        for item in (patch.object(main, 'graph_store', self.store),
+                     patch.object(main.paperless_client, 'visible_document_ids', self.lookup)):
+            item.start()
+            self.addCleanup(item.stop)
+
+    async def asyncTearDown(self):
+        async with self.store.driver.session() as session:
+            await (await session.run("MATCH (n) WHERE n.uuid STARTS WITH 'searchaudit-' OR n.paperless_id IN [961012, 961013] "
+                                     "DETACH DELETE n")).consume()
+        await self.store.close()
+
+    async def search(self, **params):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            response = await client.get('/graph/search', params={'q': 'searchaudit', **params})
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    async def test_a_typed_search_protects_a_document_with_another_label(self):
+        body = await self.search(type='Organization')
+        self.assertNotIn(MARKER, json.dumps(body))
+        self.assertEqual(sorted(json.dumps(row['properties'], sort_keys=True) for row in body['results']),
+                         sorted([json.dumps({'paperless_id': 961012, 'uuid': 'searchaudit-doc'}, sort_keys=True),
+                                 json.dumps({'name': 'Searchaudit entity', 'uuid': 'searchaudit-org'}, sort_keys=True)]))
+        self.assertEqual((body['total'], body['doc_types']), (2, {}))
+        self.lookup.assert_awaited_once()
+
+    async def test_excluding_documents_leaves_out_every_document_shape_and_keeps_the_facet(self):
+        body = await self.search(exclude_documents=1)
+        self.assertEqual([row['properties']['uuid'] for row in body['results']], ['searchaudit-org'])
+        self.assertEqual((body['total'], body['doc_types']), (1, {'unknown': 1}))
+        self.assertNotIn(MARKER, json.dumps(body))
+        self.lookup.assert_not_awaited()
 
 
 if __name__ == '__main__':

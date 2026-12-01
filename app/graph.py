@@ -891,7 +891,9 @@ class GraphStore:
         where = """WHERE e IS NOT NULL AND (n.paperless_id IN entity_docs
                                          OR EXISTS { (n)-[:MENTIONS]-(e) })""" if entity else ""
         if exclude_documents:
-            where = f"{where} AND NOT n:Document" if where else "WHERE NOT n:Document"
+            # A node with a Paperless id is a document too, whatever its labels.
+            clause = "NOT n:Document AND n.paperless_id IS NULL"
+            where = f"{where} AND {clause}" if where else f"WHERE {clause}"
         match = f"""{scope}
             MATCH (n{label}) {where}
             WITH n, toLower(

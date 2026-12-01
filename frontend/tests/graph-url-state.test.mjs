@@ -112,6 +112,9 @@ test("a view change pushes one entry and keeps a selection the new view can hold
   assert.equal(views("pill:parties", "focus", "&view=table").selection, "pill:parties");
   assert.equal(views("grp:a", "focus", "&view=overview").selection, null);
   assert.equal(views("grp:a", "overview").selection, "grp:a");
+  assert.equal(views("doc:9001", "focus", "&view=overview").selection, null);
+  assert.equal(views("men:9001~a", "focus", "&view=overview").selection, null);
+  assert.equal(views("men:9001~a", "overview").selection, "men:9001~a");
   assert.equal(new URL(graphNavigation(new URLSearchParams("focus=a&sel=pill:x&fam=money"), { view: "table" }).href, "https://example.test").searchParams.get("fam"), "money");
 });
 

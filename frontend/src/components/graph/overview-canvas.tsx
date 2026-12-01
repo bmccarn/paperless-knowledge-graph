@@ -5,8 +5,8 @@ import type { ForceGraphMethods, ForceGraphProps, NodeObject } from "react-force
 import { Loader2 } from "lucide-react";
 import { nodeKind, nodeLabelText, type Kind } from "@/lib/categories";
 import { escapeGraphLabel } from "@/lib/graph-data";
-import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, type Box, type LabelRule } from "@/lib/graph-encoding";
-import { densityLinks, familyLabel, lineNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
+import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, shapePath, type Box, type LabelRule } from "@/lib/graph-encoding";
+import { densityLinks, familyLabel, lineNear, mentionNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
 import { FAMILIES } from "@/lib/graph-layout";
 import { paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
@@ -51,6 +51,9 @@ interface Props {
   onSelectNode: (node: number) => void;
   /** A drawn line, by its two node indexes. */
   onSelectPair: (source: number, target: number) => void;
+  /** A selected mention line, by its index in `map.layer`. */
+  selectedMention: number | null;
+  onSelectMention: (mention: number) => void;
   onReady: (camera: OverviewCamera | null) => void;
   /** True at detail zoom; the legend follows it. */
   detail: boolean;
@@ -69,7 +72,7 @@ interface Props {
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail, cameraKey, density, members }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, density, members }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -120,10 +123,12 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     return () => { active = false; observer.disconnect(); };
   }, []);
 
+  /** The layer's documents, drawn by the frame itself: as graph nodes, thousands of them slowed every zoom frame below 30. */
+  const documents = useMemo(() => map.layer ? map.nodes.flatMap((node, index) => index >= map.layer!.start && node.label === "Document" ? [index] : []) : [], [map]);
   const data = useMemo(() => ({
     nodes: map.nodes.flatMap((node, index) => {
       const x = map.positions[index * 2], y = map.positions[index * 2 + 1];
-      return Number.isNaN(x) ? [] : [{ id: node.id, at: index, x, y, fx: x, fy: y }];
+      return Number.isNaN(x) || (map.layer && index >= map.layer.start && node.label === "Document") ? [] : [{ id: node.id, at: index, x, y, fx: x, fy: y }];
     }),
     links: [] as never[],
   }), [map]);
@@ -135,6 +140,18 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       : selectedPair ? { pair: selectedPair } : null;
     return relatedLinks(map.links, map.groupOf, selection);
   }, [map, selectedGroup, selectedNode, selectedPair]);
+  /** The mentions a selection relates to; null without a selection, as for `related`. */
+  const relatedMentions = useMemo(() => {
+    const pairs = map.layer?.mentions;
+    if (!pairs || (selectedGroup === null && selectedNode === null && !selectedPair && selectedMention === null)) return null;
+    const set = new Set<number>();
+    for (let index = 0; index < pairs.length / 2; index++) {
+      const [document, entity] = [pairs[index * 2], pairs[index * 2 + 1]];
+      if (index === selectedMention || (selectedNode !== null && (document === selectedNode || entity === selectedNode))
+        || (selectedGroup !== null && map.groupOf[entity] === selectedGroup)) set.add(index);
+    }
+    return set;
+  }, [map, selectedGroup, selectedNode, selectedPair, selectedMention]);
 
   const fitView = useCallback((ms: number) => {
     const graph = handle.current;
@@ -253,6 +270,22 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       path.moveTo(sx, sy);
       path.lineTo(tx, ty);
     });
+    // Document mentions: one solid hairline each, in the documents color. Three fixed styles, since 12,000 mentions
+    // are walked every frame.
+    const pairs = map.layer?.mentions ?? [], { positions } = map;
+    const mentionStyle = (key: string, width: number, alpha: number) => {
+      if (!styles.has(key)) styles.set(key, { path: new Path2D(), width, dash: [], color: colors["cat-docs"], alpha });
+      return styles.get(key)!.path;
+    };
+    for (let index = 0; index < pairs.length / 2; index++) {
+      const sx = positions[pairs[index * 2] * 2], sy = positions[pairs[index * 2] * 2 + 1];
+      const tx = positions[pairs[index * 2 + 1] * 2], ty = positions[pairs[index * 2 + 1] * 2 + 1];
+      if (!inView(Math.min(sx, tx), Math.min(sy, ty), Math.abs(sx - tx) + Math.abs(sy - ty))) continue;
+      const path = index === selectedMention ? mentionStyle("mention|selected", 2, 1)
+        : relatedMentions && !relatedMentions.has(index) ? mentionStyle("mention|faded", 1, FADED) : mentionStyle("mention", 1, 1);
+      path.moveTo(sx, sy);
+      path.lineTo(tx, ty);
+    }
     for (const { path, width, dash, color, alpha } of styles.values()) {
       ctx.setLineDash(dash.map(value => value / k));
       ctx.strokeStyle = color;
@@ -272,6 +305,33 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       ctx.lineWidth = 1 / k;
       ctx.stroke();
     }
+    const ring = (node: number) => {
+      const [x, y] = at(node);
+      ctx.beginPath();
+      ctx.arc(x, y, (zoomed ? nodeRadius(1) + 6 : 7) / k, 0, Math.PI * 2);
+      ctx.strokeStyle = colors.mark;
+      ctx.lineWidth = 6 / k;
+      ctx.stroke();
+      ctx.strokeStyle = colors.fg;
+      ctx.lineWidth = 1.5 / k;
+      ctx.stroke();
+    };
+    if (documents.length) {
+      // Each document is its own fill, as each dot is below: a square at map zoom, the shared document shape at detail zoom.
+      const shape = zoomed ? new Path2D(shapePath("Document", nodeRadius(1) / k)) : null, half = 1.7 / k;
+      ctx.fillStyle = colors["cat-docs"];
+      for (const node of documents) {
+        const x = map.positions[node * 2], y = map.positions[node * 2 + 1];
+        if (!inView(x, y, 16 / k)) continue;
+        if (!shape) ctx.fillRect(x - half, y - half, 2 * half, 2 * half);
+        else {
+          ctx.translate(x, y);
+          ctx.fill(shape);
+          ctx.translate(-x, -y);
+        }
+      }
+      if (zoomed && selectedNode !== null && documents.includes(selectedNode)) ring(selectedNode);
+    }
     if (zoomed) return;
     // Map zoom: one dot per entity in its kind color, by color. Each dot is its own fill: Chromium draws a lone circle on
     // a fast path, while one path of thousands of circles cost about 35 ms a frame at 7,500 entities.
@@ -280,7 +340,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (!inView(x, y, 8 / k)) continue;
       const token = kindToken(nodeKind(map.nodes[index].label).kind);
       // The band's dots are small and alike, so its pairs and triples read as units.
-      const r = (map.groupOf[index] < 0 ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
+      const r = (map.groupOf[index] < 0 && index < (map.layer?.start ?? Infinity) ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
       if (!dots.has(token)) dots.set(token, []);
       dots.get(token)!.push(x, y, r);
     }
@@ -292,18 +352,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
         ctx.fill();
       }
     }
-    if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) {
-      const [x, y] = at(selectedNode);
-      ctx.beginPath();
-      ctx.arc(x, y, 7 / k, 0, Math.PI * 2);
-      ctx.strokeStyle = colors.mark;
-      ctx.lineWidth = 6 / k;
-      ctx.stroke();
-      ctx.strokeStyle = colors.fg;
-      ctx.lineWidth = 1.5 / k;
-      ctx.stroke();
-    }
-  }, [paint, map, data, bridges, related, density, selectedGroup, selectedNode]);
+    if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) ring(selectedNode);
+  }, [paint, map, data, documents, bridges, related, relatedMentions, density, selectedGroup, selectedNode, selectedMention]);
 
   const paintNode = useCallback((node: NodeObject<Dot>, ctx: CanvasRenderingContext2D, k: number) => {
     const { x0, y0, x1, y1 } = view.current;
@@ -457,7 +507,12 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
               const { x, y } = graph.screen2GraphCoords(event.offsetX, event.offsetY);
               // Between groups, the map draws the density's lines and the selection's related lines.
               const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom());
-              if (line) onSelectPair(line.source, line.target);
+              const k = graph.zoom(), reach = (k >= DETAIL_ZOOM ? nodeRadius(1) + 2 : 5) / k;
+              const document = hit ? undefined : documents.find(node => Math.hypot(map.positions[node * 2] - x, map.positions[node * 2 + 1] - y) <= reach);
+              const mention = hit || line || document !== undefined ? null : mentionNear(map, x, y, k);
+              if (document !== undefined) onSelectNode(document);
+              else if (line) onSelectPair(line.source, line.target);
+              else if (mention !== null) onSelectMention(mention);
               else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}
             onZoom={({ k, x, y }) => {

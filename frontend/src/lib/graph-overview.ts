@@ -148,6 +148,91 @@ export interface OverviewMap {
   /** Group index per node; -1 in the small groups band or not drawn. */
   groupOf: Int32Array;
   timings: { groups: number; layout: number };
+  /** The Document mentions layer, when it is on. */
+  layer?: MentionLayer;
+}
+
+/** Node indexes from `start` are the layer's: its documents and the entities only a mention places. */
+export interface MentionLayer {
+  start: number;
+  /** Document index, then entity index, per mention. */
+  mentions: Int32Array;
+}
+
+/** A document's node id on the map, and the selection of one mention. */
+export const documentNode = (docId: number) => `doc:${docId}`;
+export const mentionSelection = (docId: number, entity: string) => `men:${docId}~${entity}`;
+export function parseMention(selection: string | null): { doc: string; entity: string } | null {
+  const [doc, entity] = selection?.startsWith("men:") ? selection.slice(4).split("~") : [];
+  return doc && entity ? { doc: documentNode(Number(doc)), entity } : null;
+}
+
+const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+
+/**
+ * The map with the Document mentions layer added, without moving anything already placed. Each document joins the map
+ * once, beside the middle of the placed entities it mentions; a document that mentions none goes in rows below the map.
+ * An entity the map does not place (one linked only to documents, or one whose links the filters hide) goes beside the
+ * first document that mentions it. Offsets turn by the golden angle, so no document sits on another or on its entity.
+ */
+export function addMentions(map: OverviewMap, mentions: { doc_id: number; entity: string }[], names: Record<string, { label: string; name: string }>): OverviewMap {
+  if (!mentions.length) return map;
+  const nodes = [...map.nodes];
+  const at = new Map(nodes.map((node, index) => [node.id, index]));
+  const positions = Array.from(map.positions), groupOf = Array.from(map.groupOf);
+  const add = (node: OverviewNode) => {
+    at.set(node.id, nodes.length);
+    positions.push(NaN, NaN);
+    groupOf.push(-1);
+    return nodes.push(node) - 1;
+  };
+  const pairs = new Int32Array(mentions.length * 2);
+  const documents: number[] = [], entities = new Map<number, number[]>();
+  mentions.forEach(({ doc_id, entity }, index) => {
+    let document = at.get(documentNode(doc_id));
+    if (document === undefined) {
+      document = add({ id: documentNode(doc_id), label: "Document", name: `Document ${doc_id}`, documents: 1, links: 0 });
+      documents.push(document);
+    }
+    const node = at.get(entity) ?? add({ id: entity, label: names[entity]?.label ?? "", name: names[entity]?.name ?? "", documents: 0, links: 0 });
+    // Layer nodes count their mentions; the map's own nodes keep their counts.
+    nodes[document].links++;
+    if (node >= map.nodes.length) nodes[node].documents++;
+    pairs[index * 2] = document;
+    pairs[index * 2 + 1] = node;
+    entities.set(document, [...(entities.get(document) ?? []), node]);
+  });
+  const unit = 1 / map.scale;
+  const placed = (node: number) => !Number.isNaN(positions[node * 2]);
+  const unplaced: number[] = [];
+  documents.forEach((document, serial) => {
+    const anchors = entities.get(document)!.filter(placed);
+    if (!anchors.length) return unplaced.push(document);
+    const x = anchors.reduce((sum, node) => sum + positions[node * 2], 0) / anchors.length;
+    const y = anchors.reduce((sum, node) => sum + positions[node * 2 + 1], 0) / anchors.length;
+    positions[document * 2] = x + 14 * unit * Math.cos(serial * GOLDEN);
+    positions[document * 2 + 1] = y + 14 * unit * Math.sin(serial * GOLDEN);
+  });
+  let { x0, y0, x1, y1 } = map.bounds;
+  if (unplaced.length) {
+    const cell = 28 * unit, perRow = Math.max(24, Math.floor((x1 - x0) / cell)), top = y1 + 48 * unit;
+    unplaced.forEach((document, index) => {
+      positions[document * 2] = x0 + (index % perRow) * cell + cell / 2;
+      positions[document * 2 + 1] = top + Math.floor(index / perRow) * cell + cell / 2;
+    });
+  }
+  for (const document of documents) {
+    entities.get(document)!.filter(node => !placed(node)).forEach((node, serial) => {
+      positions[node * 2] = positions[document * 2] + 10 * unit * Math.cos((serial + 1) * GOLDEN);
+      positions[node * 2 + 1] = positions[document * 2 + 1] + 10 * unit * Math.sin((serial + 1) * GOLDEN);
+    });
+  }
+  for (let node = map.nodes.length; node < nodes.length; node++) {
+    x0 = Math.min(x0, positions[node * 2]); x1 = Math.max(x1, positions[node * 2]);
+    y0 = Math.min(y0, positions[node * 2 + 1]); y1 = Math.max(y1, positions[node * 2 + 1]);
+  }
+  return { ...map, nodes, positions: Float64Array.from(positions), groupOf: Int32Array.from(groupOf), bounds: { x0, y0, x1, y1 },
+    layer: { start: map.nodes.length, mentions: pairs } };
 }
 
 /** The lead order: more evidence documents, then more links, then the smaller id (index). */
@@ -472,6 +557,15 @@ export function drawnRelationships<T extends { family: string; neighbor: { id: s
 /** "Person, organization, financial item": the three most common kinds of a group, in words. */
 export const mainKinds = (kinds: KindCount[], words: (label: string) => string) => kinds.slice(0, 3).map(kind => words(kind.label)).join(", ");
 
+/** The distance from a graph point to the segment between two nodes; NaN when either is not placed. */
+function segmentDistance(positions: Float64Array, source: number, target: number, x: number, y: number) {
+  const sx = positions[source * 2], sy = positions[source * 2 + 1];
+  const tx = positions[target * 2], ty = positions[target * 2 + 1];
+  const length = (tx - sx) ** 2 + (ty - sy) ** 2;
+  const t = length ? Math.max(0, Math.min(1, ((x - sx) * (tx - sx) + (y - sy) * (ty - sy)) / length)) : 0;
+  return Math.hypot(x - sx - t * (tx - sx), y - sy - t * (ty - sy));
+}
+
 /**
  * The drawn line within 5 screen pixels of a graph point, nearest first; null if none. At every zoom the map draws
  * lines inside a group and, between groups, only `bridges`.
@@ -479,14 +573,20 @@ export const mainKinds = (kinds: KindCount[], words: (label: string) => string) 
 export function lineNear(map: Pick<OverviewMap, "links" | "positions" | "groupOf">, bridges: Set<number>, x: number, y: number, k: number): OverviewLink | null {
   let best = -1, nearest = 5 / k;
   map.links.forEach((link, index) => {
-    const sx = map.positions[link.source * 2], sy = map.positions[link.source * 2 + 1];
-    const tx = map.positions[link.target * 2], ty = map.positions[link.target * 2 + 1];
-    if (Number.isNaN(sx) || Number.isNaN(tx)) return;
     if (map.groupOf[link.source] !== map.groupOf[link.target] && !bridges.has(index)) return;
-    const length = (tx - sx) ** 2 + (ty - sy) ** 2;
-    const t = length ? Math.max(0, Math.min(1, ((x - sx) * (tx - sx) + (y - sy) * (ty - sy)) / length)) : 0;
-    const distance = Math.hypot(x - sx - t * (tx - sx), y - sy - t * (ty - sy));
+    const distance = segmentDistance(map.positions, link.source, link.target, x, y);
     if (distance < nearest) [best, nearest] = [index, distance];
   });
   return best < 0 ? null : map.links[best];
+}
+
+/** The mention line within 5 screen pixels of a graph point, as its index in the layer; null if none. */
+export function mentionNear(map: Pick<OverviewMap, "positions" | "layer">, x: number, y: number, k: number): number | null {
+  let best = -1, nearest = 5 / k;
+  const pairs = map.layer?.mentions ?? new Int32Array();
+  for (let index = 0; index < pairs.length / 2; index++) {
+    const distance = segmentDistance(map.positions, pairs[index * 2], pairs[index * 2 + 1], x, y);
+    if (distance < nearest) [best, nearest] = [index, distance];
+  }
+  return best < 0 ? null : best;
 }

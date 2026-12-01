@@ -263,6 +263,29 @@ export async function getGraphRelationships(params: Record<string, string>): Pro
   return page;
 }
 
+/** A recorded mention of an entity in a document, keyed `<doc_id>~<entity>`. */
+export interface ArchiveMention { key: string; doc_id: number; entity: string }
+/** One page of document mentions: document ids only, never their titles or dates. */
+export interface MentionPage {
+  version: string;
+  total: number;
+  mentions: ArchiveMention[];
+  next: string | null;
+  owner: string | null;
+  nodes: Record<string, { label: string; name: string }>;
+}
+
+export async function getGraphMentions(params: Record<string, string>): Promise<MentionPage> {
+  return apiFetch(`/graph/mentions?${new URLSearchParams(params)}`);
+}
+
+/** A mentioned document's source: its title and date only when Paperless serves it. */
+export type DocumentSource = { doc_id: number; state: "available"; title: string; created: string | null } | { doc_id: number; state: "missing" | "denied" };
+
+export async function getDocumentSource(docId: number): Promise<DocumentSource> {
+  return apiFetch(`/graph/document-source/${docId}`);
+}
+
 /** Up to five paths between two entities; a 503 with `path_search_timeout` when the 5 s budget runs out. */
 export async function getGraphPaths(a: string, b: string, maxLen: number, includeOwner: boolean, allowInferred: boolean): Promise<PathsResponse> {
   return apiFetch(`/graph/paths?${new URLSearchParams({ a, b, max_len: String(maxLen), include_owner: includeOwner ? "1" : "0", allow_inferred: allowInferred ? "1" : "0" })}`);

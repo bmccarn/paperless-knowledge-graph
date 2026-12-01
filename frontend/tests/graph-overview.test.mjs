@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountMatches, arrangeOverview, BRIDGES, bridgeLinks, densityLinks, drawnPair, parseDensity, drawnRelationships, familyLabel, GROUP_MIN, lineNear, nameBox, overviewLinks, packCircles, propagateLabels, relatedLinks, relationshipParams } from "../.test-build/graph-overview.js";
+import { accountMatches, addMentions, arrangeOverview, BRIDGES, bridgeLinks, densityLinks, drawnPair, parseDensity, drawnRelationships, familyLabel, GROUP_MIN, lineNear, mentionNear, nameBox, overviewLinks, packCircles, parseMention, propagateLabels, relatedLinks, relationshipParams } from "../.test-build/graph-overview.js";
 import { FAMILIES } from "../.test-build/graph-layout.js";
 
 const ALL = ["parties", "money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"];
@@ -242,4 +242,43 @@ test("a selected pair highlights only a line the map draws", () => {
   assert.deepEqual(drawnPair(links, 1, 0), [1, 0], "either order");
   assert.equal(drawnPair(links, 0, 2), null, "both ends drawn, no line between them");
   assert.equal(drawnPair(links, 0, -1), null, "an end not on the map");
+});
+
+test("the mentions layer adds one document and two mentions without moving the map", () => {
+  const map = arrangeOverview(response(), filters());
+  const before = Float64Array.from(map.positions);
+  const [a, c] = [map.nodes[1].id, map.nodes[36].id];
+  const names = { only: { label: "Organization", name: "Mentioned only" } };
+  const layered = addMentions(map, [{ doc_id: 9001, entity: a }, { doc_id: 9001, entity: c }, { doc_id: 9002, entity: a }, { doc_id: 9003, entity: "only" }], names);
+  assert.deepEqual([...layered.positions.slice(0, before.length)], [...before]);
+  assert.deepEqual(layered.groups, map.groups);
+  assert.equal(layered.links, map.links);
+  const at = id => layered.nodes.findIndex(node => node.id === id);
+  assert.deepEqual(layered.nodes.slice(layered.layer.start).map(node => node.id), ["doc:9001", "doc:9002", "doc:9003", "only"]);
+  assert.deepEqual([...layered.layer.mentions], [at("doc:9001"), 1, at("doc:9001"), 36, at("doc:9002"), 1, at("doc:9003"), at("only")]);
+  assert.equal(layered.nodes[at("doc:9001")].links, 2);
+  // Every layer node is placed, and none sits on another node.
+  const points = new Set();
+  for (let node = 0; node < layered.nodes.length; node++) {
+    if (Number.isNaN(layered.positions[node * 2])) continue;
+    points.add(`${layered.positions[node * 2].toFixed(3)},${layered.positions[node * 2 + 1].toFixed(3)}`);
+  }
+  assert.equal(points.size, [...layered.positions].filter((_, index) => index % 2 === 0).filter(value => !Number.isNaN(value)).length);
+  assert.ok(layered.nodes.slice(layered.layer.start).every((_, offset) => !Number.isNaN(layered.positions[(layered.layer.start + offset) * 2])));
+  // The entity reached only by a mention keeps its name and counts its document.
+  assert.deepEqual(layered.nodes[at("only")], { id: "only", label: "Organization", name: "Mentioned only", documents: 1, links: 0 });
+  assert.equal(addMentions(map, [], {}), map);
+  assert.ok(layered.bounds.y1 >= map.bounds.y1);
+  assert.deepEqual(parseMention("men:9001~abc"), { doc: "doc:9001", entity: "abc" });
+  assert.equal(parseMention("doc:9001"), null);
+});
+
+test("a mention line is picked within 5 screen pixels", () => {
+  const map = arrangeOverview(response(), filters());
+  const layered = addMentions(map, [{ doc_id: 9001, entity: map.nodes[1].id }], {});
+  const [d, e] = [layered.layer.mentions[0], layered.layer.mentions[1]];
+  const x = (layered.positions[d * 2] + layered.positions[e * 2]) / 2, y = (layered.positions[d * 2 + 1] + layered.positions[e * 2 + 1]) / 2;
+  assert.equal(mentionNear(layered, x, y, 1), 0);
+  assert.equal(mentionNear(layered, x + 50, y + 50, 1), null);
+  assert.equal(mentionNear(map, x, y, 1), null);
 });

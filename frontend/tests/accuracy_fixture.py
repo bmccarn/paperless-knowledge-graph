@@ -528,13 +528,59 @@ def dense_archive(entities=7500, pairs=15000):
     return overview, items
 
 
-# The archive that /graph/overview and /graph/relationships serve: POST /_fixture/archive selects it, /_fixture/reset restores it.
-ARCHIVES = {'default': lambda: (OVERVIEW, RELATIONSHIPS), 'dense': dense_archive}
-ARCHIVE = {'name': 'default', 'data': (OVERVIEW, RELATIONSHIPS)}
+def mention_rows(overview, pairs, extra=None):
+    """GET /graph/mentions rows for (document id, entity id) pairs, sorted by key as the route sorts them."""
+    names = {row[0]: {'label': row[1], 'name': row[2]} for row in overview['nodes']} | (extra or {})
+    return sorted(({'key': f'{doc}~{entity}', 'doc_id': doc, 'entity': entity, 'node': names[entity]} for doc, entity in pairs),
+                  key=lambda item: item['key'])
+
+
+# Document 9001 mentions two Overview entities; 9002 mentions one of them and an entity linked only to documents.
+MENTIONS = mention_rows(OVERVIEW, [(9001, OVERVIEW['nodes'][0][0]), (9001, OVERVIEW['nodes'][5][0]), (9002, OVERVIEW['nodes'][5][0]),
+                                   (9002, 'ov-mentioned-only')], {'ov-mentioned-only': {'label': 'Organization', 'name': 'Quarry Lane Clinic'}})
+
+
+def mentions_archive(docs=4000, per_doc=3, only=200):
+    """The second desktop fixture: 3,000 relationships on distinct pairs, and `docs` documents that each mention
+    `per_doc` different entities, 12,000 mentions in all. `only` of those entities are linked to documents alone."""
+    overview, relationships = dense_archive(entities=1800, pairs=3000)
+    state = [11]
+
+    def random():
+        state[0] = (state[0] * 1664525 + 1013904223) % 4294967296
+        return state[0] / 4294967296
+    ids = [row[0] for row in overview['nodes']]
+    extra = {f'dense-only-{at:04d}': {'label': 'Organization', 'name': f'Mentioned only {at}'} for at in range(only)}
+    pairs = []
+    for doc in range(docs):
+        chosen = {ids[int(random() * len(ids))]}
+        if doc < only:
+            chosen.add(f'dense-only-{doc:04d}')
+        while len(chosen) < per_doc:
+            chosen.add(ids[int(random() * len(ids))])
+        pairs += [(20000 + doc, entity) for entity in chosen]
+    return overview, relationships, mention_rows(overview, pairs, extra)
+
+
+# The archive that /graph/overview, /graph/relationships and /graph/mentions serve: POST /_fixture/archive selects it,
+# /_fixture/reset restores it.
+ARCHIVES = {'default': lambda: (OVERVIEW, RELATIONSHIPS, MENTIONS), 'dense': lambda: (*dense_archive(), []), 'mentions': mentions_archive}
+ARCHIVE = {'name': 'default', 'data': (OVERVIEW, RELATIONSHIPS, MENTIONS)}
+
+
+def mention_page(get):
+    overview, _, mentions = ARCHIVE['data']
+    owner = overview['nodes'][overview['owner']][0] if overview['owner'] is not None else None
+    matches = [item for item in mentions if not (get('owner') == 'hide' and item['entity'] == owner)]
+    page = [item for item in matches if item['key'] > get('after', '')][:int(get('limit', '1000'))]
+    return {'version': overview['version'], 'total': len(matches),
+            'mentions': [{key: item[key] for key in ('key', 'doc_id', 'entity')} for item in page],
+            'next': page[-1]['key'] if page and page[-1]['key'] < matches[-1]['key'] else None, 'owner': owner,
+            'nodes': {item['entity']: item['node'] for item in page}}
 
 
 def relationship_page(get):
-    overview, relationships = ARCHIVE['data']
+    overview, relationships, _ = ARCHIVE['data']
     owner = overview['nodes'][overview['owner']][0] if overview['owner'] is not None else None
     families = get('families', None)
     entity, neighbor, support, min_docs = get('entity'), get('neighbor'), get('support', 'all'), int(get('min_docs', '1'))
@@ -965,6 +1011,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(ARCHIVE['data'][0])
             if route == '/graph/relationships':
                 return self.reply(relationship_page(get))
+            if route == '/graph/mentions':
+                return self.reply(mention_page(get))
+            if route.startswith('/graph/document-source/'):
+                doc_id = int(route.rsplit('/', 1)[1])
+                return self.reply({'doc_id': doc_id, 'state': 'available', 'title': f'Synthetic archive {doc_id % 1000:03d}', 'created': '2026-09-01'})
             if route == '/graph/paths':
                 max_len, k = int(get('max_len', '4')), int(get('k', '5'))
                 if not get('a') or not get('b') or not 2 <= max_len <= 4 or not 1 <= k <= 5:
@@ -1047,14 +1098,14 @@ class Handler(BaseHTTPRequestHandler):
                 REVIEWED.clear()
                 MERGES.clear()
                 PROCESSED.update({doc['paperless_id']: NOW for doc in DOCS})
-                ARCHIVE.update(name='default', data=(OVERVIEW, RELATIONSHIPS))
+                ARCHIVE.update(name='default', data=(OVERVIEW, RELATIONSHIPS, MENTIONS))
                 return self.reply({'fixture': 'paperless-accuracy-ui-v1', 'status': 'reset'})
             if route == '/_fixture/archive':
                 if body.get('name') not in ARCHIVES:
                     return self.reply({'detail': 'Unknown fixture archive'}, 400)
                 if ARCHIVE['name'] != body['name']:
                     ARCHIVE.update(name=body['name'], data=ARCHIVES[body['name']]())
-                return self.reply({'archive': body['name'], 'relationships': len(ARCHIVE['data'][1])})
+                return self.reply({'archive': body['name'], 'relationships': len(ARCHIVE['data'][1]), 'mentions': len(ARCHIVE['data'][2])})
             if route == '/_fixture/saved-answers':
                 saved_conversations()
                 return self.reply({'status': 'seeded'})

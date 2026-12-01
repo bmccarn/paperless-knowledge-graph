@@ -1275,6 +1275,35 @@ async def graph_relationships(owner: Literal["show", "hide"] = "show", families:
         raise HTTPException(status_code=503, detail="graph_unavailable") from exc
 
 
+@app.get("/graph/mentions")
+async def graph_mentions(owner: Literal["show", "hide"] = "show", after: str = "",
+                         limit: int = Query(1000, ge=1, le=1000)):
+    """Read-only pages of document mentions, with the exact total for the owner filter."""
+    try:
+        return await graph_store.get_mentions(owner_hidden=owner == "hide", after=after, limit=limit)
+    except (DriverError, Neo4jError) as exc:
+        raise HTTPException(status_code=503, detail="graph_unavailable") from exc
+
+
+@app.get("/graph/document-source/{doc_id}")
+async def graph_document_source(doc_id: int):
+    """A mentioned document's title and date, only when Paperless serves it; otherwise its state and nothing else."""
+    import httpx
+
+    try:
+        source = await paperless_client.get_document(doc_id)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status == 404:
+            return {"doc_id": doc_id, "state": "missing"}
+        if status in (401, 403):
+            return {"doc_id": doc_id, "state": "denied"}
+        raise HTTPException(status_code=503, detail="source_unavailable") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail="source_unavailable") from exc
+    return {"doc_id": doc_id, "state": "available", "title": source.get("title") or "", "created": source.get("created")}
+
+
 @app.get("/graph/search")
 async def graph_search(q: str = "", type: str = None, limit: int = 20, offset: int = 0,
                        sort: str = "relevance", exclude_documents: bool = False):

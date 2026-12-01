@@ -467,16 +467,17 @@ function QueryContent() {
     }
   };
 
-  /** Shows the attempt's outcome, reading history again only when it lacks that outcome. */
+  /** Shows the attempt's outcome, reading history again only when it lacks that outcome. Returns the history shown. */
   const showOutcome = async (convId: string, history: Message[], status: AttemptStatus | null, isCurrent: () => boolean) => {
     const outcome = status && (status.assistant_message_id ?? status.question.message_id);
     if (outcome && !history.some(m => m.id === outcome)) {
       const fresh = await readHistory(convId, isCurrent);
-      if (!fresh) return;
+      if (!fresh) return undefined;
       history = fresh;
     }
     setMessages(withFailure(history, status));
     setFollowUpSuggestions(history.findLast(m => m.role === "assistant")?.follow_ups ?? []);
+    return history;
   };
 
   /** A question this tab sent is now known to the server: its composer text is no longer a draft. */
@@ -717,7 +718,7 @@ function QueryContent() {
     setLoading(true);
     setStatusMessage("Loading conversation...");
     try {
-      const history = await readHistory(conv.id, isCurrent);
+      let history = await readHistory(conv.id, isCurrent);
       if (!history) return;
       setMessages(history);
       setShowHistory(false);
@@ -725,18 +726,22 @@ function QueryContent() {
       const { pending } = readTab();
       const mine = pending?.conversation === conv.id ? pending : undefined;
       if (mine) {
-        const own = await followAttempt(conv.id, mine.id, isCurrent);
+        // The first history read can precede the question's admission, so the status supplies it if needed.
+        const own = await followAttempt(conv.id, mine.id, isCurrent, true);
         if (own === undefined) return;
         const draft = (readDrafts()[conv.id] ?? "").trim();
         if (own) {
           settlePending(mine.id);
           accepted(conv.id, mine.question);
+          // Its outcome shows now, even if a newer attempt runs after it.
+          history = await showOutcome(conv.id, history, own, isCurrent);
+          if (!history) return;
         } else if (!draft || draft === mine.question) {
           // Never accepted and not edited since: offer it again with its settings. Send reuses its submission ID.
           setInput(mine.question);
           writeDraft(conv.id, mine.question);
           setQueryMode(mine.mode);
-          if (mine.model) setSelectedModel(mine.model);
+          setSelectedModel(mine.model ?? defaultModel);
         }
       }
       // The latest attempt can be another reader's, newer than this tab's own.

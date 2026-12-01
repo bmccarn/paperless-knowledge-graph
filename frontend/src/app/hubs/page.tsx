@@ -12,6 +12,7 @@ import { errMsg } from "@/lib/utils";
 import { graphSearch, getPaperlessDocUrl, usePaperlessUrl } from "@/lib/api";
 import type { GraphNode } from "@/lib/types";
 import { Building, Car, FileText, HeartPulse, Home, Loader2, Shield, Search, ExternalLink } from "lucide-react";
+import { PageTitle } from "@/components/page-title";
 
 const DOMAINS = [
   {
@@ -139,6 +140,7 @@ export default function HubsPage() {
   return (
     <div className="h-full overflow-y-auto p-4 md:px-12 md:py-10 space-y-6">
       <div>
+        <PageTitle name="Hubs" />
         <h1 className="page-title">Hubs</h1>
         <p className="text-sm text-muted-foreground mt-1">Saved views for recurring document workflows.</p>
       </div>

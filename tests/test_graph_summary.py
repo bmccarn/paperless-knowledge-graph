@@ -36,7 +36,9 @@ class SummaryRouteTests(unittest.IsolatedAsyncioTestCase):
                                       'neighbor_labels': ['Organization'],
                                       'neighbor_props': {'uuid': 'other', 'name': 'Example Co'}}]}
         expected = json.dumps(fixture, ensure_ascii=False, separators=(',', ':')).encode()
-        with patch.object(main.graph_store, 'get_node', AsyncMock(return_value=fixture)):
+        # Paperless lists document 42 for this token.
+        with patch.object(main.graph_store, 'get_node', AsyncMock(return_value=fixture)), \
+             patch.object(main.paperless_client, 'visible_document_ids', AsyncMock(return_value={42})):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
                 for suffix in ('', '?summary=0'):
                     response = await client.get('/graph/node/example' + suffix)

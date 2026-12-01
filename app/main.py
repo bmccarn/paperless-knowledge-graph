@@ -16,9 +16,10 @@ from typing import Literal, Optional
 
 from app.config import settings
 from app.embeddings import embeddings_store
-from app.graph import graph_store
+from app.graph import graph_store, _graph_node_id
 from app.pipeline import sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document
 from app.paperless import paperless_client, PaperlessClient
+from app.relationship_support import support_records
 from app.query import query_engine
 from app.classifier import classifier
 from app.extractor import extractor
@@ -1330,6 +1331,18 @@ async def graph_search(q: str = "", type: str = None, limit: int = 20, offset: i
     for row in page["results"]:
         row["is_owner"] = owner is not None and row["properties"].get("uuid") == owner
         row["owner_match"] = row["properties"].get("uuid") in duplicates
+    if not exclude_documents and type in (None, "", "Document"):
+        documents = [row for row in page["results"] if _is_document(row["labels"], row["properties"])]
+        readable = await paperless_client.visible_document_ids(_cited_ids(
+            [(row["labels"], row["properties"]) for row in documents], []))
+        for row in documents:
+            if not _listed(row["properties"].get("paperless_id"), readable):
+                row["properties"] = _document_props(row["labels"], row["properties"], readable)
+                if "matched_alias" in row:
+                    row["matched_alias"] = None
+        # The type counts span every page, and the server checks only this page's documents, so none are sent.
+        # Rows, the total and paging still count each matching document, readable or not.
+        page["doc_types"] = {}
     return {"query": q, "type": type, "owner": owner, **page}
 
 
@@ -1364,6 +1377,85 @@ async def readable_documents(response: dict) -> set[int]:
     return readable
 
 
+# What a relationship keeps for a document Paperless does not list: its ids, support flags and scores.
+EVIDENCE_STRUCTURE = ("source_doc", "source_doc_ids", "weight", "inferred", "implied", "confidence")
+
+
+def _listed(doc_id, readable: set[int]) -> bool:
+    return type(doc_id) is int and doc_id in readable
+
+
+def _is_document(labels, props) -> bool:
+    return "Document" in (labels or []) or "paperless_id" in (props or {})
+
+
+def _cited_documents(props: dict) -> Optional[set[int]]:
+    """The documents a relationship's evidence names, or None when a record names no document id."""
+    try:
+        records = [json.loads(raw) if isinstance(raw, str) else dict(raw) for raw in props.get("support_records") or []]
+        if any(type(record.get("source_doc")) is not int for record in records):
+            return None
+        return set(support_records(props))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _document_props(labels, props, readable: set[int]):
+    """A Document node Paperless does not list keeps its ids only."""
+    if not props or not _is_document(labels, props) or _listed(props.get("paperless_id"), readable):
+        return props
+    return {key: props[key] for key in ("paperless_id", "uuid") if key in props}
+
+
+def _support_record(raw, readable: set[int]):
+    """One stored support record, without its quotes, rationale or other text when Paperless does not list its document."""
+    try:
+        record = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        if _listed(record.get("source_doc"), readable):
+            return raw
+        kept = {key: record[key] for key in ("source_doc", "inferred", "implied", "confidence") if key in record}
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return json.dumps(kept, sort_keys=True, ensure_ascii=False) if isinstance(raw, str) else kept
+
+
+def _evidence_props(props, readable: set[int], ends: set) -> dict:
+    """Relationship properties, keeping their text only when Paperless lists every document they name or join."""
+    if not props:
+        return props
+    cited = _cited_documents(props)
+    if cited is not None and all(_listed(doc_id, readable) for doc_id in cited | ends):
+        return props
+    # Top-level text cannot be traced to one source once several documents support the link, so it all goes.
+    kept = {key: props[key] for key in EVIDENCE_STRUCTURE if key in props}
+    if props.get("support_records"):
+        kept["support_records"] = [record for raw in props["support_records"]
+                                   if (record := _support_record(raw, readable)) is not None]
+    return kept
+
+
+def _cited_ids(nodes, links) -> set[int]:
+    """Every Paperless id the nodes are or the links name, for one visibility lookup."""
+    ids = {props.get("paperless_id") for labels, props in nodes if _is_document(labels, props)}
+    for props in links:
+        ids |= _cited_documents(props or {}) or set()
+    return {doc_id for doc_id in ids if type(doc_id) is int}
+
+
+async def readable_graph(graph: dict) -> dict:
+    """Applies the visibility check to a graph of raw nodes and links: their ids, labels and structure stay."""
+    documents = {_graph_node_id(node["props"]): node["props"].get("paperless_id")
+                 for node in graph["nodes"] if _is_document(node["labels"], node["props"])}
+    readable = await paperless_client.visible_document_ids(_cited_ids(
+        [(node["labels"], node["props"]) for node in graph["nodes"]], [link["props"] for link in graph["relationships"]]))
+    for node in graph["nodes"]:
+        node["props"] = _document_props(node["labels"], node["props"], readable)
+    for link in graph["relationships"]:
+        ends = {documents[end] for end in (link["start"], link["end"]) if end in documents}
+        link["props"] = _evidence_props(link["props"], readable, ends)
+    return graph
+
+
 @app.get("/graph/node/{node_uuid}")
 async def graph_node(node_uuid: str, summary: bool = False):
     node = await graph_store.get_node_summary(node_uuid) if summary else await graph_store.get_node(node_uuid)
@@ -1376,6 +1468,17 @@ async def graph_node(node_uuid: str, summary: bool = False):
         for item in [node["focus"], *(link["neighbor"] for link in node["links"])]:
             if (item["label"] == "Document" or str(item["id"]).startswith("doc-")) and item["id"] not in listed:
                 item["name"] = ""
+        return node
+    links = [link for link in node["relationships"] if link.get("rel_type") is not None]
+    readable = await paperless_client.visible_document_ids(_cited_ids(
+        [(node["labels"], node["properties"])] + [(link["neighbor_labels"], link["neighbor_props"]) for link in links],
+        [link["rel_props"] for link in links]))
+    focus = {node["properties"].get("paperless_id")} if _is_document(node["labels"], node["properties"]) else set()
+    for link in links:
+        neighbor = {link["neighbor_props"].get("paperless_id")} if _is_document(link["neighbor_labels"], link["neighbor_props"]) else set()
+        link["rel_props"] = _evidence_props(link["rel_props"], readable, focus | neighbor)
+        link["neighbor_props"] = _document_props(link["neighbor_labels"], link["neighbor_props"], readable)
+    node["properties"] = _document_props(node["labels"], node["properties"], readable)
     return node
 
 
@@ -1423,8 +1526,7 @@ async def graph_paths(a: str, b: str, max_len: int = Query(4, ge=2, le=4), k: in
 
 @app.get("/graph/neighbors/{node_uuid}")
 async def graph_neighbors(node_uuid: str, depth: int = 2):
-    result = await graph_store.get_neighbors(node_uuid, depth=min(depth, 4))
-    return result
+    return await readable_graph(await graph_store.get_neighbors(node_uuid, depth=min(depth, 4)))
 
 
 # --- Graph Initial Load ---
@@ -1433,8 +1535,7 @@ async def graph_neighbors(node_uuid: str, depth: int = 2):
 async def graph_initial(limit: int = 300):
     """Return an initial set of nodes for graph visualization.
     Loads Person and Organization nodes with their connections."""
-    result = await graph_store.get_initial_graph(limit=limit)
-    return result
+    return await readable_graph(await graph_store.get_initial_graph(limit=limit))
 
 
 # --- Entity Resolution ---

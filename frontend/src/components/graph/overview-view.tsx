@@ -507,6 +507,15 @@ export function OverviewPage() {
             </div>)
           : null;
   useReturnFocus(inspector !== null);
+  // A new selection or Show on map can remove the focused control; keep the keyboard position in the inspector.
+  const aside = useRef<HTMLElement>(null);
+  const shown = useRef(`${state.selection}|${list}`);
+  useEffect(() => {
+    const key = `${state.selection}|${list}`;
+    if (shown.current === key) return;
+    shown.current = key;
+    if (!document.activeElement || document.activeElement === document.body) aside.current?.focus();
+  }, [state.selection, list]);
 
   let body;
   if (error) body = (
@@ -576,7 +585,7 @@ export function OverviewPage() {
           </section>
           {!list && <OverviewLegend map={map} detail={detail} />}
         </div>
-        {inspector && <aside aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
+        {inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>}
       </div>);
   }
 

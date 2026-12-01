@@ -210,15 +210,31 @@ try {
     await groupSheet.waitFor({ state: 'detached' });
     assert.equal(await row.evaluate(element => element === document.activeElement), true, 'focus returns to the group row');
 
-    // Keyboard only, from the list: a group, Show on map, an entity, one of its relationships and its source.
-    const press = async locator => { await locator.focus(); await page.keyboard.press('Enter'); };
-    await press(page.getByRole('list', { name: 'Groups' }).getByRole('button').first());
-    await press(page.getByRole('dialog').getByRole('button', { name: 'Show on map' }));
-    await press(inspector(page).getByRole('list', { name: /^The \d+ entities/ }).getByRole('button').first());
-    await press(inspector(page).getByRole('list', { name: /^Links of / }).getByRole('button').first());
+    // Keyboard only, from the list, with Tab and Enter: a group, Show on map, an entity, one of its relationships and its
+    // source. Each step that removes the focused control leaves focus in the inspector, so Tab goes on from there.
+    const inAside = () => page.evaluate(() => document.activeElement?.closest('aside[aria-label="Evidence inspector"]') !== null);
+    const tabTo = async (test, what) => {
+      for (let step = 0; step < 40; step++) {
+        await page.keyboard.press('Tab');
+        if (await page.evaluate(test)) return page.keyboard.press('Enter');
+      }
+      assert.fail(`Tab does not reach ${what}`);
+    };
+    await page.getByRole('list', { name: 'Groups' }).getByRole('button').first().focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('dialog').getByRole('button', { name: 'Show on map' }).waitFor();
+    await tabTo(() => document.activeElement?.textContent === 'Show on map', 'Show on map');
+    await inspector(page).getByRole('region', { name: 'Inspector: group' }).waitFor();
+    assert.ok(await inAside(), 'after Show on map, focus is in the inspector');
+    await tabTo(() => document.activeElement?.closest('ol') !== null, 'an entity of the group');
+    await inspector(page).getByRole('list', { name: /^Links of / }).getByRole('button').first().waitFor();
+    assert.ok(await inAside(), 'after an entity, focus is in the inspector');
+    await tabTo(() => document.activeElement?.closest('ul[aria-label^="Links of "]') !== null, 'a relationship');
     const source = inspector(page).getByRole('link', { name: /^Open document/ }).first();
+    await source.waitFor();
+    assert.ok(await inAside(), 'after a relationship, focus is in the inspector');
     const href = await source.getAttribute('href');
-    await press(source);
+    await tabTo(() => /^Open document/.test(document.activeElement?.textContent ?? ''), 'its source');
     await page.waitForURL(url => url.pathname === href);
     await page.close();
   }

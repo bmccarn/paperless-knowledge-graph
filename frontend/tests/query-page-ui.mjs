@@ -26,23 +26,25 @@ for (const running of [false, true]) test(`auto-submit survives reload ${running
     if (pathname === "/api/conversations") conversations++;
     if (pathname === "/api/query/stream") queries++;
   });
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  t.after(release);
-  await context.route("**/api/query/stream", async route => {
-    if (running) await held;
-    await route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"complete","answer":"Synthetic answer","sources":[]}\n\n' }).catch(() => {});
-  });
+  // The fixture records the tracked attempt; "hold" keeps it running until the test finishes it.
+  const question = running ? "reload question hold" : "reload question";
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const started = page.waitForRequest("**/api/query/stream");
-  await page.goto(`${base}/query?q=reload%20question&keep=yes#answer`);
+  await page.goto(`${base}/query?q=${encodeURIComponent(question)}&keep=yes#answer`);
   await started;
-  if (!running) await page.getByText("Synthetic answer", { exact: true }).waitFor();
+  const answer = page.getByRole("article", { name: "Answer" });
+  if (running) await page.getByRole("status").getByText("Synthetic source audit in progress").waitFor();
+  else await answer.waitFor();
   await page.reload();
-  // A held stream must remain pending until after the reload has mounted.
   await page.getByPlaceholder("Ask a question...").waitFor();
-  release();
+  if (running) {
+    // The reloaded page follows the running attempt from its status, then shows the saved answer without another Send.
+    await page.getByRole("status").getByText("Synthetic source audit in progress").waitFor();
+    await context.request.post(`${base}/api/_fixture/attempt`, { data: { finish: "succeed" } });
+  }
+  await answer.waitFor();
+  assert.equal(await page.getByRole("heading", { name: question, exact: true }).count(), 1, "The question shows once");
   await page.waitForLoadState("networkidle");
   assert.equal(conversations, 1, "Reload created another conversation");
   assert.equal(queries, 1, "Reload submitted the same question again");
@@ -316,10 +318,11 @@ test("unsent drafts stay with their conversation in this tab across switching, n
   await page.waitForURL("**/documents");
   await page.getByRole("link", { name: "Ask", exact: true }).first().click();
   await composer.waitFor();
-  assert.equal(await composer.inputValue(), drafts.fresh, "The first render of plain Ask restores the new-conversation draft");
+  await ready();
+  assert.equal(await composer.inputValue(), drafts.A, "Returning to plain Ask reopens this tab's conversation with its draft");
   await page.reload();
-  await composer.waitFor();
-  assert.equal(await composer.inputValue(), drafts.fresh, "Refresh restores the new-conversation draft");
+  await ready();
+  assert.equal(await composer.inputValue(), drafts.A, "Refresh reopens this tab's conversation with its draft");
   await open("Draft B");
   assert.equal(await composer.inputValue(), drafts.B);
   await page.reload();
@@ -425,7 +428,7 @@ test("a rejected Send keeps its draft and an accepted Send clears only that draf
   assert.equal(await composer.inputValue(), "", "An accepted Retry of the draft clears it");
   await page.reload();
   await ready();
-  assert.equal(await composer.inputValue(), "", "Plain Ask is the new conversation after refresh");
+  assert.equal(await composer.inputValue(), "", "Refresh reopens the answered conversation with no draft");
 
   await composer.fill(question);
   await send();

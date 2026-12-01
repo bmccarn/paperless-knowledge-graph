@@ -72,8 +72,9 @@ test("failed recovery from an old conversation cannot overwrite a new pending qu
       await route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"complete","answer":"NEW_ANSWER","sources":[]}\n\n' });
     }
   });
-  await page.route("**/api/conversations/*", async route => {
-    if (route.request().method() === "GET" && route.request().url().endsWith(`/${oldId}`)) {
+  // Recovery reads the old question's attempt status.
+  await page.route(url => url.pathname.startsWith("/api/conversations/"), async route => {
+    if (route.request().method() === "GET" && new URL(route.request().url()).pathname === `/api/conversations/${oldId}/status`) {
       recoveryStarted.resolve(); await recovery.promise;
       await route.fulfill({ status: 503, json: { detail: "Synthetic recovery failure" } });
     } else await route.continue();
@@ -87,7 +88,7 @@ test("failed recovery from an old conversation cannot overwrite a new pending qu
   await page.getByRole("button", { name: "New conversation", exact: true }).first().click();
   await input.fill("NEW_QUESTION"); await input.press("Enter");
   await nextStarted.promise;
-  const response = page.waitForResponse(`**/api/conversations/${oldId}`);
+  const response = page.waitForResponse(response => new URL(response.url()).pathname === `/api/conversations/${oldId}/status`);
   recovery.resolve(); await (await response).finished(); await rendered(page);
   assert.equal(await page.getByText("OLD_QUESTION", { exact: true }).count(), 0);
   // The composer also keeps the text until the server accepts it, so count the transcript heading.

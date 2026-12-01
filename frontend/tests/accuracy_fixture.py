@@ -571,6 +571,24 @@ SEARCH_NODES = copy.deepcopy(NODES) + [
 FEEDBACK = []
 CONVERSATIONS = {}
 TASKS = {}
+# Tracked Ask attempts by submission ID. A question containing "hold" waits for /_fixture/attempt to finish it.
+ATTEMPTS = {}
+QUERY_FAILED = 'The query failed. Please try again.'
+
+
+def attempt_status(attempt):
+    elapsed = (attempt['finished'] or time.monotonic()) - attempt['started']
+    return {key: attempt[key] for key in ('attempt_id', 'conversation_id', 'state', 'step', 'mode', 'model',
+                                          'assistant_message_id', 'error')} | {
+        'started_at': NOW, 'elapsed_ms': int(elapsed * 1000),
+        'question': {'message_id': attempt['message_id'], 'content': attempt['question']}}
+
+
+def add_message(conv, message):
+    message['id'] = f"{conv['id']}-message-{len(conv['messages']) + 1}"
+    conv['messages'].append(message)
+    conv['message_count'] = len(conv['messages'])
+    return message['id']
 PROCESSED = {doc['paperless_id']: NOW for doc in DOCS}
 REVIEWED = set()
 MERGES = []
@@ -887,8 +905,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({'models': [{'id': 'synthetic-model', 'name': 'Synthetic model'}], 'default': 'synthetic-model'})
             if route == '/conversations':
                 return self.reply([{key: value for key, value in conv.items() if key != 'messages'} for conv in CONVERSATIONS.values()])
+            match = re.fullmatch(r'/conversations/([^/]+)/status', route)
+            if match:
+                attempts = [row for row in ATTEMPTS.values() if row['conversation_id'] == match[1]
+                            and get('attempt_id') in ('', row['attempt_id'])]
+                if not attempts:
+                    return self.reply({'detail': 'Ask attempt not found'}, 404)
+                return self.reply(attempt_status(attempts[-1]))
             if route.startswith('/conversations/'):
-                return self.reply(CONVERSATIONS.get(route.rsplit('/', 1)[1], {'messages': []}))
+                conv = CONVERSATIONS.get(route.rsplit('/', 1)[1])
+                return self.reply(conv) if conv else self.reply({'detail': 'Conversation not found'}, 404)
             if route == '/documents':
                 query, selected_type = get('q').lower().strip(), get('doc_type')
                 if query == 'fixture-error':
@@ -1043,6 +1069,9 @@ class Handler(BaseHTTPRequestHandler):
                 clock_tick = 0
                 FEEDBACK.clear()
                 CONVERSATIONS.clear()
+                for attempt in ATTEMPTS.values():
+                    attempt['release'].set()
+                ATTEMPTS.clear()
                 TASKS.clear()
                 REVIEWED.clear()
                 MERGES.clear()
@@ -1055,6 +1084,16 @@ class Handler(BaseHTTPRequestHandler):
                 if ARCHIVE['name'] != body['name']:
                     ARCHIVE.update(name=body['name'], data=ARCHIVES[body['name']]())
                 return self.reply({'archive': body['name'], 'relationships': len(ARCHIVE['data'][1])})
+            if route == '/_fixture/attempt':
+                # Moves a held attempt to a new step, or finishes it with finish='succeed' or 'fail'.
+                # A failure's optional message is the live stream error; the saved status keeps QUERY_FAILED.
+                attempt = ATTEMPTS[body['attempt_id']] if body.get('attempt_id') else list(ATTEMPTS.values())[-1]
+                attempt['step'] = body.get('step', attempt['step'])
+                if body.get('finish'):
+                    attempt['outcome'] = body['finish']
+                    attempt['message'] = body.get('message', QUERY_FAILED)
+                    attempt['release'].set()
+                return self.reply(attempt_status(attempt))
             if route == '/_fixture/saved-answers':
                 saved_conversations()
                 return self.reply({'status': 'seeded'})
@@ -1127,29 +1166,70 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({'status': 'deleted'})
 
     def stream(self, body):
-        question, conv_id = body.get('question', ''), body.get('conversation_id')
+        question, conv_id, submission = body.get('question', ''), body.get('conversation_id'), body.get('submission_id')
+        attempt = None
         with LOCK:
             conv = CONVERSATIONS.get(conv_id)
+            if submission:
+                if not conv:
+                    return self.reply({'detail': 'Conversation not found'}, 404)
+                # The same rules as conversations.start_attempt.
+                digest = [conv_id, question, body.get('mode', 'strict'), body.get('model')]
+                if submission in ATTEMPTS:
+                    known = ATTEMPTS[submission]
+                    if known['digest'] == digest:
+                        return self.reply({'detail': {'reason': 'already_submitted', 'attempt_id': submission, 'state': known['state']}}, 409)
+                    return self.reply({'detail': {'reason': 'submission_id_reused'}}, 409)
+                active = next((row for row in ATTEMPTS.values() if row['conversation_id'] == conv_id and row['state'] == 'running'), None)
+                if active:
+                    return self.reply({'detail': {'reason': 'attempt_active', 'attempt_id': active['attempt_id']}}, 409)
             if conv:
-                conv['messages'].append({'role': 'user', 'content': question, 'timestamp': int(datetime.fromisoformat(NOW).timestamp() * 1000)})
-                conv['message_count'] = len(conv['messages'])
+                message_id = add_message(conv, {'role': 'user', 'content': question, 'timestamp': int(datetime.fromisoformat(NOW).timestamp() * 1000)})
+            if submission:
+                attempt = ATTEMPTS[submission] = {
+                    'attempt_id': submission, 'conversation_id': conv_id, 'state': 'running', 'step': 'Starting',
+                    'mode': body.get('mode', 'strict'), 'model': body.get('model') or 'synthetic-model', 'digest': digest,
+                    'assistant_message_id': None, 'error': None, 'started': time.monotonic(), 'finished': None,
+                    'message_id': message_id, 'question': question, 'release': threading.Event(), 'outcome': None}
+        def finish(state, assistant_id=None):
+            if attempt:
+                with LOCK:
+                    attempt.update(state=state, finished=time.monotonic(), assistant_message_id=assistant_id,
+                                   error=QUERY_FAILED if state == 'failed' else None)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         def emit(event):
-            self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
-            self.wfile.flush()
+            # A closed reader does not stop the query, as on the real server.
+            try:
+                self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         try:
+            if attempt:
+                attempt['step'] = 'Synthetic source audit in progress'
             emit({'type': 'status', 'message': 'Synthetic source audit in progress'})
             time.sleep(0.15)
+            if attempt and 'hold' in question.lower():
+                sent = None
+                while not attempt['release'].wait(0.1):
+                    if attempt['step'] != sent:
+                        sent = attempt['step']
+                        emit({'type': 'status', 'message': sent})
+                if attempt['outcome'] == 'fail':
+                    finish('failed')
+                    emit({'type': 'error', 'message': attempt['message']})
+                    return
             if 'interrupt' in question.lower() or 'stream-error' in question.lower():
                 # Deliberately emulate an old/provisional producer so clients
                 # cannot promote draft tokens when completion never arrives.
                 emit({'type': 'answer_chunk', 'content': 'DO_NOT_KEEP_UNSUPPORTED_$999'})
                 emit({'type': 'answer_done', 'answer': 'DO_NOT_KEEP_UNSUPPORTED_$999'})
                 time.sleep(0.15)
+                finish('failed')
                 if 'stream-error' in question.lower():
                     emit({'type': 'error', 'message': 'Synthetic verifier outage'})
                 return
@@ -1229,12 +1309,12 @@ class Handler(BaseHTTPRequestHandler):
                     status=conservation, complete=False, conservation_status=conservation)
             with LOCK:
                 if conv:
-                    conv['messages'].append({'role': 'assistant', 'content': result['answer'],
-                                             'timestamp': int(datetime.fromisoformat(NOW).timestamp() * 1000), **{key: value for key, value in result.items() if key != 'answer'}})
-                    conv['message_count'] = len(conv['messages'])
+                    finish('succeeded', add_message(conv, {'role': 'assistant', 'content': result['answer'],
+                                             'timestamp': int(datetime.fromisoformat(NOW).timestamp() * 1000), **{key: value for key, value in result.items() if key != 'answer'}}))
             emit({'type': 'complete', **result})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        finally:
+            if attempt and attempt['state'] == 'running':
+                finish('failed')
 
 
 if __name__ == '__main__':

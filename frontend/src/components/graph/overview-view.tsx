@@ -688,10 +688,12 @@ export function OverviewPage() {
             : null;
   // With no entity relationship to draw, the layer still shows when documents mention entities.
   const layered = layerOn && mentions.items.length > 0;
-  const layerToggle = (
+  const layerToggle = (<>
     <div className="flex h-10 items-center rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
       <Toggle on={layerOn} label="Document mentions" onClick={toggleLayer} />
-    </div>);
+    </div>
+    {layerOn && mentions.error && <Button variant="outline" size="sm" className="h-10 bg-surface" onClick={() => mentions.retry(true)}>Retry mentions</Button>}
+  </>);
   // The notice of the last layer switch, until the next selection.
   const shownInspector = notice && !layerOn && notice.selection === state.selection
     ? <><p role="status" className="mx-4 mt-4 rounded-md border border-border px-3 py-2 label-13 text-fg md:mx-6">{notice.text}</p>{inspector}</> : inspector;
@@ -750,18 +752,21 @@ export function OverviewPage() {
       {side}
     </div>);
   else if (!layered && !text!.drawn) body = (
-    <Message>
-      <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
-        {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
-      </p>
-      <p className="max-w-sm text-balance copy-14 text-fg-muted">
-        {response.nodes.length && ownerOff
-          ? "The owner is hidden, so the map has nothing to draw. Show the owner in Filters to see those links."
-          : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
-      </p>
-      <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
-      {layerToggle}
-    </Message>);
+    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <Message>
+        <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
+          {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
+        </p>
+        <p className="max-w-sm text-balance copy-14 text-fg-muted">
+          {response.nodes.length && ownerOff
+            ? "The owner is hidden, so the map has nothing to draw. Show the owner in Filters to see those links."
+            : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
+        </p>
+        <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
+        <div className="flex flex-wrap justify-center gap-2">{layerToggle}</div>
+      </Message>
+      {side}
+    </div>);
   else if (phone && list) body = (
     <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} inspector={selectedGroup >= 0 ? null : inspector}
       onSelectGroup={group => { setOmittedOpen(false); selectGroup(group); }} onOpen={open} onMap={() => setList(false)}
@@ -792,7 +797,6 @@ export function OverviewPage() {
                     Omitted {count(counts.omitted)}
                   </Button>
                   {layerToggle}
-                  {layerOn && mentions.error && <Button variant="outline" size="sm" className="h-10 bg-surface" onClick={() => mentions.retry(true)}>Retry mentions</Button>}
                 </div>
               )}
               <div className="ml-auto rounded-md border border-border-strong bg-surface pl-2.5 pr-1">

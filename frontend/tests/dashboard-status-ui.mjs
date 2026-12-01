@@ -124,7 +124,7 @@ test("Status entry and coinciding polls share one status request with the sideba
   await health(page).getByText("Backend down", { exact: true }).waitFor();
 });
 
-test("a slow sidebar response cannot overwrite the newer health the Status page shows (#250)", async t => {
+test("entering Status joins the sidebar's request in flight, so no older reply can land after a newer one (#250)", async t => {
   const { page, healthy } = await fixturePage(t);
   const requests = [];
   const answers = [{ status: "degraded", error: "paperless down" }, healthy];

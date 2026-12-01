@@ -102,7 +102,7 @@ function useOverviewMap(filters: GraphFilters) {
   return {
     response, map: current?.map ?? null,
     error: load?.attempt === attempt && load.error ? { step: "load" as const, message: load.error } : current?.error ? { step: "arrange" as const, message: current.error } : null,
-    retry: useCallback(() => setAttempt(value => value + 1), []),
+    retry: () => setAttempt(value => value + 1),
   };
 }
 
@@ -426,8 +426,6 @@ export function OverviewPage() {
   };
   const query = useMemo(() => relationshipParams(filters), [filters]);
   const matches = useMatches(query);
-  // A restart means the archive changed, so the map the matches are counted against loads again too.
-  useEffect(() => { if (matches.restarts) retry(); }, [matches.restarts, retry]);
   const [omittedOpen, setOmittedOpen] = useState(false);
   // A phone opens on the list of groups; Map shows the canvas. Wider screens open on the map.
   const [listChoice, setList] = useState<boolean | null>(null);
@@ -533,6 +531,12 @@ export function OverviewPage() {
   // Omitted opens in place of any selection's inspector.
   const omittedShown = omittedOpen && !state.selection;
   const toggleOmitted = () => { if (omittedShown) setOmittedOpen(false); else { setOmittedOpen(true); navigate({ selection: null }); } };
+  // After a failed page, the same button retries it; the pages before it stay loaded.
+  const everyMatch = (className?: string) => (
+    <Button variant="outline" size={className ? "sm" : "default"} className={className} disabled={matches.complete && density === "full"}
+      onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
+      {matches.error ? "Retry loading matches" : "Show every match"}
+    </Button>);
   const side = inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>;
   let body;
   if (error) body = (
@@ -560,6 +564,7 @@ export function OverviewPage() {
         <div className="flex flex-wrap justify-center gap-2">
           <Button variant="outline" onClick={() => changeFilters(defaultFilters())}>Reset filters</Button>
           {/* Matches whose ends are off the map have no line, so the omitted list is the only place they show. */}
+          {everyMatch()}
           {!!counts.omitted && <Button variant="outline" className="tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>Omitted {count(counts.omitted)}</Button>}
         </div>
       </Message>
@@ -579,7 +584,7 @@ export function OverviewPage() {
     </Message>);
   else if (phone && list) body = (
     <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} inspector={selectedGroup >= 0 ? null : inspector}
-      onSelectGroup={selectGroup} onOpen={open} onMap={() => setList(false)}
+      onSelectGroup={group => { setOmittedOpen(false); selectGroup(group); }} onOpen={open} onMap={() => setList(false)}
       intro={map.groups.length
         ? `The archive in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}, largest first. The bar shows the kinds in each group.`
         : `No group has 4 or more entities yet. The archive has ${plural(map.small.length, "small group")} of 2 or 3 entities.`} />);
@@ -602,11 +607,7 @@ export function OverviewPage() {
                     className="border border-border-strong bg-surface p-1">
                     {DENSITIES.map(level => <ToggleGroupItem key={level.id} value={level.id} className="h-8 px-2.5 label-13">{level.label}</ToggleGroupItem>)}
                   </ToggleGroup>
-                  {/* After a failed page, the same place retries it; the pages before it stay loaded. */}
-                  <Button variant="outline" size="sm" className="h-10 bg-surface" disabled={matches.complete && density === "full"}
-                    onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
-                    {matches.error ? "Retry loading matches" : "Show every match"}
-                  </Button>
+                  {everyMatch("h-10 bg-surface")}
                   <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>
                     Omitted {count(counts.omitted)}
                   </Button>

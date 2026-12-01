@@ -123,6 +123,14 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(filtered['relationships']) + len(rest['relationships']), 3)
         changed = await self.body('/graph/relationships', archive=ARCHIVE + [row('b', 'PAID_TO', 'a', source_doc=8)])
         self.assertNotEqual(changed['version'], first['version'])
+        # Two support edits can swap which relationships match without changing any key or the total.
+        swapped = [row('a', 'PAID_TO', 'b', support_records=records(4)) if item['type'] == 'PAID_TO'
+                   else row('b', 'COVERS', 'a', support_records=records(5, 6, inferred=True)) if item['type'] == 'COVERS'
+                   else item for item in ARCHIVE]
+        inferred = await self.body('/graph/relationships?support=inferred', archive=swapped)
+        self.assertEqual((inferred['total'], [item['key'] for item in inferred['relationships']]), (1, ['b~COVERS~a']))
+        self.assertNotEqual(inferred['version'], first['version'])
+        self.assertNotEqual((await self.body('/graph/relationships', owner='a'))['version'], first['version'])
 
     async def test_summary_contract_unchanged_beside_paged_result(self):
         node = lambda key: dict(id=key, label='Organization', name=key.upper(), evidence_doc_count=1, link_count=1,

@@ -63,7 +63,8 @@ const fresh = (key: string, all = false, restarts = 0): Run => ({ key, token: {}
  * Every relationship that matches the filters, page by page, for the map's counts. The first page loads at once; `more`
  * loads one more and `all` loads the rest. A failed page keeps the pages before it, and Retry asks for that page again.
  * A new query starts a new run and drops any page the old one still waits for. A page from a changed archive (another
- * `version` or filtered total) starts the run again from its first page, so the load is never complete across two archives.
+ * `version` or filtered total, or a last page that leaves the count short of the total) starts the run again from its first
+ * page, so the load is never complete across two archives.
  */
 export function useMatches(params: Record<string, string>) {
   const key = JSON.stringify(params);
@@ -81,8 +82,10 @@ export function useMatches(params: Record<string, string>) {
     });
     getGraphRelationships({ ...JSON.parse(key), limit: MATCH_PAGE, ...(after ? { after } : {}) }).then(
       page => apply(current => {
-        // `version` covers the archive's relationship keys; an edit to support or documents changes only the filtered total.
-        if (current.pages.length && (page.version !== current.pages[0].version || page.total !== current.pages[0].total))
+        const first = current.pages[0];
+        // A last page whose run holds another count than its total also read across a change, so it restarts too.
+        const short = !page.next && new Set([...current.pages, page].flatMap(item => item.relationships.map(r => r.key))).size !== page.total;
+        if (short || (first && (page.version !== first.version || page.total !== first.total)))
           return current.restarts + 1 >= RESTARTS
             ? { ...fresh(key, current.all, current.restarts + 1), after: null, error: "The archive kept changing while the matches loaded." }
             : fresh(key, current.all, current.restarts + 1);

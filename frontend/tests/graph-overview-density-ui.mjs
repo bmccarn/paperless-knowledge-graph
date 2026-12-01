@@ -287,6 +287,21 @@ try {
   await p.getByRole('button', { name: 'Show every match' }).click();
   await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
   assert.match(await caption(), /The archive changed while matches loaded, so loading started again\./);
+  // A last page that leaves the loaded count short of its unchanged total also starts the load again.
+  let shorted = false;
+  hook = async (url, route) => {
+    const result = page(url);
+    if (!result.next && url.searchParams.get('after') && !shorted) {
+      shorted = true;
+      await route.fulfill({ json: { ...result, relationships: result.relationships.slice(1) } });
+      return 'handled';
+    }
+  };
+  await open('&density=full');
+  await p.getByRole('button', { name: 'Show every match' }).click();
+  await p.getByRole('status').filter({ hasText: 'All 4,372 loaded' }).waitFor();
+  assert.ok(shorted);
+  assert.match(await caption(), /The archive changed while matches loaded, so loading started again\./);
   hook = async () => {};
   await p.unroute('**/api/graph/overview');
   await p.unroute('**/api/graph/relationships?*');

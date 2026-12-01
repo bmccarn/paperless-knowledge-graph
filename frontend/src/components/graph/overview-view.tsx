@@ -4,20 +4,20 @@ import { startTransition, useCallback, useEffect, useMemo, useOptimistic, useRef
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, ArrowUp, CircleX, LayoutGrid, Loader2, Map as MapIcon, Maximize, Minus, Plus, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleX, ExternalLink, FileText, LayoutGrid, Loader2, Map as MapIcon, Maximize, Minus, Plus, Search, X } from "lucide-react";
 import { KindShape } from "@/components/kind-shape";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { getGraphNodeSummary, getGraphOverview } from "@/lib/api";
+import { getDocumentSource, getGraphNodeSummary, getGraphOverview, getPaperlessDocUrl, usePaperlessUrl, type DocumentSource } from "@/lib/api";
 import { kindColor, nodeKind, nodeLabelText, NODE_LABELS, type Kind } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
 import { defaultFilters, filterUrl, ownerHidden, parseFilters, type GraphFilters } from "@/lib/graph-filters";
-import { plural, rankLinks } from "@/lib/graph-inspector";
+import { plural, rankLinks, shortDate } from "@/lib/graph-inspector";
 import { drawableLinks, type NodeSummary } from "@/lib/graph-layout";
-import { accountMatches, DENSITIES, densityLinks, drawnPair, parseDensity, type Density, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
+import { accountMatches, addMentions, DENSITIES, mentionSelection, parseMention, densityLinks, drawnPair, parseDensity, type Density, drawnRelationships, mainKinds, overviewLinks, readOverview, relationshipParams, type KindCount, type OverviewMap, type OverviewResponse } from "@/lib/graph-overview";
 import { GRAPH_VIEWS, graphNavigation, listedViews, parseGraphState, parseLinkKey, type GraphView } from "@/lib/graph-url-state";
 import { cn, errMsg } from "@/lib/utils";
 import type { ArrangeRequest } from "@/lib/overview.worker";
@@ -25,9 +25,9 @@ import { LinkInspector, LinkRow, useReturnFocus } from "./entity-inspector";
 import { filterChips, GraphFilterChips, GraphFiltersSheet } from "./graph-filters";
 import { GraphHeader } from "./graph-landing";
 import { GraphLegend } from "./graph-legend";
-import type { OverviewCamera } from "./overview-canvas";
+import type { OverviewCamera, SavedCamera } from "./overview-canvas";
 import { Toggle } from "./path-view";
-import { EntityRelationships, OmittedPanel, PairPanel, useMatches } from "./overview-relationships";
+import { EntityRelationships, MENTION_PAGES, OmittedPanel, PairPanel, RELATIONSHIP_PAGES, useMatches } from "./overview-relationships";
 import { HeaderViewSwitcher } from "./view-switcher";
 
 const OverviewCanvas = dynamic(() => import("./overview-canvas").then(module => module.OverviewCanvas), { ssr: false });
@@ -124,6 +124,100 @@ function useSummary(id: string | null) {
   return { summary: current?.summary ?? null, error: current?.error ?? null, retry: () => setAttempt(value => value + 1) };
 }
 
+type Source = { doc: number; attempt: number; source?: DocumentSource; error?: string };
+
+/** A mentioned document's source, fetched on selection: Paperless decides whether its title and date may show. */
+function useDocumentSource(doc: number) {
+  const [attempt, setAttempt] = useState(0);
+  const [loaded, setLoaded] = useState<Source | null>(null);
+  useEffect(() => {
+    let active = true;
+    getDocumentSource(doc).then(
+      source => { if (active) setLoaded({ doc, attempt, source }); },
+      error => { if (active) setLoaded({ doc, attempt, error: errMsg(error, "Request failed.") }); });
+    return () => { active = false; };
+  }, [doc, attempt]);
+  const current = loaded?.doc === doc && loaded.attempt === attempt ? loaded : null;
+  return { source: current?.source ?? null, error: current?.error ?? null, retry: () => setAttempt(value => value + 1) };
+}
+
+/** The layer's mentions of one map node: its entities for a document, its documents for an entity. */
+function mentionsOf(map: OverviewMap, node: number): number[] {
+  const pairs = map.layer?.mentions ?? [], found: number[] = [];
+  for (let index = 0; index < pairs.length; index += 2) {
+    if (pairs[index] === node) found.push(pairs[index + 1]);
+    else if (pairs[index + 1] === node) found.push(pairs[index]);
+  }
+  return found;
+}
+
+/** A list of map nodes to select in place: a document's entities or an entity's documents. */
+function NodeList({ map, nodes, label, current, onSelect }: { map: OverviewMap; nodes: number[]; label: string; current?: number; onSelect: (node: number) => void }) {
+  const [all, setAll] = useState(false);
+  return <>
+    <ul aria-label={label}>
+      {nodes.slice(0, all ? undefined : TOP_ENTITIES).map(node => (
+        <li key={node}>
+          <button type="button" onClick={() => onSelect(node)} aria-current={node === current || undefined}
+            className="grid w-full grid-cols-[16px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md px-2 py-1.5 text-left hover:bg-raised aria-[current]:bg-mark aria-[current]:text-on-mark">
+            <KindShape label={map.nodes[node].label} bare />
+            <span className="truncate label-13">{nameOf(map, node)}</span>
+            {map.nodes[node].label !== "Document" && <span className="col-start-2 label-12 text-fg-subtle">{nodeLabelText(map.nodes[node].label)}</span>}
+          </button>
+        </li>))}
+    </ul>
+    {nodes.length > TOP_ENTITIES && (
+      <Button variant="link" size="xs" className="mt-1 px-0" aria-expanded={all} onClick={() => setAll(value => !value)}>
+        {all ? "Show fewer" : `Show all ${nodes.length}`}
+      </Button>
+    )}
+  </>;
+}
+
+/**
+ * A document on the mentions layer, or one of its mentions: the entities it mentions, and its title, date and links only
+ * when Paperless serves the source. A missing or denied source shows its state and nothing of the document.
+ */
+function DocumentPanel({ map, node, mention, onClose, onSelect }: {
+  map: OverviewMap; node: number; mention: number | null; onClose: () => void; onSelect: (node: number) => void;
+}) {
+  const doc = Number(map.nodes[node].id.slice(4));
+  const { source, error, retry } = useDocumentSource(doc);
+  const paperless = usePaperlessUrl();
+  const entities = mentionsOf(map, node);
+  return (
+    <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label={mention === null ? "Inspector: document" : "Inspector: mention"}>
+      <p className="flex items-center gap-2 label-13 text-fg-muted"><FileText aria-hidden className="size-4" strokeWidth={1.75} />{mention === null ? "Document" : "Document mention"}</p>
+      <Button variant="ghost" size="icon-sm" aria-label="Clear selection" onClick={onClose} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
+      <h2 className="mt-3 doc-title text-[22px] leading-7 text-fg">{source?.state === "available" ? source.title || "Untitled document" : `Document ${doc}`}</h2>
+      {mention !== null && <p className="mt-2 copy-14 text-fg-muted">Mentions <Button variant="link" className="h-auto p-0 copy-14" onClick={() => onSelect(mention)}>{nameOf(map, mention)}</Button>.</p>}
+      {error ? (
+        <Alert className="mt-4">
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            The source details did not load.
+            <Button size="xs" variant="outline" onClick={retry}>Retry</Button>
+          </AlertDescription>
+        </Alert>
+      ) : !source ? (
+        <p role="status" className="mt-2 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading the source</p>
+      ) : source.state === "available" ? <>
+        {shortDate(source.created) && <p className="mt-2 label-13 tabular-nums text-fg-muted">{shortDate(source.created)}</p>}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" asChild><Link href={`/documents/${doc}`}>Open document</Link></Button>
+          <Button variant="outline" size="sm" asChild><a href={getPaperlessDocUrl(doc, paperless)} target="_blank" rel="noopener noreferrer"><ExternalLink />Open in Paperless</a></Button>
+        </div>
+      </> : (
+        <p className="mt-2 copy-14 text-fg-muted">
+          {source.state === "denied" ? "Paperless refused access to this document's source, so its details and links stay hidden."
+            : "Paperless does not return this document's source: it is missing, or not visible to the archive. Its details and links stay hidden."}
+        </p>
+      )}
+      <h3 className="mt-6 mb-2 label-13 font-semibold text-fg">Mentions <span className="ml-1 font-normal tabular-nums text-fg-muted">{count(entities.length)}</span></h3>
+      <NodeList map={map} nodes={entities} label="Entities this document mentions" current={mention ?? undefined} onSelect={onSelect} />
+    </div>
+  );
+}
+
 /** A group's kinds as one bar of kind colors; the text beside it names them, so color is never the only signal. */
 export function KindMix({ kinds, className }: { kinds: KindCount[]; className?: string }) {
   const total = kinds.reduce((sum, kind) => sum + kind.count, 0) || 1;
@@ -160,6 +254,7 @@ function OverviewLegend({ map, detail, density }: { map: OverviewMap; detail: bo
       <ul aria-label="Links" className="flex flex-wrap gap-x-4 gap-y-1">
         {detail && line(undefined, "Supported")}
         {detail && inferred && line("6 4", "Inferred")}
+        {map.layer && line(undefined, "Document mentions", "var(--cat-docs)")}
         {!detail && between && (density === "full" ? line(undefined, "Links between groups", "var(--border)") : line("2 3", "Strongest links between groups", "var(--border)"))}
       </ul>
       <p className="label-12 text-fg-muted">
@@ -170,9 +265,10 @@ function OverviewLegend({ map, detail, density }: { map: OverviewMap; detail: bo
 }
 
 type Counts = { total: number | null; loaded: number; represented: number; omitted: number; complete: boolean; error: string | null; restarts: number };
+type MentionCounts = Pick<Counts, "total" | "loaded" | "complete" | "error">;
 
 /** "Map of the archive: …", with the relationships that match, how many are loaded, drawn and omitted, and what the map leaves out. */
-function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: Counts) {
+function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean, relationships: Counts, mentions: MentionCounts | null) {
   const drawn = map.groups.reduce((sum, group) => sum + group.members.length, 0) + map.small.reduce((sum, set) => sum + set.length, 0);
   const parts = [`Map of the archive: ${count(drawn)} ${drawn === 1 ? "entity" : "entities"} in ${plural(map.groups.length, "group")} and ${plural(map.small.length, "small group")}.`];
   const { total, loaded, represented, omitted, complete, error, restarts } = relationships;
@@ -184,6 +280,14 @@ function caption(map: OverviewMap, response: OverviewResponse, ownerOff: boolean
   }
   if (error) parts.push(total !== null ? "Loading more matches stopped." : restarts ? "The archive kept changing while matches loaded." : "The relationship count did not load.");
   else if (restarts) parts.push("The archive changed while matches loaded, so loading started again.");
+  if (mentions) {
+    // Mentions count apart from relationships: a shared document adds two mentions and no relationship.
+    if (mentions.total !== null) {
+      const documents = map.layer ? map.nodes.slice(map.layer.start).filter(node => node.label === "Document").length : 0;
+      parts.push(`${count(mentions.total)} document ${mentions.total === 1 ? "mention matches" : "mentions match"} the owner filter. ${mentions.complete ? `All ${count(mentions.loaded)}` : count(mentions.loaded)} drawn, in ${plural(documents, "document")}.`);
+    }
+    if (mentions.error) parts.push(mentions.total !== null ? "Loading more mentions stopped." : "The document mentions did not load.");
+  }
   if (response.truncated) parts.push(`The map shows the ${count(response.nodes.length)} most linked entities.`);
   const only = [response.unlinked && `${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents`,
     map.ownerOnly && `${count(map.ownerOnly)} only to the owner`].filter(Boolean);
@@ -235,10 +339,10 @@ function GroupPanel({ map, group, onClose, onSelectNode, onOpen }: {
   );
 }
 
-function EntityPanel({ map, node, links, params, onClose, onSelectGroup, onOpen, onSelectLink, onSelectPair }: {
+function EntityPanel({ map, node, links, params, onClose, onSelectGroup, onOpen, onSelectLink, onSelectPair, onSelectNode }: {
   map: OverviewMap; node: number; links: ReturnType<typeof useSummary>; params: Record<string, string>; onClose: () => void;
   onSelectGroup: (group: number) => void; onOpen: (node: number, view: GraphView) => void; onSelectLink: (key: string) => void;
-  onSelectPair: (a: string, b: string) => void;
+  onSelectPair: (a: string, b: string) => void; onSelectNode: (node: number) => void;
 }) {
   const entity = map.nodes[node];
   const group = map.groupOf[node];
@@ -255,7 +359,7 @@ function EntityPanel({ map, node, links, params, onClose, onSelectGroup, onOpen,
       <p className="mt-1 copy-14 text-fg-muted">
         {group >= 0
           ? <>In the group <Button variant="link" className="h-auto p-0 copy-14" onClick={() => onSelectGroup(group)}>{groupName(map, group)}</Button>.</>
-          : "In the small groups."}
+          : map.layer && node >= map.layer.start ? "Placed beside a document that mentions it." : "In the small groups."}
       </p>
       <div className="mt-4 flex flex-wrap gap-2">
         <Button onClick={() => onOpen(node, "focus")}>Open in Focus</Button>
@@ -283,6 +387,10 @@ function EntityPanel({ map, node, links, params, onClose, onSelectGroup, onOpen,
           )}
         </>
       ) : <p className="label-13 text-fg-muted">No links to other entities.</p>}
+      {map.layer && <>
+        <h3 className="mt-6 mb-2 label-13 font-semibold text-fg">Document mentions <span className="ml-1 font-normal tabular-nums text-fg-muted">{count(mentionsOf(map, node).length)}</span></h3>
+        <NodeList map={map} nodes={mentionsOf(map, node)} label={`Documents that mention ${nameOf(map, node)}`} onSelect={onSelectNode} />
+      </>}
       <EntityRelationships entity={entity.id} params={params} onSelectPair={onSelectPair} />
     </div>
   );
@@ -415,7 +523,7 @@ export function OverviewPage() {
     setOptimisticFilters(next);
     router.replace(filterUrl(new URLSearchParams(params), next), { scroll: false });
   });
-  const { response, map, error, retry } = useOverviewMap(filters);
+  const { response, map: base, error, retry } = useOverviewMap(filters);
   const ownerOff = ownerHidden(filters, "overview");
   const density = parseDensity(params.get("density"));
   const changeDensity = (next: Density) => {
@@ -425,16 +533,28 @@ export function OverviewPage() {
     router.replace(`/graph?${url}`, { scroll: false });
   };
   const query = useMemo(() => relationshipParams(filters), [filters]);
-  const matches = useMatches(query);
+  const matches = useMatches(query, RELATIONSHIP_PAGES);
+  // The Document mentions layer starts off. Only the owner filter applies to it; turning it off drops any page in flight.
+  const layerOn = params.get("layer") === "mentions";
+  const mentionQuery = useMemo(() => layerOn ? { owner: query.owner } : null, [layerOn, query.owner]);
+  const mentions = useMatches(mentionQuery, MENTION_PAGES, true);
+  const map = useMemo(() => base && layerOn ? addMentions(base, mentions.items, mentions.nodes) : base, [base, layerOn, mentions.items, mentions.nodes]);
+  const [notice, setNotice] = useState<{ selection: string | null; text: string } | null>(null);
   const [omittedOpen, setOmittedOpen] = useState(false);
   // A phone opens on the list of groups; Map shows the canvas. Wider screens open on the map.
   const [listChoice, setList] = useState<boolean | null>(null);
   const list = listChoice ?? phone;
   const [detail, setDetail] = useState(false);
   const camera = useRef<OverviewCamera | null>(null);
+  // Filters that hide every relationship replace the map; hiding and showing Document mentions there returns to this camera.
+  const held = useRef<SavedCamera | null>(null);
+  // Leaving the list draws a new map at the fit view, so switching it drops the held camera; a resize past the phone
+  // width does not.
+  useEffect(() => { held.current = null; }, [listChoice]);
   const onReady = useCallback((value: OverviewCamera | null) => { camera.current = value; }, []);
 
   const navigate = useCallback((change: Parameters<typeof graphNavigation>[1]) => {
+    setNotice(null);
     const { href, method } = graphNavigation(new URLSearchParams(params), change);
     router[method](href, { scroll: false });
   }, [params, router]);
@@ -447,11 +567,18 @@ export function OverviewPage() {
     return map && at >= 0 && !Number.isNaN(map.positions[at * 2]) ? at : -1;
   };
   const selectedNode = map && selectedNodeAt >= 0 && !Number.isNaN(map.positions[selectedNodeAt * 2]) ? selectedNodeAt : -1;
+  const isDocument = (node: number) => !!map?.layer && node >= map.layer.start && map.nodes[node].label === "Document";
+  // A selected mention: its document and entity on the layer, and its index there.
+  const mention = parseMention(state.selection);
+  const mentionDoc = mention ? drawnAt(mention.doc) : -1, mentionEntity = mention ? drawnAt(mention.entity) : -1;
+  let selectedMention = -1;
+  for (let at = 0; mentionDoc >= 0 && map?.layer && at < map.layer.mentions.length; at += 2)
+    if (map.layer.mentions[at] === mentionDoc && map.layer.mentions[at + 1] === mentionEntity) selectedMention = at / 2;
   // A selected link: its inspector reads the summary of an end on the map; both ends on the map highlight the pair.
   const linkKey = selectedNodeAt < 0 && state.selection && !state.selection.startsWith("grp:") ? parseLinkKey(state.selection) : null;
   const linkEnds = linkKey ? [drawnAt(linkKey.source), drawnAt(linkKey.target)] : [-1, -1];
   const linkFrom = linkKey ? (linkEnds[0] >= 0 ? linkKey.source : linkEnds[1] >= 0 ? linkKey.target : null) : null;
-  const links = useSummary(selectedNode >= 0 ? map!.nodes[selectedNode].id : linkFrom);
+  const links = useSummary(selectedNode >= 0 && !isDocument(selectedNode) ? map!.nodes[selectedNode].id : linkFrom);
   const selectedLink = linkFrom && links.summary?.focus.id === linkFrom ? links.summary.links.find(link => link.key === state.selection) ?? null : null;
   // A line's two ends, as `pair:<a>~<b>`; the pair panel reads its relationships from the server, so any two ids hold.
   const pair = state.selection?.startsWith("pair:") ? state.selection.slice(5).split("~") : null;
@@ -473,29 +600,76 @@ export function OverviewPage() {
     camera.current?.revealNode(at);
   };
 
+  const selectMention = (at: number) => {
+    const pairs = map!.layer!.mentions;
+    navigate({ selection: mentionSelection(Number(map!.nodes[pairs[at * 2]].id.slice(4)), map!.nodes[pairs[at * 2 + 1]].id) });
+  };
+  // Hiding the layer keeps every other selection. A selected mention moves to its entity when the map still draws it;
+  // an entity that only documents placed leaves the map, and a notice says why.
+  const toggleLayer = () => {
+    const url = new URLSearchParams(params);
+    if (layerOn) url.delete("layer");
+    else url.set("layer", "mentions");
+    let selection = state.selection;
+    setNotice(null);
+    const onBase = (id: string) => {
+      const at = base?.nodes.findIndex(node => node.id === id) ?? -1;
+      return at >= 0 && !Number.isNaN(base!.positions[at * 2]);
+    };
+    if (layerOn && mention && onBase(mention.entity)) {
+      selection = mention.entity;
+      setNotice({ selection, text: "Document mentions are hidden, so the selection moved from the mention to this entity." });
+    } else if (layerOn && selectedNode >= 0 && !isDocument(selectedNode) && !onBase(map!.nodes[selectedNode].id)) {
+      selection = null;
+      setNotice({ selection, text: `Document mentions are hidden, so ${nameOf(map!, selectedNode)}, which only documents place on the map, is no longer shown.` });
+    }
+    const { href } = graphNavigation(url, { selection });
+    router.replace(href, { scroll: false });
+  };
+
   const focusName = state.focus ? (index?.has(state.focus) ? nameOf(map!, index.get(state.focus)!) : state.focus) : null;
   const switcher = { views: SWITCHER_VIEWS, current: "overview" as const, focusName, onSwitch: (view: GraphView) => navigate({ view }) };
   // Only after the worker arranged the response, so a response it rejects shows the error instead of throwing here.
-  const pairs = useMemo(() => response && map ? readOverview(response).links : [], [response, map]);
+  const pairs = useMemo(() => response && base ? readOverview(response).links : [], [response, base]);
   const total = response ? overviewLinks(pairs, response.owner, defaultFilters()).length : 0;
   const filterCount = useCallback((next: GraphFilters) => overviewLinks(pairs, response?.owner ?? null, next).length, [pairs, response]);
   const filterSheet = response && <GraphFiltersSheet filters={filters} view="overview" onChange={changeFilters} count={filterCount} />;
   // Counted without a selection: a selected group's extra lines do not change what the density represents.
-  const account = useMemo(() => map ? accountMatches(map, densityLinks(map.links, map.groupOf, density), matches.relationships) : null, [map, density, matches.relationships]);
-  const counts = { total: matches.total, loaded: matches.relationships.length, represented: account?.represented ?? 0,
+  // Relationships count against the map without the layer, so mentions never change their totals.
+  const account = useMemo(() => base ? accountMatches(base, densityLinks(base.links, base.groupOf, density), matches.items) : null, [base, density, matches.items]);
+  const counts = { total: matches.total, loaded: matches.items.length, represented: account?.represented ?? 0,
     omitted: account?.omitted.length ?? 0, complete: matches.complete, error: matches.error, restarts: matches.restarts };
-  const text = map && response ? caption(map, response, ownerOff, counts) : null;
+  const text = map && response ? caption(map, response, ownerOff, counts,
+    layerOn ? { total: mentions.total, loaded: mentions.items.length, complete: mentions.complete, error: mentions.error } : null) : null;
   const filtering = filterChips(filters).length > 0;
 
   // The selection's inspector: beside the map from 1024 px, a sheet under it below, and in the phone list's sheet.
   const inspector = !map ? null : pair?.length === 2
     ? <PairPanel key={pair.join("~")} a={pair[0]} b={pair[1]} params={query} onClose={() => navigate({ selection: null })} onSelectNode={follow}
         nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
+    : selectedMention >= 0
+    ? <DocumentPanel key={state.selection} map={map} node={mentionDoc} mention={mentionEntity} onClose={() => navigate({ selection: null })} onSelect={node => follow(map.nodes[node].id)} />
+    : selectedNode >= 0 && isDocument(selectedNode)
+    ? <DocumentPanel key={state.selection} map={map} node={selectedNode} mention={null} onClose={() => navigate({ selection: null })} onSelect={node => follow(map.nodes[node].id)} />
+    : /^(doc|men):/.test(state.selection ?? "")
+    ? (
+      <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: document">
+        <Button variant="ghost" size="icon-sm" aria-label="Clear selection" onClick={() => navigate({ selection: null })} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
+        {layerOn && mentions.loading
+          ? <p role="status" className="mt-8 flex items-center gap-2 label-13 text-fg-muted"><Loader2 className="size-4 animate-spin" />Loading document mentions</p>
+          : <p className="mt-8 copy-14 text-fg-muted">{layerOn ? "This document mention is no longer on the map." : "Document mentions are hidden, so this selection is not on the map."}</p>}
+        <div className="mt-4 flex flex-wrap gap-2">
+          {!layerOn && <Button variant="outline" size="sm" onClick={toggleLayer}>Show document mentions</Button>}
+          {mention && drawnAt(mention.entity) >= 0 && <Button variant="outline" size="sm" onClick={() => follow(mention.entity)}>Select {nameOf(map, drawnAt(mention.entity))}</Button>}
+          {mention && mentionDoc >= 0 && <Button variant="outline" size="sm" onClick={() => follow(mention.doc)}>Select {nameOf(map, mentionDoc)}</Button>}
+        </div>
+      </div>)
     : selectedGroup >= 0
     ? <GroupPanel map={map} group={selectedGroup} onClose={() => selectGroup(null)} onOpen={open} onSelectNode={node => { selectNode(node); camera.current?.showNode(node); }} />
     : selectedNode >= 0
       ? <EntityPanel map={map} node={selectedNode} links={links} params={query} onClose={() => navigate({ selection: null })} onOpen={open}
-          onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} onSelectPair={selectPair} />
+          onSelectGroup={group => { selectGroup(group); camera.current?.showGroup(group); }} onSelectLink={key => navigate({ selection: key })} onSelectPair={selectPair}
+          onSelectNode={node => follow(map.nodes[node].id)} />
       : selectedLink
         ? <LinkInspector summary={links.summary!} link={selectedLink} onClose={() => navigate({ selection: null })} onSelectEntity={follow} />
         : linkFrom
@@ -517,6 +691,17 @@ export function OverviewPage() {
             ? <OmittedPanel key={JSON.stringify(query)} matches={matches} omitted={account.omitted} onClose={() => setOmittedOpen(false)} onSelectPair={selectPair}
                 nameOf={id => { const at = index?.get(id); return map && at !== undefined ? nameOf(map, at) : id; }} />
             : null;
+  // With no entity relationship to draw, the layer still shows when documents mention entities.
+  const layered = layerOn && mentions.items.length > 0;
+  const layerToggle = (<>
+    <div className="flex h-10 items-center rounded-md border border-border-strong bg-surface pl-2.5 pr-1">
+      <Toggle on={layerOn} label="Document mentions" onClick={toggleLayer} />
+    </div>
+    {layerOn && mentions.error && <Button variant="outline" size="sm" className="h-10 bg-surface" onClick={() => mentions.retry(true)}>Retry mentions</Button>}
+  </>);
+  // The notice of the last layer switch, until the next selection.
+  const shownInspector = notice && !layerOn && notice.selection === state.selection
+    ? <><p role="status" className="mx-4 mt-4 rounded-md border border-border px-3 py-2 label-13 text-fg md:mx-6">{notice.text}</p>{inspector}</> : inspector;
   useReturnFocus(inspector !== null);
   // A new selection or Show on map can remove the focused control; keep the keyboard position in the inspector.
   const aside = useRef<HTMLElement>(null);
@@ -537,7 +722,7 @@ export function OverviewPage() {
       onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
       {matches.error ? "Retry loading matches" : "Show every match"}
     </Button>);
-  const side = inspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{inspector}</aside>;
+  const side = shownInspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{shownInspector}</aside>;
   let body;
   if (error) body = (
     <Message>
@@ -557,7 +742,7 @@ export function OverviewPage() {
         {response ? `Arranging ${count(response.nodes.length - (response.owner !== null && ownerOff ? 1 : 0))} entities` : "Loading the archive map"}
       </p>
     </Message>);
-  else if (!text!.drawn && filtering && total) body = (
+  else if (!layered && !text!.drawn && filtering && total) body = (
     <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
       <Message>
         <p className="copy-14 text-fg-muted">Your filters hide every link on the map.</p>
@@ -566,22 +751,27 @@ export function OverviewPage() {
           {/* Matches whose ends are off the map have no line, so the omitted list is the only place they show. */}
           {everyMatch()}
           {!!counts.omitted && <Button variant="outline" className="tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>Omitted {count(counts.omitted)}</Button>}
+          {layerToggle}
         </div>
       </Message>
       {side}
     </div>);
-  else if (!text!.drawn) body = (
-    <Message>
-      <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
-        {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
-      </p>
-      <p className="max-w-sm text-balance copy-14 text-fg-muted">
-        {response.nodes.length && ownerOff
-          ? "The owner is hidden, so the map has nothing to draw. Show the owner in Filters to see those links."
-          : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
-      </p>
-      <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
-    </Message>);
+  else if (!layered && !text!.drawn) body = (
+    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <Message>
+        <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
+          {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
+        </p>
+        <p className="max-w-sm text-balance copy-14 text-fg-muted">
+          {response.nodes.length && ownerOff
+            ? "The owner is hidden, so the map has nothing to draw. Show the owner in Filters to see those links."
+            : `Run a sync, then come back.${response.unlinked ? ` ${count(response.unlinked)} ${response.unlinked === 1 ? "entity links" : "entities link"} only to documents.` : ""}`}
+        </p>
+        <Button variant="outline" asChild><Link href="/graph"><Search />Search entities</Link></Button>
+        <div className="flex flex-wrap justify-center gap-2">{layerToggle}</div>
+      </Message>
+      {side}
+    </div>);
   else if (phone && list) body = (
     <PhoneGroups map={map} selected={selectedGroup >= 0 ? selectedGroup : null} inspector={selectedGroup >= 0 ? null : inspector}
       onSelectGroup={group => { setOmittedOpen(false); selectGroup(group); }} onOpen={open} onMap={() => setList(false)}
@@ -596,7 +786,7 @@ export function OverviewPage() {
             {list
               ? <GroupTable map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} />
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
-                  selectedPair={selectedPair} cameraKey={`${params.toString()}|${response.version}`}
+                  selectedPair={selectedPair} selectedMention={selectedMention >= 0 ? selectedMention : null} onSelectMention={selectMention} cameraKey={`${params.toString()}|${response.version}`} held={held} heldKey={`${[...params].filter(([name]) => name !== "sel").map(pair => pair.join("=")).sort().join("&")}|${response.version}`}
                   onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onSelectPair={(a, b) => selectPair(map.nodes[a].id, map.nodes[b].id)} onReady={onReady}
                   detail={detail} onDetail={setDetail} density={density} members={matches.complete ? account?.members ?? null : null} />}
             {/* One row that wraps on a narrow canvas; the gaps between the controls still reach the map. */}
@@ -611,6 +801,7 @@ export function OverviewPage() {
                   <Button variant="outline" size="sm" className="h-10 bg-surface tabular-nums" aria-pressed={omittedShown} onClick={toggleOmitted}>
                     Omitted {count(counts.omitted)}
                   </Button>
+                  {layerToggle}
                 </div>
               )}
               <div className="ml-auto rounded-md border border-border-strong bg-surface pl-2.5 pr-1">

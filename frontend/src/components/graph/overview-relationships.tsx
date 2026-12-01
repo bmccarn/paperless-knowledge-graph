@@ -5,7 +5,7 @@ import { ArrowRight, ChevronDown, ChevronRight, Loader2, X } from "lucide-react"
 import { KindShape } from "@/components/kind-shape";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { getGraphRelationships, type ArchiveRelationship, type RelationshipPage } from "@/lib/api";
+import { getGraphMentions, getGraphRelationships, type ArchiveMention, type ArchiveRelationship, type MentionPage, type RelationshipPage } from "@/lib/api";
 import { displayName } from "@/lib/graph-encoding";
 import { plural, typeWords } from "@/lib/graph-inspector";
 import { errMsg } from "@/lib/utils";
@@ -56,60 +56,71 @@ const MATCH_PAGE = "1000";
 const RESTARTS = 3;
 
 /** One load of the matches for one query. `after` is the cursor being fetched; null while idle. */
-type Run = { key: string; token: object; pages: RelationshipPage[]; all: boolean; after: string | null; attempt: number; error: string | null; restarts: number };
-const fresh = (key: string, all = false, restarts = 0): Run => ({ key, token: {}, pages: [], all, after: "", attempt: 0, error: null, restarts });
+type Run<P> = { key: string; token: object; pages: P[]; all: boolean; after: string | null; attempt: number; error: string | null; restarts: number };
+const fresh = <P,>(key: string, all = false, restarts = 0): Run<P> => ({ key, token: {}, pages: [], all, after: key === "null" ? null : "", attempt: 0, error: null, restarts });
+
+type MatchPage = { version: string; total: number; next: string | null; nodes: RelationshipPage["nodes"] };
+/** A paged route and the rows of its pages. */
+type Source<P extends MatchPage, T extends { key: string }> = { load: (params: Record<string, string>) => Promise<P>; rows: (page: P) => T[] };
+export const RELATIONSHIP_PAGES: Source<RelationshipPage, ArchiveRelationship> = { load: getGraphRelationships, rows: page => page.relationships };
+export const MENTION_PAGES: Source<MentionPage, ArchiveMention> = { load: getGraphMentions, rows: page => page.mentions };
 
 /**
- * Every relationship that matches the filters, page by page, for the map's counts. The first page loads at once; `more`
- * loads one more and `all` loads the rest. A failed page keeps the pages before it, and Retry asks for that page again.
- * A new query starts a new run and drops any page the old one still waits for. A page from a changed archive (another
- * `version` or filtered total, or a last page that leaves the count short of the total) starts the run again from its first
- * page, so the load is never complete across two archives.
+ * Every row of a paged route that matches the filters, page by page, for the map's counts. The first page loads at once;
+ * `more` loads one more and `all` loads the rest. A failed page keeps the pages before it, and Retry asks for that page again.
+ * A new query starts a new run and drops any page the old one still waits for; null params load nothing, and `allPages`
+ * loads every page from the start. A page from a
+ * changed archive (another `version` or filtered total, or a last page that leaves the count short of the total) starts the
+ * run again from its first page, so the load is never complete across two archives.
  */
-export function useMatches(params: Record<string, string>) {
+export function useMatches<P extends MatchPage, T extends { key: string }>(params: Record<string, string> | null, source: Source<P, T>, allPages = false) {
   const key = JSON.stringify(params);
-  const start = useMemo(() => fresh(key), [key]);
-  const [stored, setRun] = useState<Run | null>(null);
+  const start = useMemo(() => fresh<P>(key, allPages), [key, allPages]);
+  const [stored, setRun] = useState<Run<P> | null>(null);
+  // A new query drops the old run, so returning to a query (a layer shown again) reads its pages afresh.
+  const [query, setQuery] = useState(key);
+  if (query !== key) { setQuery(key); setRun(null); }
   const run = stored?.key === key ? stored : start;
   const { token, after, attempt, error } = run;
+  const { load, rows } = source;
   useEffect(() => {
     if (after === null || error) return;
     let live = true;
     // Only the run and cursor that asked may take the page.
-    const apply = (change: (current: Run) => Run) => setRun(previous => {
+    const apply = (change: (current: Run<P>) => Run<P>) => setRun(previous => {
       const current = previous?.key === key ? previous : start;
       return live && current.token === token && current.after === after ? change(current) : previous;
     });
-    getGraphRelationships({ ...JSON.parse(key), limit: MATCH_PAGE, ...(after ? { after } : {}) }).then(
+    load({ ...JSON.parse(key), limit: MATCH_PAGE, ...(after ? { after } : {}) }).then(
       page => apply(current => {
         const first = current.pages[0];
         // A last page whose run holds another count than its total also read across a change, so it restarts too.
-        const short = !page.next && new Set([...current.pages, page].flatMap(item => item.relationships.map(r => r.key))).size !== page.total;
+        const short = !page.next && new Set([...current.pages, page].flatMap(item => rows(item).map(r => r.key))).size !== page.total;
         if (short || (first && (page.version !== first.version || page.total !== first.total)))
           return current.restarts + 1 >= RESTARTS
-            ? { ...fresh(key, current.all, current.restarts + 1), after: null, error: "The archive kept changing while the matches loaded." }
-            : fresh(key, current.all, current.restarts + 1);
+            ? { ...fresh<P>(key, current.all, current.restarts + 1), after: null, error: "The archive kept changing while the matches loaded." }
+            : fresh<P>(key, current.all, current.restarts + 1);
         return { ...current, pages: [...current.pages, page], after: current.all && page.next ? page.next : null };
       }),
       failure => apply(current => ({ ...current, error: errMsg(failure, "Request failed.") })));
     return () => { live = false; };
-  }, [key, start, token, after, attempt, error]);
+  }, [key, start, token, after, attempt, error, load, rows]);
   const last = run.pages.at(-1);
   // Keys are unique across the pages of one run; should a page ever repeat one, the first copy counts.
-  const relationships = useMemo(() => {
-    const seen = new Map<string, ArchiveRelationship>();
-    for (const page of run.pages) for (const item of page.relationships) if (!seen.has(item.key)) seen.set(item.key, item);
+  const items = useMemo(() => {
+    const seen = new Map<string, T>();
+    for (const page of run.pages) for (const item of rows(page)) if (!seen.has(item.key)) seen.set(item.key, item);
     return [...seen.values()];
-  }, [run.pages]);
+  }, [run.pages, rows]);
   const nodes = useMemo(() => Object.assign({}, ...run.pages.map(page => page.nodes)) as RelationshipPage["nodes"], [run.pages]);
   const next = last?.next ?? null;
   return {
-    relationships, nodes, total: run.pages[0]?.total ?? null, loading: run.after !== null && !run.error, error: run.error,
-    restarts: run.restarts, complete: !!last && !next && !run.error && run.after === null && relationships.length === last.total,
+    items, nodes, total: run.pages[0]?.total ?? null, loading: run.after !== null && !run.error, error: run.error,
+    restarts: run.restarts, complete: !!last && !next && !run.error && run.after === null && items.length === last.total,
     more: next && run.after === null && !run.error ? () => setRun({ ...run, after: next }) : null,
     all: () => setRun(run.after === null && !run.error && next ? { ...run, all: true, after: next } : { ...run, all: true }),
     /** Asks again for the page that failed; `all` then also loads the rest. */
-    retry: (all = run.all) => setRun(run.restarts >= RESTARTS ? fresh(key, all) : { ...run, all, error: null, attempt: run.attempt + 1 }),
+    retry: (all = run.all) => setRun(run.restarts >= RESTARTS ? fresh<P>(key, all) : { ...run, all, error: null, attempt: run.attempt + 1 }),
   };
 }
 
@@ -233,12 +244,12 @@ export function PairPanel({ a, b, params, onClose, onSelectNode, nameOf }: {
 
 /** Matches the map draws no line for at this density, listed 100 at a time; a row opens its pair. */
 export function OmittedPanel({ matches, omitted, nameOf, onSelectPair, onClose }: {
-  matches: ReturnType<typeof useMatches>; omitted: ArchiveRelationship[]; nameOf: (id: string) => string;
+  matches: ReturnType<typeof useMatches<RelationshipPage, ArchiveRelationship>>; omitted: ArchiveRelationship[]; nameOf: (id: string) => string;
   onSelectPair: (a: string, b: string) => void; onClose: () => void;
 }) {
   const [shown, setShown] = useState(Number(PAGE));
   const name = (id: string) => matches.nodes[id] ? nodeName(matches.nodes, id) : nameOf(id);
-  const loaded = matches.relationships.length;
+  const loaded = matches.items.length;
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: omitted relationships">
       <Button variant="ghost" size="icon-sm" aria-label="Close omitted relationships" onClick={onClose} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
@@ -260,7 +271,7 @@ export function OmittedPanel({ matches, omitted, nameOf, onSelectPair, onClose }
       </ul>
       {shown < omitted.length
         ? <Button variant="outline" size="sm" className="mt-3" onClick={() => setShown(value => value + Number(PAGE))}>Show more ({shown.toLocaleString("en-US")} of {omitted.length.toLocaleString("en-US")})</Button>
-        : <Paging state={matches} noun="matches" />}
+        : <Paging state={{ ...matches, relationships: matches.items }} noun="matches" />}
     </div>
   );
 }

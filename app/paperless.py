@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -62,6 +63,39 @@ class PaperlessClient:
     async def get_document(self, doc_id: int) -> dict:
         """Fetch a single document by ID."""
         return await self._get(f"/api/documents/{doc_id}/")
+
+    # The whole lookup, every batch included, ends after this many seconds; other requests keep their own timeout.
+    VISIBILITY_SECONDS = 5.0
+
+    async def visible_document_ids(self, doc_ids) -> set[int]:
+        """The ids among `doc_ids` that Paperless lists for this token, in batches of 200.
+
+        A batch that fails, that Paperless answers with a further page, or that is still waiting when the lookup
+        ends confirms none of its ids. The lookup cancels the batches still waiting.
+        """
+        ids = sorted({int(doc_id) for doc_id in doc_ids})
+
+        async def confirmed(batch: list[int]) -> set[int]:
+            try:
+                page = await self._get("/api/documents/", params={
+                    "id__in": ",".join(map(str, batch)), "fields": "id", "page_size": len(batch)})
+            except (httpx.HTTPError, ValueError):
+                return set()
+            results = page.get("results") if isinstance(page, dict) and not page.get("next") else None
+            if not isinstance(results, list):
+                return set()
+            return {row["id"] for row in results if isinstance(row, dict) and type(row.get("id")) is int} & set(batch)
+
+        batches = [asyncio.create_task(confirmed(ids[at:at + 200])) for at in range(0, len(ids), 200)]
+        if not batches:
+            return set()
+        try:
+            done, _ = await asyncio.wait(batches, timeout=self.VISIBILITY_SECONDS)
+        finally:
+            for batch in batches:
+                batch.cancel()
+            await asyncio.gather(*batches, return_exceptions=True)
+        return set().union(*(batch.result() for batch in done if not batch.cancelled() and batch.exception() is None))
 
     async def should_purge_document(self, doc_id: int, *, skip_tag_ids: set[int] | None = None) -> bool:
         """Confirm deletion or a skip tag before purging a snapshot omission."""

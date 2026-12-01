@@ -891,7 +891,9 @@ class GraphStore:
         where = """WHERE e IS NOT NULL AND (n.paperless_id IN entity_docs
                                          OR EXISTS { (n)-[:MENTIONS]-(e) })""" if entity else ""
         if exclude_documents:
-            where = f"{where} AND NOT n:Document" if where else "WHERE NOT n:Document"
+            # A node with a Paperless id is a document too, whatever its labels.
+            clause = "NOT n:Document AND n.paperless_id IS NULL"
+            where = f"{where} AND {clause}" if where else f"WHERE {clause}"
         match = f"""{scope}
             MATCH (n{label}) {where}
             WITH n, toLower(
@@ -1082,6 +1084,32 @@ class GraphStore:
         return {"version": hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest(), "total": len(matches),
                 "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
                 "nodes": {uuid: nodes[uuid] for uuid in sorted(ends)}, "documents": documents}
+
+    async def get_mentions(self, *, owner_hidden: bool = False, after: str = "", limit: int = 1000) -> dict:
+        """Every recorded document mention: one per Document and entity joined by MENTIONS, keyed `<doc_id>~<uuid>`.
+
+        Pages like `get_relationships`: `total` counts every match, `next` is the `after` of the next page, and `version`
+        identifies the whole mention set and the owner, whatever the filter. Only the owner filter applies. Rows carry
+        document ids, never titles or dates, so a page shows nothing of a source the reader may not open.
+        """
+        # shortcut: reads the whole archive per page, as get_relationships does; move paging into Cypher above ~100k mentions.
+        _, owner, _ = await self.get_owner_matches()
+        async with self.driver.session() as session:
+            result = await session.run("""
+                MATCH (d:Document)-[:MENTIONS]-(n)
+                WHERE d.paperless_id IS NOT NULL AND n.uuid IS NOT NULL AND NOT n:Document
+                RETURN DISTINCT d.paperless_id AS doc_id, n.uuid AS entity, head(labels(n)) AS label,
+                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), '') AS name
+            """)
+            rows = {f"{row['doc_id']}~{row['entity']}": dict(row) async for row in result}
+        keys = sorted(rows)
+        matches = [key for key in keys if not (owner_hidden and rows[key]["entity"] == owner)]
+        page = [key for key in matches if key > after][:limit]
+        more = len(page) == limit and page and page[-1] < matches[-1]
+        return {"version": hashlib.sha256(json.dumps([owner, keys]).encode()).hexdigest(), "total": len(matches),
+                "mentions": [{"key": key, "doc_id": rows[key]["doc_id"], "entity": rows[key]["entity"]} for key in page],
+                "next": page[-1] if more else None, "owner": owner,
+                "nodes": {rows[key]["entity"]: {"label": rows[key]["label"], "name": rows[key]["name"]} for key in page}}
 
     async def get_node_summary(self, node_uuid: str) -> Optional[dict]:
         # shortcut: return all links; revisit server paging above about 2,000 links per entity.

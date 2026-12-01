@@ -122,7 +122,7 @@ try {
   for (const name of ['Confidence', 'Document date', 'Document type']) {
     assert.equal(await sheet.getByRole('group', { name, exact: true }).getAttribute('disabled'), '');
   }
-  assert.equal(await sheet.getByRole('group', { name: 'Owner', exact: true }).getAttribute('disabled'), null);
+  assert.equal(await sheet.getByRole('group', { name: 'Owner · relationships and document mentions', exact: true }).getAttribute('disabled'), null);
   assert.equal(await sheet.getByRole('checkbox', { name: /^Hide the owner entity/ }).isChecked(), false);
   assert.deepEqual(errors, []);
   console.log('Graph filters browser checks passed');

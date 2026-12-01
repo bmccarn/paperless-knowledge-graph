@@ -5,8 +5,8 @@ import type { ForceGraphMethods, ForceGraphProps, NodeObject } from "react-force
 import { Loader2 } from "lucide-react";
 import { nodeKind, nodeLabelText, type Kind } from "@/lib/categories";
 import { escapeGraphLabel } from "@/lib/graph-data";
-import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, type Box, type LabelRule } from "@/lib/graph-encoding";
-import { densityLinks, familyLabel, lineNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
+import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, shapePath, type Box, type LabelRule } from "@/lib/graph-encoding";
+import { densityLinks, familyLabel, lineNear, mentionNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
 import { FAMILIES } from "@/lib/graph-layout";
 import { paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
@@ -33,7 +33,7 @@ const HAIRLINE = 0.999;
 const FADED = 0.2;
 /** The camera of the last map, for Back: the graph point at the canvas's top-left corner and the zoom. */
 const CAMERA_KEY = "overview-camera";
-type SavedCamera = { key: string; left: number; top: number; k: number };
+export type SavedCamera = { key: string; left: number; top: number; k: number };
 /** A history step back or forward since the last map: only then does a new map take the saved camera instead of the fit. */
 let popped = false;
 if (typeof window !== "undefined") window.addEventListener("popstate", () => { popped = true; });
@@ -51,6 +51,9 @@ interface Props {
   onSelectNode: (node: number) => void;
   /** A drawn line, by its two node indexes. */
   onSelectPair: (source: number, target: number) => void;
+  /** A selected mention line, by its index in `map.layer`. */
+  selectedMention: number | null;
+  onSelectMention: (mention: number) => void;
   onReady: (camera: OverviewCamera | null) => void;
   /** True at detail zoom; the legend follows it. */
   detail: boolean;
@@ -63,13 +66,17 @@ interface Props {
   members: Map<number, number> | null;
   /** Names the saved camera: the query string and the response version. */
   cameraKey: string;
+  /** The page's camera from the last time this canvas left it, under `heldKey`; a canvas with the same `heldKey` starts there. */
+  held: { current: SavedCamera | null };
+  /** Names the held camera: the map's query without its selection, in a fixed order, and the response version. */
+  heldKey: string;
 }
 
 /** The zoom buttons, plus a move to one group or entity for the inspector and the list. */
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, onSelectGroup, onSelectNode, onSelectPair, onReady, name, detail, onDetail, cameraKey, density, members }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, held, heldKey, density, members }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -78,21 +85,26 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
   const [hovered, setHovered] = useState<number | null>(null);
   /** The visible canvas in graph units, from the frame being drawn; nodes outside it are skipped. */
   const view = useRef({ x0: 0, y0: 0, x1: 0, y1: 0 });
+  /** This frame's graph-to-device transform, for drawing entity bitmaps on whole device pixels. */
+  const device = useRef({ a: 1, e: 0, f: 0 });
   /** Group name boxes in screen pixels from the last frame, for clicks on a name. */
   const nameBoxes = useRef<{ group: number; box: Box }[]>([]);
   const fitted = useRef(false);
   /** The canvas size in CSS pixels at the last frame, and the camera at the last zoom event. */
   const drawn = useRef({ width: 0, height: 0 });
   const camera = useRef<SavedCamera | null>(null);
-  const key = useRef(cameraKey);
+  const key = useRef(cameraKey), heldAs = useRef(heldKey);
   useEffect(() => {
     key.current = cameraKey;
     if (camera.current) camera.current.key = cameraKey;
   }, [cameraKey]);
-  // The camera outlives the map for Back; it is written when the map goes, since a pan never changes the URL.
+  useEffect(() => { heldAs.current = heldKey; }, [heldKey]);
+  // The camera outlives the map for Back and for an empty state that hides the map; it is written when the map goes,
+  // since a pan never changes the URL.
   useEffect(() => () => {
+    held.current = camera.current && { ...camera.current, key: heldAs.current };
     try { if (camera.current) sessionStorage.setItem(CAMERA_KEY, JSON.stringify(camera.current)); } catch { /* the fit view is the fallback */ }
-  }, []);
+  }, [held]);
 
   useEffect(() => {
     let active = true;
@@ -120,10 +132,12 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     return () => { active = false; observer.disconnect(); };
   }, []);
 
+  /** The layer's documents, drawn by the frame itself: as graph nodes, thousands of them slowed every zoom frame below 30. */
+  const documents = useMemo(() => map.layer ? map.nodes.flatMap((node, index) => index >= map.layer!.start && node.label === "Document" ? [index] : []) : [], [map]);
   const data = useMemo(() => ({
     nodes: map.nodes.flatMap((node, index) => {
       const x = map.positions[index * 2], y = map.positions[index * 2 + 1];
-      return Number.isNaN(x) ? [] : [{ id: node.id, at: index, x, y, fx: x, fy: y }];
+      return Number.isNaN(x) || (map.layer && index >= map.layer.start && node.label === "Document") ? [] : [{ id: node.id, at: index, x, y, fx: x, fy: y }];
     }),
     links: [] as never[],
   }), [map]);
@@ -135,6 +149,18 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       : selectedPair ? { pair: selectedPair } : null;
     return relatedLinks(map.links, map.groupOf, selection);
   }, [map, selectedGroup, selectedNode, selectedPair]);
+  /** The mentions a selection relates to; null without a selection, as for `related`. */
+  const relatedMentions = useMemo(() => {
+    const pairs = map.layer?.mentions;
+    if (!pairs || (selectedGroup === null && selectedNode === null && !selectedPair && selectedMention === null)) return null;
+    const set = new Set<number>();
+    for (let index = 0; index < pairs.length / 2; index++) {
+      const [document, entity] = [pairs[index * 2], pairs[index * 2 + 1]];
+      if (index === selectedMention || (selectedNode !== null && (document === selectedNode || entity === selectedNode))
+        || (selectedGroup !== null && map.groupOf[entity] === selectedGroup)) set.add(index);
+    }
+    return set;
+  }, [map, selectedGroup, selectedNode, selectedPair, selectedMention]);
 
   const fitView = useCallback((ms: number) => {
     const graph = handle.current;
@@ -153,14 +179,17 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (!graph) return;
       fitted.current = true;
       let saved: SavedCamera | null = null;
-      try { saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null") : null; } catch { saved = null; }
+      try {
+        saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null")
+          : held.current?.key === heldAs.current ? { ...held.current, key: key.current } : null;
+      } catch { saved = null; }
       popped = false;
       if (saved?.key !== key.current) return fitView(0);
       graph.zoom(saved.k, 0);
       graph.centerAt(saved.left + size.width / 2 / saved.k, saved.top + size.height / 2 / saved.k, 0);
     });
     return () => cancelAnimationFrame(frame);
-  }, [Component, paint, size, fitView]);
+  }, [Component, paint, size, fitView, held]);
 
   useEffect(() => {
     const duration = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 300);
@@ -216,6 +245,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     }
     const { a, d, e, f } = ctx.getTransform();
     view.current = { x0: -e / a, y0: -f / d, x1: (ctx.canvas.width - e) / a, y1: (ctx.canvas.height - f) / d };
+    device.current = { a, e, f };
     const { x0, y0, x1, y1 } = view.current;
     const inView = (x: number, y: number, margin: number) => x > x0 - margin && x < x1 + margin && y > y0 - margin && y < y1 + margin;
     const at = (node: number) => [map.positions[node * 2], map.positions[node * 2 + 1]];
@@ -253,6 +283,23 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       path.moveTo(sx, sy);
       path.lineTo(tx, ty);
     });
+    // Document mentions: one solid hairline each, in the documents color. Three fixed styles, since 12,000 mentions
+    // are walked every frame.
+    const pairs = map.layer?.mentions ?? [], { positions } = map;
+    const mentionStyle = (key: string, width: number, alpha: number) => {
+      if (!styles.has(key)) styles.set(key, { path: new Path2D(), width, dash: [], color: colors["cat-docs"], alpha });
+      return styles.get(key)!.path;
+    };
+    for (let index = 0; index < pairs.length / 2; index++) {
+      const sx = positions[pairs[index * 2] * 2], sy = positions[pairs[index * 2] * 2 + 1];
+      const tx = positions[pairs[index * 2 + 1] * 2], ty = positions[pairs[index * 2 + 1] * 2 + 1];
+      // A segment whose box misses the view draws nothing.
+      if (Math.max(sx, tx) < x0 || Math.min(sx, tx) > x1 || Math.max(sy, ty) < y0 || Math.min(sy, ty) > y1) continue;
+      const path = index === selectedMention ? mentionStyle("mention|selected", 2, 1)
+        : relatedMentions && !relatedMentions.has(index) ? mentionStyle("mention|faded", 1, FADED) : mentionStyle("mention", 1, 1);
+      path.moveTo(sx, sy);
+      path.lineTo(tx, ty);
+    }
     for (const { path, width, dash, color, alpha } of styles.values()) {
       ctx.setLineDash(dash.map(value => value / k));
       ctx.strokeStyle = color;
@@ -272,6 +319,33 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       ctx.lineWidth = 1 / k;
       ctx.stroke();
     }
+    const ring = (node: number) => {
+      const [x, y] = at(node);
+      ctx.beginPath();
+      ctx.arc(x, y, (zoomed ? nodeRadius(1) + 6 : 7) / k, 0, Math.PI * 2);
+      ctx.strokeStyle = colors.mark;
+      ctx.lineWidth = 6 / k;
+      ctx.stroke();
+      ctx.strokeStyle = colors.fg;
+      ctx.lineWidth = 1.5 / k;
+      ctx.stroke();
+    };
+    if (documents.length) {
+      // Each document is its own fill, as each dot is below: a square at map zoom, the shared document shape at detail zoom.
+      const shape = zoomed ? new Path2D(shapePath("Document", nodeRadius(1) / k)) : null, half = 1.7 / k;
+      ctx.fillStyle = colors["cat-docs"];
+      for (const node of documents) {
+        const x = map.positions[node * 2], y = map.positions[node * 2 + 1];
+        if (!inView(x, y, 16 / k)) continue;
+        if (!shape) ctx.fillRect(x - half, y - half, 2 * half, 2 * half);
+        else {
+          ctx.translate(x, y);
+          ctx.fill(shape);
+          ctx.translate(-x, -y);
+        }
+      }
+      if (zoomed && selectedNode !== null && documents.includes(selectedNode)) ring(selectedNode);
+    }
     if (zoomed) return;
     // Map zoom: one dot per entity in its kind color, by color. Each dot is its own fill: Chromium draws a lone circle on
     // a fast path, while one path of thousands of circles cost about 35 ms a frame at 7,500 entities.
@@ -280,7 +354,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (!inView(x, y, 8 / k)) continue;
       const token = kindToken(nodeKind(map.nodes[index].label).kind);
       // The band's dots are small and alike, so its pairs and triples read as units.
-      const r = (map.groupOf[index] < 0 ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
+      const r = (map.groupOf[index] < 0 && index < (map.layer?.start ?? Infinity) ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
       if (!dots.has(token)) dots.set(token, []);
       dots.get(token)!.push(x, y, r);
     }
@@ -292,23 +366,38 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
         ctx.fill();
       }
     }
-    if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) {
-      const [x, y] = at(selectedNode);
-      ctx.beginPath();
-      ctx.arc(x, y, 7 / k, 0, Math.PI * 2);
-      ctx.strokeStyle = colors.mark;
-      ctx.lineWidth = 6 / k;
-      ctx.stroke();
-      ctx.strokeStyle = colors.fg;
-      ctx.lineWidth = 1.5 / k;
-      ctx.stroke();
-    }
-  }, [paint, map, data, bridges, related, density, selectedGroup, selectedNode]);
+    if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) ring(selectedNode);
+  }, [paint, map, data, documents, bridges, related, relatedMentions, density, selectedGroup, selectedNode, selectedMention]);
 
+  // Detail zoom draws each entity at a fixed screen size, so a plain entity is one bitmap per look, made once per theme:
+  // thousands of vector shapes with their rims held zoom below 30 redraws a second with the mentions layer on.
+  const sprites = useRef<{ colors: Colors | null; looks: Map<string, HTMLCanvasElement> }>({ colors: null, looks: new Map() });
   const paintNode = useCallback((node: NodeObject<Dot>, ctx: CanvasRenderingContext2D, k: number) => {
     const { x0, y0, x1, y1 } = view.current;
     if (!paint || node.x === undefined || node.y === undefined || node.x < x0 - 30 / k || node.x > x1 + 30 / k || node.y < y0 - 30 / k || node.y > y1 + 30 / k) return;
     const entity = map.nodes[node.at];
+    if (node.at !== selectedNode && node.at !== hovered) {
+      const { a, e, f } = device.current, ratio = devicePixelRatio, r = nodeRadius(entity.documents), ringed = entity.links > 100;
+      const key = `${entity.label}|${r}|${ringed}|${ratio}`;
+      if (sprites.current.colors !== paint.colors) sprites.current = { colors: paint.colors, looks: new Map() };
+      let sprite = sprites.current.looks.get(key);
+      if (!sprite) {
+        const half = Math.ceil(shapeExtent(entity.label, r) + 6);
+        sprite = document.createElement("canvas");
+        sprite.width = sprite.height = Math.ceil(2 * half * ratio);
+        const draw = sprite.getContext("2d")!;
+        draw.scale(ratio, ratio);
+        draw.translate(half, half);
+        paintShape(draw, entity.label, r, paint.colors, { selected: false, faded: false, hovered: false, keyboard: false, ringed });
+        sprites.current.looks.set(key, sprite);
+      }
+      if (sprite) {
+        // Whole device pixels keep the bitmap sharp; the shape moves by under half a pixel.
+        const size = sprite.width;
+        ctx.drawImage(sprite, (Math.round(a * node.x + e - size / 2) - e) / a, (Math.round(a * node.y + f - size / 2) - f) / a, size / a, size / a);
+        return;
+      }
+    }
     ctx.save();
     ctx.translate(node.x, node.y);
     ctx.scale(1 / k, 1 / k);
@@ -457,7 +546,14 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
               const { x, y } = graph.screen2GraphCoords(event.offsetX, event.offsetY);
               // Between groups, the map draws the density's lines and the selection's related lines.
               const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom());
-              if (line) onSelectPair(line.source, line.target);
+              const k = graph.zoom(), reach = (k >= DETAIL_ZOOM ? nodeRadius(1) + 2 : 5) / k;
+              const distance = (node: number) => Math.hypot(map.positions[node * 2] - x, map.positions[node * 2 + 1] - y);
+              // The nearest document within reach, so documents drawn close together do not hide each other.
+              const document = hit ? undefined : documents.filter(node => distance(node) <= reach).sort((a, b) => distance(a) - distance(b))[0];
+              const mention = hit || line || document !== undefined ? null : mentionNear(map, x, y, k);
+              if (document !== undefined) onSelectNode(document);
+              else if (line) onSelectPair(line.source, line.target);
+              else if (mention !== null) onSelectMention(mention);
               else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}
             onZoom={({ k, x, y }) => {

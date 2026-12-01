@@ -21,11 +21,11 @@ FIRST_ID = 950000000
 
 class SummaryRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_selects_the_additive_mode(self):
-        with patch.object(main.graph_store, 'get_node_summary', AsyncMock(return_value={'focus': {}}), create=True) as summary, \
+        with patch.object(main.graph_store, 'get_node_summary', AsyncMock(return_value={'focus': {'id': 'example', 'label': 'Person'}, 'links': [], 'documents': {}}), create=True) as summary, \
              patch.object(main.graph_store, 'get_node', AsyncMock()) as full:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
                 response = await client.get('/graph/node/example?summary=1')
-        self.assertEqual(response.json(), {'focus': {}})
+        self.assertEqual(response.json(), {'focus': {'id': 'example', 'label': 'Person'}, 'links': [], 'documents': {}})
         summary.assert_awaited_once_with('example')
         full.assert_not_awaited()
 
@@ -36,7 +36,9 @@ class SummaryRouteTests(unittest.IsolatedAsyncioTestCase):
                                       'neighbor_labels': ['Organization'],
                                       'neighbor_props': {'uuid': 'other', 'name': 'Example Co'}}]}
         expected = json.dumps(fixture, ensure_ascii=False, separators=(',', ':')).encode()
-        with patch.object(main.graph_store, 'get_node', AsyncMock(return_value=fixture)):
+        # Paperless lists document 42 for this token.
+        with patch.object(main.graph_store, 'get_node', AsyncMock(return_value=fixture)), \
+             patch.object(main.paperless_client, 'visible_document_ids', AsyncMock(return_value={42})):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
                 for suffix in ('', '?summary=0'):
                     response = await client.get('/graph/node/example' + suffix)
@@ -111,7 +113,9 @@ class Neo4jSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.store = GraphStore()
         self.store.driver = AsyncGraphDatabase.driver(TEST_URI, auth=None)
         self.patches = [patch.object(main, 'graph_store', self.store),
-                        patch('app.graph.settings.owner_name', 'Person 0')]
+                        patch('app.graph.settings.owner_name', 'Person 0'),
+                        patch.object(main.paperless_client, 'visible_document_ids',
+                                     AsyncMock(side_effect=lambda ids: set(map(int, ids))))]
         for item in self.patches:
             item.start()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test')

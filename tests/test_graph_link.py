@@ -81,6 +81,10 @@ class Neo4jLinkTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = GraphStore()
         self.store.driver = AsyncGraphDatabase.driver(TEST_URI, auth=None)
+        # Paperless lists every document for this token.
+        listed = patch.object(main.paperless_client, 'visible_document_ids', AsyncMock(side_effect=lambda ids: set(map(int, ids))))
+        listed.start()
+        self.addCleanup(listed.stop)
 
     async def asyncTearDown(self):
         await self.store.close()

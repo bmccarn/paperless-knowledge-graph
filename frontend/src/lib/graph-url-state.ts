@@ -101,9 +101,9 @@ export function graphUrl(state: GraphUrlState, current = new URLSearchParams()):
   return `/graph${query ? `?${query}` : ""}`;
 }
 
-/** A pill exists only in Focus, a group or pair only in Overview; any other selection is kept for the new view to resolve. */
+/** A pill exists only in Focus, a group, pair, document or mention only in Overview; any other selection is kept for the new view to resolve. */
 const viewHolds = (view: GraphView, selection: string) =>
-  selection.startsWith("pill:") ? view === "focus" : selection.startsWith("grp:") || selection.startsWith("pair:") ? view === "overview" : true;
+  selection.startsWith("pill:") ? view === "focus" : ["grp:", "pair:", "doc:", "men:"].some(prefix => selection.startsWith(prefix)) ? view === "overview" : true;
 
 /** Focus, view and Explore's expansions are history steps; selection edits the current step. A new focus clears `x`. */
 export function graphNavigation(current: URLSearchParams, change: Partial<GraphUrlState>) {

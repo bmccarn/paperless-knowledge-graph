@@ -48,7 +48,7 @@ class SubgraphRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ids_are_trimmed_and_deduplicated_after_the_request_cap(self):
         store = AsyncMock()
-        store.get_links_among.return_value = {}
+        store.get_links_among.return_value = {'links': [], 'documents': {}, 'total': 0, 'truncated': False}
         await get(store, ' a, b,a ')
         store.get_links_among.assert_awaited_once_with(['a', 'b'])
         self.assertEqual((await get(None, ','.join(['a'] * 151))).status_code, 400)
@@ -108,6 +108,10 @@ class Neo4jSubgraphTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = GraphStore()
         self.store.driver = AsyncGraphDatabase.driver(TEST_URI, auth=None)
+        # Paperless lists every document for this token.
+        listed = patch.object(main.paperless_client, 'visible_document_ids', AsyncMock(side_effect=lambda ids: set(map(int, ids))))
+        listed.start()
+        self.addCleanup(listed.stop)
 
     async def asyncTearDown(self):
         await self.store.close()

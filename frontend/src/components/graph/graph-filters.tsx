@@ -42,15 +42,15 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
   const types = [...new Set([...DOCUMENT_TYPE_KEYS, ...Object.values(documents).flatMap(doc => doc.doc_type ? [doc.doc_type] : [])])];
   const toggle = (values: string[], key: string) => values.includes(key) ? values.filter(value => value !== key) : [...values, key];
   return <div className="space-y-5">
-    {overview && <p className="copy-14 text-fg-muted">The map does not use document dates, types or confidence.</p>}
+    {overview && <p className="copy-14 text-fg-muted"><span>The map does not use document dates, types or confidence.</span> <span>Families, support and evidence documents filter entity relationships; the owner filter applies to relationships and document mentions.</span></p>}
     {path && <p className="copy-14 text-fg-muted">The path search does not use families, confidence, document counts, dates or types.</p>}
-    <fieldset disabled={path} className={field}><legend>Relationship families</legend>
+    <fieldset disabled={path} className={field}><legend>Relationship families{overview && <span className="font-normal text-fg-muted"> · entity relationships</span>}</legend>
       {FAMILIES.map(([key, name]) => <label key={key} className={row}>
         <input type="checkbox" checked={filters.families.includes(key)} onChange={() => change({ families: toggle(filters.families, key) })} className="size-4 accent-(--accent-solid)" />
         <span>{name}</span><span className={countClass}>{count({ families: [key] })}</span>
       </label>)}
     </fieldset>
-    <fieldset className={field}><legend>Support</legend>
+    <fieldset className={field}><legend>Support{overview && <span className="font-normal text-fg-muted"> · entity relationships</span>}</legend>
       {([['all', 'All'], ['supported', 'Supported only'], ['inferred', 'Inferred only']] as const).map(([key, label]) => <label key={key} className={row}>
         <input type="radio" name="graph-support" checked={filters.support === key} onChange={() => change({ support: key })} className="size-4 accent-(--accent-solid)" />
         <span>{label}</span><span className={countClass}>{count({ support: key })}</span>
@@ -61,7 +61,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
       <input id="graph-confidence" type="range" min="0" max="1" step="0.05" value={filters.minConfidence} onChange={event => change({ minConfidence: Number(event.target.value) })} className="h-11 w-full accent-(--accent-solid) md:h-6" />
       <label className={row}><input type="checkbox" checked={filters.noScore} onChange={event => change({ noScore: event.target.checked })} className="size-4 accent-(--accent-solid)" />Include links with no score<span className={countClass}>{filterLinks(links, documents, { ...filters, noScore: true }, undefined, view).filter(link => link.records.some(record => record.confidence === null)).length}</span></label>
     </fieldset>
-    <fieldset disabled={path} className={field}><legend>Evidence documents per link</legend>
+    <fieldset disabled={path} className={field}><legend>Evidence documents per link{overview && <span className="font-normal text-fg-muted"> · entity relationships</span>}</legend>
       <div className="flex gap-1">{[1, 2, 3, 5, 10].map(value => <Button key={value} variant={filters.minDocs === value ? "default" : "outline"} aria-pressed={filters.minDocs === value}
         onClick={() => change({ minDocs: value })} className="h-11 flex-1 flex-col gap-0 px-1 tabular-nums"><span><span className="sr-only">At least </span>{value}<span className="sr-only"> {value === 1 ? "document" : "documents"}</span></span><span className="label-12">{count({ minDocs: value })}<span className="sr-only"> links</span></span></Button>)}</div>
     </fieldset>
@@ -75,7 +75,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
         onClick={() => { const next = toggle(filters.types ?? types, key); change({ types: next.length === types.length ? null : next }); }}
         className="h-11 gap-2 px-2.5 aria-pressed:border-fg aria-pressed:bg-raised md:h-8"><TypeDot type={key} /><span className="tabular-nums text-fg-muted">{count({ types: [key] })}</span></Button>)}</div>
     </fieldset>
-    <fieldset className="space-y-2 [&>legend]:mb-3 [&>legend]:label-13 [&>legend]:font-semibold"><legend>Owner</legend>
+    <fieldset className="space-y-2 [&>legend]:mb-3 [&>legend]:label-13 [&>legend]:font-semibold"><legend>Owner{overview && <span className="font-normal text-fg-muted"> · relationships and document mentions</span>}</legend>
       <label className={row}><input type="checkbox" checked={ownerHidden(filters, view)} onChange={event => change({ owner: event.target.checked ? "hide" : "show" })} className="size-4 accent-(--accent-solid)" />Hide the owner entity<span className={countClass}>{count({ owner: "hide" })}</span></label>
     </fieldset>
   </div>;

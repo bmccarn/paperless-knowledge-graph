@@ -68,30 +68,27 @@ test("in-app navigation, Back and Forward update the title", { timeout: 60000 },
   await page.goto(`${base}/query`);
   await expectTitle(page, "Ask");
   const nav = page.getByRole("navigation", { name: "Main", exact: true });
-  const visited = ["Ask"];
+  const visited = [[page.url(), "Ask"]];
+  const arrive = async name => { await expectTitle(page, name); visited.push([page.url(), name]); };
+  /** Back or Forward must restore the address and the title seen there. */
+  const traverse = async (move, [url, name]) => { await move(); await expectTitle(page, name); assert.equal(page.url(), url); };
   for (const [label, name] of [["Documents", "Documents"], ["Entities", "Entities"], ["Status", "Status"], ["Hubs", "Hubs"], ["Logs", "Logs"], ["Graph", "Focus · Graph"]]) {
     await nav.getByRole("link", { name: label, exact: true }).click();
-    await expectTitle(page, name);
-    visited.push(name);
+    await arrive(name);
   }
   for (const view of ["Explore", "Timeline", "Table", "Paths"]) {
     await page.getByRole("toolbar", { name: "View" }).getByRole("button", { name: view, exact: true }).click();
-    await expectTitle(page, `${view} · Graph`);
-    visited.push(`${view} · Graph`);
+    await arrive(`${view} · Graph`);
   }
-  for (const [route, name] of [["/gallery", "Component gallery"], ["/visual-missing-page", "Page not found"]]) {
-    await page.evaluate(route => window.next.router.push(route), route);
-    await expectTitle(page, name);
-    visited.push(name);
-  }
-  for (const name of visited.slice(0, -1).reverse()) {
-    await page.goBack();
-    await expectTitle(page, name);
-  }
-  for (const name of visited.slice(1)) {
-    await page.goForward();
-    await expectTitle(page, name);
-  }
+  await page.evaluate(() => window.next.router.push("/gallery"));
+  await arrive("Component gallery");
+  for (const entry of visited.slice(0, -1).reverse()) await traverse(() => page.goBack(), entry);
+  for (const entry of visited.slice(1)) await traverse(() => page.goForward(), entry);
+  // Next loads a missing route as a new document, so it comes last: history before it then belongs to another document.
+  await page.evaluate(() => window.next.router.push("/visual-missing-page"));
+  await arrive("Page not found");
+  await traverse(() => page.goBack(), visited.at(-2));
+  await traverse(() => page.goForward(), visited.at(-1));
 });
 
 test("document titles differ, fall back while pending or failed, and clear on navigation", { timeout: 60000 }, async t => {

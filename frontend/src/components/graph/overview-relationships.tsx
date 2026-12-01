@@ -77,6 +77,9 @@ export function useMatches<P extends MatchPage, T extends { key: string }>(param
   const key = JSON.stringify(params);
   const start = useMemo(() => fresh<P>(key, allPages), [key, allPages]);
   const [stored, setRun] = useState<Run<P> | null>(null);
+  // A new query drops the old run, so returning to a query (a layer shown again) reads its pages afresh.
+  const [query, setQuery] = useState(key);
+  if (query !== key) { setQuery(key); setRun(null); }
   const run = stored?.key === key ? stored : start;
   const { token, after, attempt, error } = run;
   const { load, rows } = source;

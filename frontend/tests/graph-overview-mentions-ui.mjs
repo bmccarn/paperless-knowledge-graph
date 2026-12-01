@@ -207,7 +207,10 @@ try {
   await p.getByRole('button', { name: 'Document mentions', exact: true }).click();
   await p.getByRole('img', { name: /^Map of the archive:/ }).waitFor();
   await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
-  // A pan and a zoom there survive hiding and showing the layer, though the map leaves for the empty state between.
+  // A pan and a zoom there survive hiding and showing the layer, though the map leaves for the empty state between,
+  // hiding clears the selection of an entity only documents place, and showing appends the layer to the query.
+  await p.goto(`${base}/graph?view=overview&layer=mentions&fam=doclinks&sel=${ONLY}`);
+  await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
   await settle();
   await p.getByRole('button', { name: 'Zoom in' }).click();
   await p.getByRole('button', { name: 'Zoom in' }).click();
@@ -221,8 +224,14 @@ try {
   const moved = await camera();
   await toggle.click();
   await p.getByText('Your filters hide every link on the map.', { exact: true }).waitFor();
+  assert.equal(new URL(p.url()).searchParams.get('sel'), null, 'hiding the layer clears the selection');
+  // A mention the archive drops while the layer is hidden does not come back when the layer shows again.
+  const dropped = MENTIONS.splice(MENTIONS.findIndex(item => item.doc_id === 7002), 1);
   await toggle.click();
-  await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();
+  await p.getByRole('status').filter({ hasText: '6 document mentions match the owner filter. All 6 drawn' }).waitFor();
+  MENTIONS.push(...dropped);
+  MENTIONS.sort((x, y) => (x.key < y.key ? -1 : 1));
+  assert.equal(new URL(p.url()).search, '?view=overview&fam=doclinks&layer=mentions');
   await settle();
   const back = await camera();
   assert.ok(Math.abs(back[0] - moved[0]) < 1e-9 && Math.abs(back[1] - moved[1]) <= 0.5 && Math.abs(back[2] - moved[2]) <= 0.5,

@@ -783,7 +783,7 @@ export function OverviewPage() {
             {list
               ? <GroupTable map={map} selected={selectedGroup >= 0 ? selectedGroup : null} onSelectGroup={selectGroup} />
               : <OverviewCanvas map={map} name={text!.name} selectedGroup={selectedGroup >= 0 ? selectedGroup : null} selectedNode={selectedNode >= 0 ? selectedNode : null}
-                  selectedPair={selectedPair} selectedMention={selectedMention >= 0 ? selectedMention : null} onSelectMention={selectMention} cameraKey={`${params.toString()}|${response.version}`} held={held}
+                  selectedPair={selectedPair} selectedMention={selectedMention >= 0 ? selectedMention : null} onSelectMention={selectMention} cameraKey={`${params.toString()}|${response.version}`} held={held} heldKey={`${[...params].filter(([name]) => name !== "sel").map(pair => pair.join("=")).sort().join("&")}|${response.version}`}
                   onSelectGroup={group => (group === null ? navigate({ selection: null }) : selectGroup(group))} onSelectNode={selectNode} onSelectPair={(a, b) => selectPair(map.nodes[a].id, map.nodes[b].id)} onReady={onReady}
                   detail={detail} onDetail={setDetail} density={density} members={matches.complete ? account?.members ?? null : null} />}
             {/* One row that wraps on a narrow canvas; the gaps between the controls still reach the map. */}

@@ -66,15 +66,17 @@ interface Props {
   members: Map<number, number> | null;
   /** Names the saved camera: the query string and the response version. */
   cameraKey: string;
-  /** The page's camera from the last time this canvas left it; a canvas with the same camera key starts there. */
+  /** The page's camera from the last time this canvas left it, under `heldKey`; a canvas with the same `heldKey` starts there. */
   held: { current: SavedCamera | null };
+  /** Names the held camera: the map's query without its selection, in a fixed order, and the response version. */
+  heldKey: string;
 }
 
 /** The zoom buttons, plus a move to one group or entity for the inspector and the list. */
 export interface OverviewCamera extends Camera { showGroup: (group: number) => void; showNode: (node: number) => void; revealNode: (node: number) => void }
 
 /** Overview on the force-graph canvas with fixed positions: no simulation runs and no node can be dragged. */
-export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, held, density, members }: Props) {
+export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair, selectedMention, onSelectGroup, onSelectNode, onSelectPair, onSelectMention, onReady, name, detail, onDetail, cameraKey, held, heldKey, density, members }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
@@ -91,15 +93,16 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
   /** The canvas size in CSS pixels at the last frame, and the camera at the last zoom event. */
   const drawn = useRef({ width: 0, height: 0 });
   const camera = useRef<SavedCamera | null>(null);
-  const key = useRef(cameraKey);
+  const key = useRef(cameraKey), heldAs = useRef(heldKey);
   useEffect(() => {
     key.current = cameraKey;
     if (camera.current) camera.current.key = cameraKey;
   }, [cameraKey]);
+  useEffect(() => { heldAs.current = heldKey; }, [heldKey]);
   // The camera outlives the map for Back and for an empty state that hides the map; it is written when the map goes,
   // since a pan never changes the URL.
   useEffect(() => () => {
-    held.current = camera.current;
+    held.current = camera.current && { ...camera.current, key: heldAs.current };
     try { if (camera.current) sessionStorage.setItem(CAMERA_KEY, JSON.stringify(camera.current)); } catch { /* the fit view is the fallback */ }
   }, [held]);
 
@@ -176,7 +179,10 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       if (!graph) return;
       fitted.current = true;
       let saved: SavedCamera | null = null;
-      try { saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null") : held.current; } catch { saved = null; }
+      try {
+        saved = popped ? JSON.parse(sessionStorage.getItem(CAMERA_KEY) ?? "null")
+          : held.current?.key === heldAs.current ? { ...held.current, key: key.current } : null;
+      } catch { saved = null; }
       popped = false;
       if (saved?.key !== key.current) return fitView(0);
       graph.zoom(saved.k, 0);

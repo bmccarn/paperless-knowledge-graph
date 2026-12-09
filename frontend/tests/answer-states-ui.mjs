@@ -127,11 +127,13 @@ test("An index change during the check is Retry needed with no answer text", asy
   assert.equal(await page.getByText(/Retry after indexing finishes/).count(), 0);
 });
 
-for (const scenario of ["stream-error", "interrupt"]) test(`a ${scenario} is Failed with Retry and no level`, async t => {
+// A stream error shows the text it reported; a dropped stream shows the failure the server saved for the attempt.
+for (const [scenario, reason] of [["stream-error", "Synthetic verifier outage"], ["interrupt", "The query failed. Please try again."]]) test(`a ${scenario} is Failed with Retry and no level`, async t => {
   const { page } = await fixturePage(t);
   const question = `Run ${scenario} synthetic scenario`;
   const answer = await ask(page, question);
-  await expectState(page, answer, { word: "Failed", reason: "The answer failed. Your question was not answered.", name: `failed-${scenario}` });
+  await expectState(page, answer, { word: "Failed", reason, name: `failed-${scenario}` });
+  assert.equal(await page.getByText(/Connection lost|still be processing|Reconnecting/).count(), 0);
   assert.equal((await page.locator("body").innerText()).includes("DO_NOT_KEEP"), false);
   const request = page.waitForRequest("**/api/query/stream");
   await answer.getByRole("button", { name: "Retry", exact: true }).click();

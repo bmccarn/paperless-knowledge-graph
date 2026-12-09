@@ -58,6 +58,8 @@ class TerminalEngine:
             await self.release.wait()
         if self.behavior == "error":
             raise RuntimeError(f"Synthetic generation failure at {GATEWAY}")
+        if self.behavior == "slow":
+            await asyncio.sleep(0.05)
         payload = copy.deepcopy(final_payload())
         if self.behavior == "missing_answer":
             payload.pop("answer")
@@ -115,6 +117,14 @@ class QueryPersistenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message["metadata"], {key: final_payload()[key] for key in METADATA_KEYS})
         self.assertEqual(terminal["answer"], ordinary.json()["answer"])
         self.assertEqual(assistants[0]["metadata"], assistants[1]["metadata"])
+
+    async def test_stream_saves_the_measured_duration_in_milliseconds(self):
+        self.engine.behavior = "slow"
+        response = await self.client.post("/query/stream", json={"question": "Synthetic question", "conversation_id": str(uuid.uuid4())})
+        self.assertEqual(response.status_code, 200, response.text)
+        [assistant] = [m for m in self.saved.messages if m["role"] == "assistant"]
+        self.assertIsInstance(assistant["query_time_ms"], int)
+        self.assertTrue(40 <= assistant["query_time_ms"] < 5000, assistant["query_time_ms"])
 
     async def test_partial_metadata_roundtrips_ordinary_and_stream(self):
         from app.answer_finalization import AnswerFinalizer

@@ -199,7 +199,7 @@ try {
   const phone = await context.newPage();
   await phone.setViewportSize({ width: 390, height: 844 });
   await phone.route('**/api/graph/subgraph?**', route => many(route, 64));
-  await phone.goto(hubUrl);
+  await phone.goto(`${hubUrl}&tab=graph`);
   await phone.getByText('Showing the 30 strongest of 64 links between neighbors.', { exact: true }).waitFor();
   await phone.getByRole('button', { name: 'Links between neighbors', exact: true }).waitFor();
   await phone.close();

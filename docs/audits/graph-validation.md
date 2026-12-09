@@ -42,7 +42,7 @@ The container has no application volume mounts, listens only on loopback, and is
 The six checks cover:
 
 1. A document without a UUID expands with valid endpoints and its recorded source.
-2. Initial loading and expansion return stable, unique relationship IDs.
+2. Repeated expansion returns stable, unique relationship IDs.
 3. A missing APOC procedure falls back to the requested one-hop neighborhood.
 4. The fallback retains an isolated document with zero edges.
 5. Other database errors propagate rather than being hidden by fallback.

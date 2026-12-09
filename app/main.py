@@ -1581,15 +1581,6 @@ async def graph_neighbors(node_uuid: str, depth: int = 2):
     return await readable_graph(await graph_store.get_neighbors(node_uuid, depth=min(depth, 4)))
 
 
-# --- Graph Initial Load ---
-
-@app.get("/graph/initial")
-async def graph_initial(limit: int = 300):
-    """Return an initial set of nodes for graph visualization.
-    Loads Person and Organization nodes with their connections."""
-    return await readable_graph(await graph_store.get_initial_graph(limit=limit))
-
-
 # --- Entity Resolution ---
 
 @app.post("/resolve-entities")

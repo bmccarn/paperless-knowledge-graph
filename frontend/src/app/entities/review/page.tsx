@@ -190,7 +190,6 @@ export default function EntityReviewPage() {
     try {
       const result = await fn();
       setCandidates((prev) => prev.filter((candidate) => pairKey(candidate) !== key));
-      done(result);
       // The backend refuses every graph mutation (409) until the post-merge steward task ends, so stay locked.
       const stewardTaskId = (result as { steward_task_id?: string } | null)?.steward_task_id;
       if (stewardTaskId) {
@@ -202,6 +201,8 @@ export default function EntityReviewPage() {
           setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });
         }
       }
+      // After the wait, so the toast's Undo is usable while its timer runs.
+      done(result);
       void load(false);
       void loadMerges();
     } catch (err) {

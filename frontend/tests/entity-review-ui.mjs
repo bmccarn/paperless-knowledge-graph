@@ -146,21 +146,22 @@ try {
   const runSteward = page.getByRole('button', { name: 'Run steward', exact: true });
   const enabledControls = async () => [
     ...await queue.getByRole('button').evaluateAll(buttons => buttons.filter(button => !button.disabled).map(button => button.textContent)),
-    ...(await toasts.getByRole('button', { name: 'Undo', exact: true }).isEnabled() ? ['toast Undo'] : []),
+    // The merge toast appears only after the steward settles, so its Undo is never usable early.
+    ...(await toasts.getByRole('button', { name: 'Undo', exact: true }).count() ? ['toast Undo'] : []),
     ...(await runSteward.isEnabled() ? ['Run steward'] : []),
   ];
   const candidateLoads = [];
-  page.on('request', request => { if (new URL(request.url()).pathname === '/api/entity-review/candidates') candidateLoads.push(Date.now()); });
+  page.on('request', request => { if (new URL(request.url()).pathname === '/api/entity-review/candidates') candidateLoads.push(request.url()); });
 
   // The task runs for two polls, then completes: every control stays locked until then.
   await withSteward('steward-running');
-  let polls = 0, enabledWhileRunning, loadsAtLastPoll, settledAt;
+  let polls = 0, enabledWhileRunning, loadsAtLastPoll;
+  const loadsBefore = candidateLoads.length;
   await page.route('**/api/task/steward-running', async route => {
     polls += 1;
     if (polls < 3) return route.fulfill({ json: { status: 'running' } });
     enabledWhileRunning = await enabledControls();
     loadsAtLastPoll = candidateLoads.length;
-    settledAt = Date.now();
     return route.fulfill({ json: { status: 'completed', result: { reviewed_count: 1 } } });
   });
   await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
@@ -172,8 +173,9 @@ try {
   assert.deepEqual(enabledWhileRunning, []);
   assert.ok(await mergeButtons.first().isEnabled());
   assert.ok(await runSteward.isEnabled());
-  assert.ok(candidateLoads.length > loadsAtLastPoll, 'candidates reload after the steward settles');
-  assert.ok(candidateLoads.at(-1) >= settledAt);
+  assert.equal(loadsAtLastPoll, loadsBefore, 'no candidate reload while the steward runs');
+  await toasts.getByText('Merged Cedar Laboratory 1 into Cedar Lab 1.', { exact: true }).waitFor();
+  assert.equal(candidateLoads.length, loadsBefore + 1, 'one candidate reload after the steward settles');
   await page.unroute('**/api/task/steward-running');
   await page.unroute('**/api/entity-review/merge');
   record('entity_merge_keeps_actions_locked_until_the_steward_task_completes');

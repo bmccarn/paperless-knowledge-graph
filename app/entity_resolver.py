@@ -1,6 +1,7 @@
 """Conservative identity resolution: proof selects; similarity only suggests."""
 import asyncio
 import logging
+import re
 import uuid
 
 from app.config import settings
@@ -15,6 +16,9 @@ from app.entity_policy import (ENTITY_TYPES, RESOLUTION_POLICY, EXPLICIT_REVIEW_
     has_local_alias_definition, verified_coreference, valid_identity_receipt, digest)
 
 logger = logging.getLogger(__name__)
+
+# The legal forms name_key writes in short, and the one it only strips of punctuation: a key word that may not be in the raw name.
+LEGAL_FORMS = frozenset({"inc", "corp", "ltd", "llc", "llp", "plc"})
 
 
 class AutoMergeBlocked(ValueError):
@@ -308,12 +312,13 @@ class EntityResolver:
             source_folded = display_name(source).casefold()
             for expansion in expansions:
                 incoming["names"] = sorted(set(incoming["names"]) | set(entity_identity({"name": expansion})["names"]))
-            candidates = await graph_store.get_entities_by_type(label)
+            isolated_key = digest(str(source_doc_id) + ":" + digest(source) + ":" + label + ":"
+                                  + name_key(name, label) + ":" + identity_hint + ":" + RESOLUTION_POLICY)
+            candidates = await graph_store.get_entity_candidates(
+                label, self._candidate_tokens(name, label, expansions, identity_proofs, decisions), isolated_key)
             revocations = [row for candidate in candidates for row in alias_revocations(candidate)]
             await embeddings_store.preserve_alias_revocations(revocations)
             decisions += revocations
-            isolated_key = digest(str(source_doc_id) + ":" + digest(source) + ":" + label + ":"
-                                  + name_key(name, label) + ":" + identity_hint + ":" + RESOLUTION_POLICY)
             # This is idempotent source identity, NOT attachment to a canonical
             # real-world identity. It may bypass candidate veto filtering only
             # for an explicitly isolated node with this exact generation key.
@@ -386,8 +391,58 @@ class EntityResolver:
             return await self._ensure_embedding({**props, "uuid": node_uuid})
 
     @staticmethod
+    def _reviewed_pairs(decisions, kind):
+        """The name keys of each active merge that a human reviewed explicitly, for one entity type."""
+        for row in decisions:
+            if (row.get("decision") != "merged" or row.get("provenance") != "human_review"
+                    or row.get("identity_status") != "active" or not row.get("review_id")
+                    or row.get("review_method") != EXPLICIT_REVIEW_METHOD):
+                continue
+            a, b = row.get("left_identity") or {}, row.get("right_identity") or {}
+            if a.get("type") != kind or b.get("type") != kind:
+                continue
+            pair = {name_key(value, kind) for snapshot in (a, b)
+                    for value in [snapshot.get("canonical_name", ""), *(snapshot.get("reviewed_names") or [])]}
+            if "" not in pair:
+                yield pair
+
+    @staticmethod
+    def _candidate_tokens(name, kind, expansions, identity_proofs, decisions):
+        """One word for each name key a matching node can have, or None when a key has no usable word.
+
+        _match_reason accepts a node only when its name key is the incoming key, a source expansion, a name in
+        a source identity proof or a name of a reviewed merge that also holds the incoming key, or when an alias
+        record of the node has the incoming key. name_key only lowers case, drops spaces, periods, commas and a
+        leading title, reorders one comma, and shortens a legal form at the end. So a plain ASCII name whose key
+        equals one of these holds the longest word of that key once spaces, periods and commas are removed.
+        get_entity_candidates returns every node that is not plain ASCII.
+        """
+        key = name_key(name, kind)
+        keys = {key, *(name_key(expansion, kind) for expansion in expansions)}
+        for proof in identity_proofs or []:
+            if isinstance(proof, dict):
+                keys |= {name_key(proof[field], kind) for field in ("left_name", "right_name")
+                         if isinstance(proof.get(field), str)}
+        for pair in EntityResolver._reviewed_pairs(decisions, kind):
+            if key in pair:
+                keys |= pair
+        tokens = set()
+        for item in keys:
+            words = [word for word in re.findall(r"[a-z0-9]+", item) if len(word) >= 3 and word not in LEGAL_FORMS]
+            if not words:
+                return None
+            tokens.add(max(words, key=len))
+        return sorted(tokens)
+
+    @staticmethod
     def _match(name, kind, doc_id, source, candidate, decisions, expansions, local_definition, source_folded,
                identity_proofs=None, name_usage=""):
+        reason, span = EntityResolver._match_reason(name, kind, doc_id, source, candidate, decisions, expansions,
+                                                    local_definition, source_folded, identity_proofs, name_usage)
+        if not reason:
+            return "", None
+        # A veto only removes a match, so it needs checking only for a candidate that has a reason. Checking
+        # it first ran the decision and proof scans once for every node of the label.
         canonical = candidate.get("name") or ""
         key = name_key(name, kind)
         if alias_is_quarantined(candidate, name, kind) or alias_replay_prohibited(candidate, name, kind, decisions):
@@ -398,6 +453,13 @@ class EntityResolver:
                     and {name_key(proof["left_name"], kind), name_key(proof["right_name"], kind)} == {key, name_key(canonical, kind)}
                     and (proof["status"] != "affirmed" or proof["assertion_scope"] != "current_direct" or not proof["explicit"])):
                 return "", None
+        return reason, span
+
+    @staticmethod
+    def _match_reason(name, kind, doc_id, source, candidate, decisions, expansions, local_definition, source_folded,
+                      identity_proofs=None, name_usage=""):
+        canonical = candidate.get("name") or ""
+        key = name_key(name, kind)
         # Source definitions outrank a globally reviewed abbreviation meaning.
         # Multiple local expansions remain ambiguous even if only one exists in
         # the current graph; otherwise first-seen graph state would choose sense.
@@ -419,17 +481,8 @@ class EntityResolver:
             return "", None
         # Newly human-reviewed merge decisions survive orphan cleanup. Only the
         # reviewed canonical names are authoritative, NOT their legacy aliases.
-        for row in decisions:
-            if (row.get("decision") != "merged" or row.get("provenance") != "human_review"
-                    or row.get("identity_status") != "active" or not row.get("review_id")
-                    or row.get("review_method") != EXPLICIT_REVIEW_METHOD):
-                continue
-            a, b = row.get("left_identity") or {}, row.get("right_identity") or {}
-            if a.get("type") != kind or b.get("type") != kind:
-                continue
-            pair = {name_key(value, kind) for snapshot in (a, b)
-                    for value in [snapshot.get("canonical_name", ""), *(snapshot.get("reviewed_names") or [])]}
-            if "" not in pair and key in pair and name_key(canonical, kind) in pair:
+        for pair in EntityResolver._reviewed_pairs(decisions, kind):
+            if key in pair and name_key(canonical, kind) in pair:
                 return "human_review", None
         if any(key == name_key(alias, kind) for alias in trusted_aliases(candidate, kind, doc_id, source)):
             return "verified_alias", None

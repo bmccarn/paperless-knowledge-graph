@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS document_hashes (
 
 ALTER TABLE document_hashes ADD COLUMN IF NOT EXISTS ingestion_fingerprint VARCHAR(64);
 
+CREATE TABLE IF NOT EXISTS document_extraction_failures (
+    document_id INTEGER PRIMARY KEY,
+    fingerprint VARCHAR(64) NOT NULL,
+    attempts INTEGER NOT NULL,
+    last_failed_at TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS document_feedback (
     id SERIAL PRIMARY KEY,
     document_id INTEGER NOT NULL,
@@ -729,7 +736,7 @@ class EmbeddingsStore:
             return {row["document_id"]: row["ingestion_fingerprint"] for row in rows}
 
     async def set_doc_hash(self, doc_id: int, content_hash: str, *, ingestion_fingerprint: str | None = None):
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 """
                 INSERT INTO document_hashes (document_id, content_hash, ingestion_fingerprint, processed_at)
@@ -739,6 +746,33 @@ class EmbeddingsStore:
                 """,
                 doc_id, content_hash, ingestion_fingerprint,
             )
+            # A completed document has no failure state; both commit together.
+            await conn.execute("DELETE FROM document_extraction_failures WHERE document_id = $1", doc_id)
+
+    async def get_extraction_failures(self) -> dict[int, dict]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT document_id, fingerprint, attempts, last_failed_at FROM document_extraction_failures")
+            return {row["document_id"]: dict(row) for row in rows}
+
+    async def record_extraction_failure(self, doc_id: int, fingerprint: str, failed_at):
+        """Count a failure of this fingerprint; a different fingerprint restarts the count."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO document_extraction_failures (document_id, fingerprint, attempts, last_failed_at)
+                VALUES ($1, $2, 1, $3)
+                ON CONFLICT (document_id) DO UPDATE
+                SET attempts = CASE WHEN document_extraction_failures.fingerprint = EXCLUDED.fingerprint
+                                    THEN document_extraction_failures.attempts + 1 ELSE 1 END,
+                    fingerprint = EXCLUDED.fingerprint, last_failed_at = EXCLUDED.last_failed_at
+                """,
+                doc_id, fingerprint, failed_at,
+            )
+
+    async def delete_extraction_failure(self, doc_id: int):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM document_extraction_failures WHERE document_id = $1", doc_id)
 
     async def delete_doc_hash(self, doc_id: int):
         async with self.pool.acquire() as conn:

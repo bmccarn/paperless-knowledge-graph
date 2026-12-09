@@ -38,6 +38,7 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
         await cache_set(self.cache, "short", "value", ttl=1)
         await cache_set(self.cache, "evicted", "value")
         self.assertEqual(await cache_get(self.peer, "short"), "value")
+        self.assertEqual(await cache_get(self.peer, "evicted"), "value")
         await cache_set(self.peer, "evicted", None, ttl=0)
         self.assertIsNone(await cache_get(self.cache, "evicted"))
         await asyncio.sleep(1.2)
@@ -57,6 +58,7 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
 
         flaky = RedisCache(FlakyRedis(), "accuracy-test", default_ttl=60)
         await cache_set(flaky, "answer", "stale")
+        self.assertEqual(await cache_get(self.peer, "answer"), "stale")
         outage[0] = True
         await asyncio.to_thread(flaky.clear)
         self.assertIsNone(await cache_get(flaky, "answer"))
@@ -106,10 +108,14 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
                         patch("app.query.cache_set", lambda *a, **k: pause_after(real_set, *a, **k)):
                     request = asyncio.create_task(engine.query("Recorded premium?" if stage == "cached read"
                                                                else "Another premium?"))
-                    await paused.wait()
-                    await corpus_changed_elsewhere()
-                    resume.set()
-                    result = await request
+                    try:
+                        await asyncio.wait_for(paused.wait(), 5)
+                        await corpus_changed_elsewhere()
+                    finally:
+                        resume.set()
+                    result = await asyncio.wait_for(request, 5)
+                # One synthesis call: the warm-up answer was served from cache, or the new answer was written.
+                self.assertEqual(len(engine.calls), 1)
                 self.assertEqual(result["finalization"]["disposition"], "corpus_changed")
                 self.assertNotIn("321", result["answer"])
 

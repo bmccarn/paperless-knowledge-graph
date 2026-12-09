@@ -25,7 +25,7 @@ VALUE = {"answer": "x" * 2000, "sources": list(range(20))}
 
 
 class CountingRedis:
-    """Counts commands that reach Redis. Each command is one network round trip."""
+    """Counts commands the client sends to Redis. Each command is one network round trip."""
 
     def __init__(self, client):
         self._client = client
@@ -71,6 +71,8 @@ def main() -> int:
     try:
         cache.clear()
         cache.set("warm", VALUE)
+        if cache.get("warm") != VALUE:
+            raise SystemExit("fixture write failed; check the Redis server")
         print(f"redis {raw.info('server')['redis_version']}, {n} iterations per operation")
         measure("PING (floor)", counted, lambda i: counted.ping(), n)
         measure("get hit", counted, lambda i: cache.get("warm"), n)

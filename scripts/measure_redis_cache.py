@@ -29,7 +29,7 @@ class CountingRedis:
 
     def __init__(self, client):
         self._client = client
-        self.commands = 0
+        self.commands = self.errors = 0
 
     def __getattr__(self, name):
         attr = getattr(self._client, name)
@@ -38,7 +38,11 @@ class CountingRedis:
 
         def counted(*args, **kwargs):
             self.commands += 1
-            return attr(*args, **kwargs)
+            try:
+                return attr(*args, **kwargs)
+            except Exception:
+                self.errors += 1  # RedisCache swallows errors, so record them here
+                raise
         return counted
 
 
@@ -49,6 +53,8 @@ def measure(label, redis, operation, iterations):
         started = time.perf_counter()
         operation(index)
         durations.append((time.perf_counter() - started) * 1e6)
+    if redis.errors:
+        raise SystemExit(f"{label}: {redis.errors} Redis command(s) failed; no result")
     durations.sort()
     print(f"{label:<22} round_trips/op={redis.commands / iterations:.2f}  "
           f"mean={statistics.fmean(durations):7.1f}us  p50={durations[len(durations) // 2]:7.1f}us  "

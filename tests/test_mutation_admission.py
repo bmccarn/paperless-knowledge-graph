@@ -184,6 +184,7 @@ class MutationAdmissionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main, "_tasks", {}), patch.object(main, "_schedule_task_cleanup"), \
              patch.object(main.entity_resolver, "hydrate_review_identities", AsyncMock()), \
              patch.object(main.embeddings_store, "delete_doc_hash", AsyncMock()) as clear_hash, \
+             patch.object(main.embeddings_store, "delete_extraction_failure", AsyncMock()), \
              patch.object(main.graph_store, "delete_document_graph", fail_graph), \
              patch("app.pipeline.invalidate_on_sync") as invalidate:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:

@@ -3,7 +3,7 @@ import re
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextvars import ContextVar
 import json as _json
 from app.entity_bindings import DocumentBindings, ResolvedEntity
@@ -21,6 +21,26 @@ logger = logging.getLogger(__name__)
 
 # Confidence threshold - entities below this are logged but not committed
 CONFIDENCE_THRESHOLD = 0.5
+
+# After this many failed extractions of one fingerprint, sync retries it only once per delay.
+EXTRACTION_FAILURE_LIMIT = 3
+EXTRACTION_RETRY_DELAY = timedelta(hours=24)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def deferred_extraction_ids(failures: dict[int, dict], docs: dict[int, dict]) -> set[int]:
+    """IDs of `docs` whose current fingerprint failed enough times to wait out the retry delay."""
+    now = _now()
+    return {
+        doc_id for doc_id, doc in docs.items()
+        if (failure := failures.get(doc_id))
+        and failure["fingerprint"] == PaperlessClient.ingestion_fingerprint(doc)
+        and failure["attempts"] >= EXTRACTION_FAILURE_LIMIT
+        and now < failure["last_failed_at"] + EXTRACTION_RETRY_DELAY
+    }
 
 # Type adjudication belongs to the extractor's source-aware verification pass.
 # Never run a name/title-only alternate-meaning classifier after acceptance.
@@ -47,6 +67,7 @@ async def purge_document_index(doc_id: int) -> None:
     try:
         await asyncio.to_thread(invalidate_on_sync)
         await embeddings_store.delete_doc_hash(doc_id)
+        await embeddings_store.delete_extraction_failure(doc_id)
         await graph_store.delete_document_graph(doc_id)
         await embeddings_store.delete_document_embeddings(doc_id)
     finally:
@@ -145,6 +166,7 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
     logger.info(f"Processing doc {doc_id}: {title}")
 
     binding_token = None
+    extracting = True  # only classification and extraction failures count toward deferral
     try:
         # Step 1: Classify
         classification = await classifier.classify(title, content)
@@ -158,6 +180,9 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
         coverage = extracted.get("extraction_coverage") or {}
         if coverage.get("status") != "complete":
             raise ValueError("Extraction coverage is incomplete; previous index retained")
+        extracting = False
+        # Extraction succeeded; a later write failure must not keep the document deferred.
+        await embeddings_store.delete_extraction_failure(doc_id)
 
         bindings = DocumentBindings(doc_id, extracted, content, entity_resolver)
 
@@ -231,6 +256,8 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
 
     except Exception as e:
         logger.error(f"Failed to process doc {doc_id}: {e}", exc_info=True)
+        if extracting:
+            await embeddings_store.record_extraction_failure(doc_id, fingerprint, _now())
         return {"doc_id": doc_id, "status": "error", "error": str(e)}
     finally:
         if binding_token is not None:
@@ -889,6 +916,11 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
                          if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
     changed_ids = {int(doc["id"]) for doc in changed}
     selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
+    deferred_ids = set()
+    if not force and selected_ids:
+        deferred_ids = deferred_extraction_ids(
+            await embeddings_store.get_extraction_failures(), {i: current[i] for i in selected_ids})
+        selected_ids -= deferred_ids
     docs = [current[doc_id] for doc_id in sorted(selected_ids)]
     force_ids = selected_ids if force else missing_ids
     deleted_ids = (graph_ids | embedding_ids | hash_ids) - set(current)
@@ -941,6 +973,7 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
         "processed": processed,
         "skipped": skipped,
         "held": len(held),
+        "deferred_failures": sorted(deferred_ids),
         "errors": errors,
         "deleted": deleted_count,
         "cancelled": cancelled,

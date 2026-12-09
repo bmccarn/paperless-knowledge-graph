@@ -101,6 +101,7 @@ class MemoryGraph:
         self.sequence = 0
         self.driver = SimpleNamespace(session=lambda: MemorySession(self))
         self.review_store = None
+        self.candidate_requests = []
 
     async def protect_review_anchor(self, node_uuid):
         if node_uuid in self.nodes:
@@ -108,6 +109,11 @@ class MemoryGraph:
 
     async def get_entities_by_type(self, kind):
         return [copy.deepcopy(n) for n in self.nodes.values() if n["entity_type"] == kind]
+
+    async def get_entity_candidates(self, kind, tokens, isolated_key):
+        """The real store may leave nodes out; a fake that returns all of them is a valid answer."""
+        self.candidate_requests.append((kind, tokens))
+        return await self.get_entities_by_type(kind)
 
     async def record_entity_source(self, node_uuid, doc_id, *, identity_hint=""):
         node = self.nodes[node_uuid]

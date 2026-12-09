@@ -337,6 +337,40 @@ class GraphStore:
             result = await session.run(f"MATCH (n:{label}) RETURN properties(n) AS props")
             return [{**dict(row["props"]), "entity_type": label} async for row in result]
 
+    async def get_entity_candidates(self, label: str, tokens: list[str] | None, isolated_key: str) -> list[dict]:
+        """The nodes of one label that can change how a name resolves; all of them when `tokens` is None.
+
+        The caller proves that a node whose key can equal one the name may match holds one of `tokens`
+        (see EntityResolver._candidate_tokens). A node is left out only when it is plain ASCII, holds none
+        of them in its name or alias records, has no revoked alias and is not the isolated node for
+        `isolated_key`. Anything unusual (other characters, other property types) is returned.
+        """
+        if tokens is None:
+            return await self.get_entities_by_type(label)
+        from app.entity_policy import ENTITY_TYPES
+        if label not in ENTITY_TYPES or label == "Document":
+            raise ValueError("Unsupported entity label")
+
+        def squeezed(text):  # lower case without the characters name_key can remove: spaces, periods, commas
+            return f"replace(replace(replace(toLower({text}), ' ', ''), '.', ''), ',', '')"
+        query = f"""
+            MATCH (n:{label})
+            WITH n, CASE WHEN n.name IS :: STRING NOT NULL AND n.name =~ $plain_name
+                         THEN {squeezed('n.name')} END AS name,
+                    CASE WHEN n.alias_records IS NULL THEN []
+                         WHEN n.alias_records IS :: LIST<STRING NOT NULL> THEN n.alias_records END AS records
+            WHERE n.isolated_source_key = $isolated_key
+               OR NOT coalesce(name IS NOT NULL AND NONE(t IN $tokens WHERE name CONTAINS t)
+                               AND records IS NOT NULL
+                               AND NONE(r IN records WHERE NOT r =~ $ascii OR r CONTAINS $backslash
+                                        OR ANY(w IN $revoked WHERE r CONTAINS w)
+                                        OR ANY(t IN $tokens WHERE {squeezed('r')} CONTAINS t)), false)
+            RETURN properties(n) AS props"""
+        async with self.driver.session() as session:
+            result = await session.run(query, tokens=tokens, isolated_key=isolated_key, plain_name=r"[A-Za-z0-9 .,'&()/-]*",
+                                       ascii=r"[\x00-\x7F]*", backslash="\\", revoked=["revoked", "quarantined", "untrusted"])
+            return [{**dict(row["props"]), "entity_type": label} async for row in result]
+
     async def record_entity_source(self, node_uuid: str, doc_id: int, *, identity_hint: str = ""):
         async with self.driver.session() as session:
             result = await session.run("""

@@ -47,6 +47,9 @@ class Graph:
     async def get_entities_by_type(self, kind):
         return copy.deepcopy([node for node in self.nodes.values() if node["entity_type"] == kind])
 
+    async def get_entity_candidates(self, kind, tokens, isolated_key):
+        return await self.get_entities_by_type(kind)
+
     async def get_node(self, uuid):
         return {"properties": copy.deepcopy(self.nodes[uuid]), "labels": [self.nodes[uuid]["entity_type"]]} if uuid in self.nodes else None
 

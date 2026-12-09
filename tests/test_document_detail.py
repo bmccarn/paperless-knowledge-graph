@@ -32,6 +32,11 @@ class DocumentDetailTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
                 return await client.get("/document/9/detail")
 
+    @staticmethod
+    def app_log_messages():
+        # The httpx client logs its own request lines into the same buffer.
+        return [entry["message"] for entry in main._log_buffer if entry["logger"] == main.logger.name]
+
     async def test_a_missing_document_is_404_without_upstream_text(self):
         response = await self.get(paperless=paperless_error(404))
         self.assertEqual((response.status_code, response.json()), (404, {"detail": "Document not found."}))
@@ -43,6 +48,17 @@ class DocumentDetailTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((response.status_code, response.json()), (500, {"detail": "The document could not be loaded. Please try again."}), failure)
         store_failure = await self.get(graph=RuntimeError("upstream secret text"))
         self.assertEqual((store_failure.status_code, store_failure.json()), (500, {"detail": "The document could not be loaded. Please try again."}))
+
+    async def test_the_logs_page_buffer_gets_a_fixed_message_without_upstream_text(self):
+        main._log_buffer.clear()
+        await self.get(paperless=paperless_error(500))
+        await self.get(graph=RuntimeError("upstream secret text"))
+        self.assertEqual(self.app_log_messages(), ["Document 9 detail failed"] * 2)
+
+    async def test_a_missing_document_writes_no_log_entry(self):
+        main._log_buffer.clear()
+        await self.get(paperless=paperless_error(404))
+        self.assertEqual(self.app_log_messages(), [])
 
     async def test_an_existing_document_keeps_its_detail_payload(self):
         response = await self.get()

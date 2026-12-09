@@ -14,7 +14,7 @@ from app.classifier import classifier
 from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
 from app.graph import graph_store, _sanitize_rel_type
-from app.embeddings import embeddings_store, chunk_text
+from app.embeddings import embeddings_store, chunk_text, entity_embedding_text
 from app.record_names import record_description, record_display_name
 from app.cache import invalidate_on_sync
 
@@ -30,6 +30,17 @@ EXTRACTION_RETRY_DELAY = timedelta(hours=24)
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _modified_after(doc: dict, checkpoint: datetime | None) -> bool:
+    """Whether Paperless changed `doc` after `checkpoint`; a missing or unreadable time counts as changed."""
+    if checkpoint is None:
+        return True
+    try:
+        modified = datetime.fromisoformat(doc["modified"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    return modified.astimezone(timezone.utc) > checkpoint.astimezone(timezone.utc)
 
 
 def deferred_extraction_ids(failures: dict[int, dict], docs: dict[int, dict]) -> set[int]:
@@ -204,12 +215,9 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
         doc_summary = await _generate_document_summary(doc_id, title, doc_type, content, extracted)
         if doc_summary:
             prepared_chunks.append((9999, doc_summary, None, "generated"))
-        prepared_vectors = []
-        for index, text, source_content, source_kind in prepared_chunks:
-            embedding = await embeddings_store.generate_embedding(text)
-            if not embedding:
-                raise ValueError(f"Document embedding was not generated for chunk {index}")
-            prepared_vectors.append((index, text, embedding, source_content, source_kind))
+        embedded = await embeddings_store.generate_embeddings([text for _, text, _, _ in prepared_chunks])
+        prepared_vectors = [(index, text, embedding, source_content, source_kind)
+                            for (index, text, source_content, source_kind), embedding in zip(prepared_chunks, embedded, strict=True)]
 
         mutation_started = True
         # The completion marker commits last. A write failure is retryable even
@@ -489,17 +497,21 @@ Summary:"""
 
 
 async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings):
-    """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node."""
-    seen = set()
+    """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node.
+
+    Resolved entities and this document's record nodes share the batched requests. Every vector is
+    generated before the first row is stored, so a failed request writes nothing and the document
+    is not marked complete.
+    """
+    rows = {}  # uuid -> (name, entity type, stored text), one row per node
     for resolved in bindings.resolved.values():
-        if str(resolved) in seen:
-            continue
-        seen.add(str(resolved))
-        content = f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}"
-        await embeddings_store.store_entity_embedding(str(resolved), resolved.name,
-            entity_type=resolved.entity_type, content=content)
+        rows.setdefault(str(resolved), (resolved.name, resolved.entity_type,
+                                        f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}"))
     for uuid, name, label, description in bindings.records:
-        await embeddings_store.store_entity_embedding(uuid, name, label, description)
+        rows.setdefault(uuid, (name, label, description))
+    vectors = await embeddings_store.generate_embeddings([entity_embedding_text(*row) for row in rows.values()])
+    for (uuid, (name, kind, content)), vector in zip(rows.items(), vectors, strict=True):
+        await embeddings_store.store_entity_embedding(uuid, name, entity_type=kind, content=content, embedding=vector)
 
 
 async def _process_implied_relationships(doc_id: int, extracted: dict, *, bindings: DocumentBindings | None = None):
@@ -912,10 +924,8 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     last_sync = await embeddings_store.get_last_sync()
     try:
         skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True, cancel_event=cancel_event)
-        changed = [] if force else await paperless_client.get_all_documents(
-            modified_after=last_sync, cancel_event=cancel_event)
-        # This reconciliation was already required for deletion detection. Use the
-        # same complete snapshot to discover interrupted replacements across stores.
+        # One complete snapshot serves deletion detection, interrupted replacements across stores
+        # and the documents modified since the checkpoint.
         all_docs = await paperless_client.get_all_documents(cancel_event=cancel_event)
     except ListingCancelled:
         # Cancel ended the listing, so nothing is selected: the usual cancelled result follows.
@@ -931,7 +941,7 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
         fingerprints = await embeddings_store.get_ingestion_fingerprints()
         changed_index_ids = {doc_id for doc_id, doc in current.items()
                              if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
-        changed_ids = {int(doc["id"]) for doc in changed}
+        changed_ids = {doc_id for doc_id, doc in current.items() if _modified_after(doc, last_sync)}
         selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
         deferred_ids = set()
         if not force and selected_ids:

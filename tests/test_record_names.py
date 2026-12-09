@@ -98,11 +98,13 @@ class IdentityIsUntouchedTests(unittest.IsolatedAsyncioTestCase):
                 return f"node-{len(created)}"
 
         resolve, embed = AsyncMock(), AsyncMock()
+        batch = AsyncMock(side_effect=lambda texts: [[float(i)] for i in range(len(texts))])
         bindings = DocumentBindings(1, {}, "", None)
         token = pipeline._document_bindings.set(bindings)
         try:
             with patch.object(pipeline, "graph_store", Graph()), patch.object(pipeline, "_create_relationship", AsyncMock()), \
                     patch.object(pipeline.entity_resolver, "resolve", resolve), \
+                    patch.object(pipeline.embeddings_store, "generate_embeddings", batch), \
                     patch.object(pipeline.embeddings_store, "store_entity_embedding", embed):
                 fields = {"policy_number": "KT-9030", "coverage_type": "auto", "provider": "", "premium": ""}
                 for _ in range(2):  # two records with one display name
@@ -115,8 +117,9 @@ class IdentityIsUntouchedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([props.get("display_name") for _, props in created], ["Policy KT-9030 · Auto"] * 2 + [None])
         self.assertTrue(all("name" not in props for _, props in created))
         self.assertEqual([call.args[0] for call in embed.await_args_list], ["node-1", "node-2"])  # a nameless Contract has no vector
-        self.assertEqual(embed.await_args_list[0].args[1:3], ("Policy KT-9030 · Auto", "InsurancePolicy"))
-        self.assertIn("policy number: KT-9030", embed.await_args_list[0].args[3])
+        first = embed.await_args_list[0]
+        self.assertEqual((first.args[1], first.kwargs["entity_type"], first.kwargs["embedding"]), ("Policy KT-9030 · Auto", "InsurancePolicy", [0.0]))
+        self.assertIn("policy number: KT-9030", first.kwargs["content"])
         resolve.assert_not_awaited()  # no name-based identity lookup happens for a record
 
 if __name__ == "__main__":

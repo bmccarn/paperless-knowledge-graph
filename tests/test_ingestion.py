@@ -132,6 +132,12 @@ class EmbeddingsFixture:
         self.generated.append(text)
         return [] if self.fail_generate else [0.1, 0.2, 0.3]
 
+    async def generate_embeddings(self, texts):
+        self.generated.extend(texts)
+        if self.fail_generate:
+            raise RuntimeError('embedding request failed')
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
     async def store_document_embedding(self, doc_id, content, chunk_index=0, **kwargs):
         if self.during_store:
             self.during_store()
@@ -298,11 +304,97 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         real._client = httpx.AsyncClient(transport=httpx.MockTransport(listing))
         self.paperless.get_all_documents = real.get_all_documents
         result = await pipeline.sync_documents()
-        self.assertEqual(len(calls), 3)  # the 503, its retry, and the second full listing
+        self.assertEqual(len(calls), 2)  # the 503 and its retry: one listing
         self.assertEqual(len(self.extractor.seen), 3)
         self.assertEqual((result['status'], result['errors'], result['deferred_failures']), ('completed', 0, [1]))
         self.assertTrue(result['checkpoint_advanced'])
         self.assertGreater(self.embeddings.last_sync, previous)
+
+    def serve_listing(self, handler=None):
+        """Serve self.paperless.documents through the real client; return the recorded listing requests."""
+        listings = []
+
+        def listing(request):
+            if handler and (reply := handler(request)):
+                return reply
+            listings.append(dict(request.url.params))
+            return httpx.Response(200, json={'results': list(self.paperless.documents.values()), 'next': None})
+
+        real = PaperlessClient()
+        real.RETRY_BACKOFF_SECONDS = 0
+        real._client = httpx.AsyncClient(transport=httpx.MockTransport(listing))
+        self.paperless.get_all_documents = real.get_all_documents
+        return listings
+
+    async def test_one_full_listing_selects_the_changed_documents(self):
+        self.embeddings.last_sync = datetime(2026, 8, 1, tzinfo=timezone.utc)
+        old, new = '2026-02-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00'
+        self.paperless.documents = {
+            1: document(1, modified=old),                       # unchanged
+            2: document(2, content='New text $9.', modified=new),  # modified
+            3: document(3, modified=old),                       # unchanged, but a skip tag holds it now
+            4: document(4, modified=new),                       # modified, index record already current
+        }
+        self.paperless.documents[3]['tags'] = [99]
+        for doc_id in (1, 3, 4):
+            self.existing(doc_id)
+            self.embeddings.fingerprints[doc_id] = PaperlessClient.ingestion_fingerprint(self.paperless.documents[doc_id])
+        self.existing(2)
+        self.embeddings.fingerprints[2] = 'stale'
+        self.graph.documents[5] = {'paperless_id': 5, 'title': 'Deleted in Paperless'}  # deleted
+        self.embeddings.hashes[5] = 'old'
+        listings = self.serve_listing()
+        result = await pipeline.sync_documents()
+        self.assertEqual(listings, [{'ordering': '-modified', 'page': '1', 'page_size': '50'}])
+        by_doc = {r['doc_id']: r['status'] for r in result['results']}
+        self.assertEqual(by_doc, {2: 'processed', 4: 'skipped', 3: 'processed', 5: 'processed'})
+        self.assertEqual((result['total'], result['held'], result['deleted']), (4, 1, 2))
+        self.assertEqual(set(self.graph.documents), {1, 2, 4})
+        self.assertNotIn(1, [r['doc_id'] for r in result['results']])
+        self.assertTrue(result['checkpoint_advanced'])
+
+    def test_modified_time_comparison_across_formats_and_gaps(self):
+        checkpoint = datetime(2026, 8, 1, tzinfo=timezone.utc)
+        for modified, expected in [('2026-08-01T00:00:00Z', False), ('2026-08-01T00:00:01Z', True),
+                                   ('2026-08-01T02:00:00+02:00', False), ('2026-08-01T01:59:59-02:00', True),
+                                   ('not a time', True), (None, True)]:
+            self.assertIs(pipeline._modified_after({'modified': modified}, checkpoint), expected, modified)
+        self.assertTrue(pipeline._modified_after({}, checkpoint))
+        self.assertTrue(pipeline._modified_after({'modified': '2020-01-01T00:00:00Z'}, None))
+
+    async def test_a_failed_listing_page_keeps_the_checkpoint(self):
+        previous = self.embeddings.last_sync
+        self.paperless.documents[2] = document(2)
+
+        def pages(request):
+            if request.url.params['page'] == '1':
+                return httpx.Response(200, json={'results': [self.paperless.documents[2]], 'next': 'page2'})
+            return httpx.Response(500)
+
+        self.serve_listing(pages)
+        with self.assertRaises(httpx.HTTPStatusError):
+            await pipeline.sync_documents()
+        self.assertEqual(self.embeddings.last_sync, previous)
+        self.assertEqual(self.graph.documents, {})
+
+    async def test_an_edit_during_the_listing_is_selected_by_the_next_sync(self):
+        await pipeline.sync_documents()
+        started = []
+
+        def edit_after_listing(request):
+            if not started:
+                started.append(1)
+                body = {'results': [copy.deepcopy(self.paperless.documents[1])], 'next': None}
+                # Only the modified time changes, so the fingerprint cannot select the document.
+                self.paperless.documents[1]['modified'] = datetime.now(timezone.utc).isoformat()
+                return httpx.Response(200, json=body)
+
+        self.serve_listing(edit_after_listing)
+        edited = await pipeline.sync_documents()
+        self.assertEqual(edited['total'], 0)
+        self.assertEqual(self.embeddings.last_sync.isoformat(), edited['scan_started_at'])
+        self.assertEqual((await pipeline.sync_documents())['total'], 1)
+        self.assertEqual((await pipeline.sync_documents())['total'], 0)
 
     async def test_a_cancelled_listing_defers_nothing_and_keeps_the_failure_records(self):
         now = self.clock()
@@ -737,8 +829,6 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
                 self.existing(missing_id)
 
                 async def page(modified_after=None, page=1, page_size=50, cancel_event=None):
-                    if modified_after is not None:
-                        return {'results': [], 'next': None}
                     if page == 1:
                         ids = [6, 5]
                         first_page = [copy.deepcopy(self.paperless.documents[i]) for i in ids]

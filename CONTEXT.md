@@ -8,7 +8,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Eligible document**: A Paperless document whose tags do not match the configured skip tags, which default to `needs-review`.
 
-**Sync**: Incremental ingestion of eligible documents, reconciling the full eligible snapshot with completion records and a versioned ingestion fingerprint. The fingerprint covers OCR, source metadata and the primary extraction model; the separate OCR content hash remains the feedback-review identity.
+**Sync**: Incremental ingestion of eligible documents, reconciling the full eligible snapshot (one Paperless listing that also selects the documents modified since the checkpoint) with completion records and a versioned ingestion fingerprint. The fingerprint covers OCR, source metadata and the primary extraction model; the separate OCR content hash remains the feedback-review identity.
 
 **Paperless read**: One GET to Paperless, whether for sync, Ask source reads or the document visibility lookup. All reads share one HTTP client, closed at shutdown, and make at most three requests: a read retries a connection error (not a timeout) or a 429, 502, 503 or 504 reply with a 0.5 s then 1 s wait, and returns any other status, such as 404, at once. The Cancel button ends a sync listing's retry wait at once and starts no further page request, even when the request in flight fails: the sync returns its usual cancelled result.
 
@@ -26,7 +26,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Entity steward**: A conservative reviewer that records merge, split, or ignore suggestions. Suggestions are distinct from the mutations performed by entity resolution or an explicit merge. Its automatic merge pass is in shadow mode by default: it records `suggest_auto_merge`, with the key that matched, for each exact-duplicate pair that passes the gate and merges nothing. Only the setting `on` lets it merge such a pair, as `auto_merged`, and each merge can be undone from the merge journal. Its agent review can block an automatic merge but never authorize one.
 
-**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures.
+**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures. Ingestion embeds a document's chunks, and its entities, in batched provider requests; an invalid reply fails the document before its completion marker. Resolver-time entity vectors are still requested one by one.
 
 **Hybrid retrieval**: Combining vector, keyword, and graph evidence for a question, with additional planning and expansion depending on query mode.
 

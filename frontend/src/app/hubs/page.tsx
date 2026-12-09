@@ -167,6 +167,7 @@ export default function HubsPage() {
             ) : docs.length ? docs.map((doc) => {
               const p = doc.properties || {};
               const docId = p.paperless_id as number;
+              const paperlessUrl = docId ? getPaperlessDocUrl(docId, paperlessBaseUrl) : null;
               const content = <>
                     <FileText className="mt-1 size-4 shrink-0 text-fg-muted" aria-hidden="true" />
                     <div className="min-w-0 space-y-1">
@@ -180,8 +181,8 @@ export default function HubsPage() {
               return (
                 <div key={String(docId || p.uuid)} className="flex items-center gap-2 border-b last:border-0">
                   {docId ? <Link href={`/documents/${docId}`} className="flex min-w-0 flex-1 items-start gap-3 rounded-md px-1 py-3 hover:bg-raised">{content}</Link> : <div className="flex min-w-0 flex-1 items-start gap-3 px-1 py-3">{content}</div>}
-                  {docId && <Button asChild variant="ghost" size="sm">
-                    <a href={getPaperlessDocUrl(docId, paperlessBaseUrl)} target="_blank" rel="noopener noreferrer" aria-label={`Open ${(p.title as string) || `Document #${docId}`} in Paperless`}>
+                  {paperlessUrl && <Button asChild variant="ghost" size="sm">
+                    <a href={paperlessUrl} target="_blank" rel="noopener noreferrer" aria-label={`Open ${(p.title as string) || `Document #${docId}`} in Paperless`}>
                       <ExternalLink aria-hidden="true" /><span>Paperless</span>
                     </a>
                   </Button>}

@@ -356,7 +356,7 @@ class EmbeddingsStore:
                     input=text if strict else text[:24000],
                 )
                 return resp.data[0].embedding
-            return await _call() if strict else await retry_with_backoff(_call, operation='generate_embedding')
+            return await retry_with_backoff(_call, operation='generate_embedding')
         except Exception as e:
             if strict:
                 raise SearchUnavailable() from None

@@ -17,8 +17,6 @@ configure_test_environment()
 
 from app.config import settings
 
-CHAT_BODY = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}}]}
-
 
 @asynccontextmanager
 async def endpoint(status=None):
@@ -82,7 +80,7 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 await store.close()
         self.assertEqual(len(requests), 4)
 
-    async def test_strict_embedding_makes_one_attempt(self):
+    async def test_strict_embedding_makes_four_attempts_then_reports_search_unavailable(self):
         from app.embeddings import EmbeddingsStore, SearchUnavailable
 
         async with endpoint(503) as requests:
@@ -92,7 +90,7 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                     await store.generate_embedding("Synthetic text", strict=True)
             finally:
                 await store.close()
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), 4)
 
     async def test_classifier_keeps_its_fallback_after_four_attempts(self):
         from app.classifier import DocumentClassifier

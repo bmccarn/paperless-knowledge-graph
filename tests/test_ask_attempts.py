@@ -182,6 +182,17 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant["finalization"], final_payload()["finalization"])
         self.assertEqual(assistant["evidence"], final_payload()["evidence"])
 
+    async def test_reopened_streamed_answers_carry_their_duration_and_older_ones_none(self):
+        self.engine.release.set()
+        old = await self.conversation()
+        await conversations.add_message(old, "assistant", "Saved before durations were stored")
+        for body in (self.body(await self.conversation(), uuid.uuid4()), self.body(await self.conversation())):
+            await self.client.post("/query/stream", json=body)
+            [answer] = [m for m in await self.messages(body["conversation_id"]) if m["role"] == "assistant"]
+            self.assertIsInstance(answer["query_time_ms"], int)
+            self.assertGreaterEqual(answer["query_time_ms"], 0)
+        self.assertIsNone((await self.messages(old))[0]["query_time_ms"])
+
     async def test_second_client_reads_status_after_stream_client_disconnects(self):
         conv_id, submission = await self.conversation(), uuid.uuid4()
         request_body = json.dumps(self.body(conv_id, submission)).encode()

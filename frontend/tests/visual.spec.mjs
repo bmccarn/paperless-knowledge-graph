@@ -8,6 +8,9 @@ const require = createRequire(import.meta.url);
 const exceptions = JSON.parse(await readFile(new URL("./accessibility-exceptions.json", import.meta.url)));
 const mode = visualMode();
 const fixedTime = new Date("2026-09-04T12:00:00Z");
+// Below 768 px an entity opens on its Links tab and draws a canvas only in the Graph tab (tab=graph; desktop ignores it).
+const phoneSize = page => page.viewportSize().width < 768;
+const linksTab = page => page.getByRole("tab", { name: /^Links/, selected: true });
 const mainStates = [
   { name: "ask", route: "/query", ready: page => page.getByPlaceholder("Ask a question...") },
   // The empty Recent answers line appears only after the status and all three columns have loaded.
@@ -16,15 +19,15 @@ const mainStates = [
   { name: "document", route: "/documents/101", ready: page => page.getByRole("heading", { name: "January premium statement", exact: true }) },
   { name: "entities", route: "/entities/review", ready: page => page.getByText("Cedar Lab 1", { exact: true }) },
   // The Graph tab opens the owner's graph at once.
-  { name: "graph", route: "/graph", ready: page => page.getByText("13 links between neighbors.", { exact: true }) },
+  { name: "graph", route: "/graph", ready: page => phoneSize(page) ? linksTab(page) : page.getByText("13 links between neighbors.", { exact: true }) },
   { name: "hubs", route: "/hubs", ready: page => page.getByText("303 matching indexed documents", { exact: true }) },
   { name: "logs", route: "/debug", ready: page => page.getByText("Connected", { exact: true }) },
   { name: "not-found", route: "/visual-missing-page", ready: page => page.getByRole("heading", { name: "Page not found", exact: true }) },
   // The links between neighbors come from a second request: wait for its caption, so the curves are in every capture.
-  { name: "graph-neighborhood", route: "/graph?focus=nb-rowan", ready: page => page.getByText("13 links between neighbors.", { exact: true }) },
+  { name: "graph-neighborhood", route: "/graph?focus=nb-rowan&tab=graph", ready: page => page.getByText("13 links between neighbors.", { exact: true }) },
 ];
-mainStates.push({ name: "graph-table", route: "/graph?focus=nb-rowan&view=table", ready: page => page.getByRole("table", { name: "Links of Rowan Vale" }) });
-mainStates.push({ name: "graph-filters", route: "/graph?focus=nb-rowan&support=supported&minconf=0.70&from=2026-01", ready: page => page.getByText("10 links between neighbors.", { exact: true }) });
+mainStates.push({ name: "graph-table", route: "/graph?focus=nb-rowan&view=table", ready: page => phoneSize(page) ? linksTab(page) : page.getByRole("table", { name: "Links of Rowan Vale" }) });
+mainStates.push({ name: "graph-filters", route: "/graph?focus=nb-rowan&tab=graph&support=supported&minconf=0.70&from=2026-01", ready: page => page.getByText("10 links between neighbors.", { exact: true }) });
 const pathRoute = "/graph?focus=nb-money-0&view=path&a=nb-money-0&b=nb-places-1";
 // The best quotes arrive per link after the paths; path 1 has three links.
 mainStates.push({ name: "graph-path", route: pathRoute, ready: page => page.getByRole("list", { name: "Steps of the path" }).locator("blockquote").nth(2) });
@@ -312,19 +315,27 @@ const extraStates = [
     await page.getByRole("button", { name: "Expand inspector", exact: true }).click();
     await page.getByRole("button", { name: "Collapse inspector", exact: true }).waitFor();
   } },
-  // The legend opened on desktop (a strip above the evidence shelf), and its sheet on phone.
+  // The legend opened on desktop (a strip above the evidence shelf); on phone it is a section of the Filters sheet.
   { ...mainStates[9], name: "graph-neighborhood-legend", state: "legend", prepare: async page => {
-    await page.getByRole("button", { name: "Legend", exact: true }).click();
-    if (page.viewportSize().width < 768) await page.getByRole("dialog", { name: "Legend" }).waitFor();
+    if (!phoneSize(page)) return page.getByRole("button", { name: "Legend", exact: true }).click();
+    await page.getByRole("button", { name: /^Filters/ }).filter({ visible: true }).click();
+    await page.getByRole("dialog", { name: "Filters", exact: true }).getByRole("heading", { name: "Legend", exact: true }).scrollIntoViewIfNeeded();
   } },
+  // The phone entity page: Links by family, and the documents in Evidence. The Graph tab is graph-neighborhood.
+  { name: "graph-phone-links", route: "/graph?focus=nb-rowan", state: "links-tab", phoneOnly: true,
+    ready: page => page.getByRole("list", { name: "Parties and roles links" }) },
+  { name: "graph-phone-evidence", route: "/graph?focus=nb-rowan&tab=evidence", state: "evidence-tab", phoneOnly: true,
+    ready: page => page.getByRole("link", { name: /^Synthetic archive 000/ }).first() },
   // A chip in focus marks the link its document supports.
-  { name: "graph-neighborhood-evidence", route: "/graph?focus=nb-desk", state: "evidence-marked",
+  { name: "graph-neighborhood-evidence", route: "/graph?focus=nb-desk&tab=graph", state: "evidence-marked",
     ready: page => page.getByText("No links between these neighbors.", { exact: true }), prepare: async page => {
       await graphReady(page);
+      // The phone Graph tab has no shelf: its documents are the Evidence tab.
+      if (phoneSize(page)) return;
       await page.getByRole("region", { name: /^Evidence/ }).getByRole("link").first().focus();
     } },
   // The mixed link selected from the inspector: "Stated in 1, inferred in 1" and its documents.
-  { name: "graph-neighborhood-link", route: "/graph?focus=nb-renewal", state: "selected-link",
+  { name: "graph-neighborhood-link", route: "/graph?focus=nb-renewal&tab=graph", state: "selected-link",
     ready: page => page.getByText("Renewal notice 2026: 1 links in 1 families.", { exact: false }), prepare: async page => {
       await graphReady(page);
       // On a phone the inspector opens with a selection: select the focus first.
@@ -339,13 +350,13 @@ const extraStates = [
       await page.getByRole("region", { name: "Inspector: link" }).locator("blockquote").first().waitFor();
     } },
   // A link between two neighbors opens the same evidence.
-  { name: "graph-neighborhood-cross-link", route: "/graph?focus=nb-rowan&sel=nb-coverage-0~ISSUED_BY~nb-money-0", state: "selected-cross-link",
+  { name: "graph-neighborhood-cross-link", route: "/graph?focus=nb-rowan&tab=graph&sel=nb-coverage-0~ISSUED_BY~nb-money-0", state: "selected-cross-link",
     ready: page => page.getByRole("region", { name: "Inspector: link" }).locator("blockquote").first() },
   { name: "graph-table-evidence", route: "/graph?focus=nb-rowan&view=table&sel=nb-rowan~EMPLOYED_BY~nb-parties-0", state: "selected-link",
     ready: page => page.getByRole("region", { name: "Inspector: link" }).locator("blockquote").first() },
   { name: "graph-table-empty", route: "/graph?focus=nb-leaf&view=table", state: "empty",
-    ready: page => page.getByText("No direct links extracted. Open Focus to see this entity's documents.", { exact: true }) },
-  { name: "graph-view-sheet", route: "/graph?focus=nb-rowan", state: "view-sheet", phoneOnly: true,
+    ready: page => page.getByText(phoneSize(page) ? "No direct links extracted. This entity appears in 2 documents." : "No direct links extracted. Open Focus to see this entity's documents.", { exact: true }) },
+  { name: "graph-view-sheet", route: "/graph?focus=nb-rowan&tab=graph", state: "view-sheet", phoneOnly: true,
     ready: page => page.getByRole("button", { name: "View: Focus" }), prepare: async page => {
       await page.getByRole("button", { name: "View: Focus" }).click();
       await page.getByRole("dialog", { name: "View", exact: true }).waitFor();
@@ -393,7 +404,7 @@ for (const state of [gallery, ...mainStates, ...extraStates]) test(`${state.name
   await page.addStyleTag({ content: "*, *::before, *::after { animation: none !important; transition: none !important; backdrop-filter: none !important; scroll-behavior: auto !important; caret-color: transparent !important; }" });
   await state.prepare?.(page);
   if (state.state !== "tooltip") await page.mouse.move(0, 0);
-  const graph = state.name === "graph" || state.name.startsWith("graph-neighborhood") || state.name.startsWith("graph-filters") || state.name.startsWith("graph-explore")
+  const graph = (state.name === "graph" && !phoneSize(page)) || state.name.startsWith("graph-neighborhood") || state.name.startsWith("graph-filters") || state.name.startsWith("graph-explore")
     || (state.name.startsWith("graph-overview") && !info.project.name.startsWith("phone"));
   if (graph) await page.locator("canvas").first().waitFor({ state: "visible" });
   await page.evaluate(() => document.fonts.ready);

@@ -242,6 +242,44 @@ class RelationshipIntegrityTests(unittest.IsolatedAsyncioTestCase):
             row = await (await session.run("MATCH (n {uuid:'relationship-test-unrelated'}) RETURN count(n) AS count")).single()
             self.assertEqual(row["count"], 1)
 
+    async def exists(self, uuid):
+        async with self.store.driver.session() as session:
+            row = await (await session.run("MATCH (n {uuid:$uuid}) RETURN count(n) AS count", uuid=uuid)).single()
+            return row["count"] == 1
+
+    async def link(self, doc_id):
+        await self.store.create_relationship("relationship-test-a", "Person", "relationship-test-b", "Organization", "WORKS_FOR",
+            {"source_doc": doc_id, "confidence": 0.9, "inferred": False,
+             "evidence_spans": [{"quote": f"Source {doc_id} confirms employment", "start": 0}]})
+
+    async def test_purge_keeps_entity_another_document_just_resolved(self):
+        a, b = "relationship-test-a", "relationship-test-b"
+        await self.link(990102)
+        for uuid in (a, b):
+            await self.store.record_entity_source(uuid, 990101)
+        await self.store.delete_document_graph(990102)
+        self.assertTrue(await self.exists(a) and await self.exists(b))
+        await self.link(990101)
+        self.assertEqual((await self.edge())["source_doc_ids"], [990101])
+        await self.store.delete_document_graph(990101)
+        self.assertFalse(await self.exists(a) or await self.exists(b))
+        self.assertTrue(await self.exists("relationship-test-unrelated"))
+
+    async def test_purge_removes_entity_whose_edge_was_never_written(self):
+        await self.store.record_entity_source("relationship-test-a", 990101)
+        await self.store.delete_document_graph(990101)
+        self.assertFalse(await self.exists("relationship-test-a"))
+        self.assertTrue(await self.exists("relationship-test-b") and await self.exists("relationship-test-unrelated"))
+
+    async def test_purge_keeps_review_anchor_and_unrelated_orphan(self):
+        await self.store.record_entity_source("relationship-test-a", 990101)
+        await self.store.protect_review_anchor("relationship-test-a")
+        await self.store.record_entity_source("relationship-test-b", 990101)
+        await self.store.delete_document_graph(990101)
+        self.assertTrue(await self.exists("relationship-test-a"))
+        self.assertFalse(await self.exists("relationship-test-b"))
+        self.assertTrue(await self.exists("relationship-test-unrelated"))
+
 
 if __name__ == "__main__":
     unittest.main()

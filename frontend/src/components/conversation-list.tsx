@@ -7,8 +7,8 @@ import { Input } from "@/components/ui/input";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 
 interface Conversation { id: string; title: string }
-export function ConversationList({ conversations, activeId, onNew, onOpen, onRename, onDelete }: {
-  conversations: Conversation[]; activeId: string | null; onNew: () => void;
+export function ConversationList({ conversations, unavailable, onRetry, activeId, onNew, onOpen, onRename, onDelete }: {
+  conversations: Conversation[]; unavailable: boolean; onRetry: () => void; activeId: string | null; onNew: () => void;
   onOpen: (conversation: Conversation) => void; onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
@@ -46,7 +46,9 @@ export function ConversationList({ conversations, activeId, onNew, onOpen, onRen
             onClick={event => { deleteTrigger.current = event.currentTarget; setError(""); setDeleting(conversation); }}><Trash2 /></Button>
         </li>)}
       </ul>
-      {!conversations.length && <div className="space-y-3 px-4 py-6 text-center text-sm text-fg-muted"><p>No conversations yet.</p><Button variant="outline" onClick={onNew}>Ask a question</Button></div>}
+      {unavailable && <div role="alert" className="space-y-3 px-4 py-6 text-center text-sm"><p className="text-error">Conversations unavailable</p>
+        <Button variant="outline" aria-label="Retry loading conversations" onClick={onRetry}>Retry</Button></div>}
+      {!unavailable && !conversations.length && <div className="space-y-3 px-4 py-6 text-center text-sm text-fg-muted"><p>No conversations yet.</p><Button variant="outline" onClick={onNew}>Ask a question</Button></div>}
     </div>
     <AlertDialog open={!!deleting} onOpenChange={open => { if (!open && !pending) { setDeleting(null); setError(""); } }}>
       <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); ([deleteTrigger.current, newButton.current].find(element => element?.isConnected) ?? document.getElementById("question"))?.focus(); }}>

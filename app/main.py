@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
@@ -80,6 +81,10 @@ _entity_steward_task: asyncio.Task | None = None
 _startup_ready: bool = False
 _freshness_cache: dict | None = None
 _freshness_cache_at: float = 0.0
+_freshness_generation: int = 0  # bumped by every graph change, so an older scan is not stored
+_freshness_scan: asyncio.Task | None = None
+_freshness_scan_started: float = 0.0
+_freshness_scan_generation: int = 0
 FRESHNESS_CACHE_TTL_SECONDS = int(os.getenv("FRESHNESS_CACHE_TTL_SECONDS", "60"))
 FRESHNESS_SAMPLE_LIMIT = int(os.getenv("FRESHNESS_SAMPLE_LIMIT", "50"))
 
@@ -104,9 +109,10 @@ def _schedule_task_cleanup(task_id: str, delay: int = 300):
 
 
 def _clear_freshness_cache():
-    global _freshness_cache, _freshness_cache_at
+    global _freshness_cache, _freshness_cache_at, _freshness_generation
     _freshness_cache = None
     _freshness_cache_at = 0.0
+    _freshness_generation += 1
 
 
 def _make_progress_callback(task_id: str):
@@ -200,18 +206,58 @@ def _freshness_repair_targets(drift: dict) -> tuple[list[int], list[int]]:
     return sorted(reindex), sorted(delete)
 
 
-async def _freshness_snapshot(force: bool = False) -> dict:
+def _aged_snapshot(snapshot: dict, scanned_at: float) -> dict:
+    age = time.monotonic() - scanned_at
+    return {**snapshot, "age_seconds": round(age, 1), "refresh_due": age >= FRESHNESS_CACHE_TTL_SECONDS}
+
+
+async def _freshness_snapshot(force: bool = False, *, any_age: bool = False) -> dict:
+    """Return the freshness snapshot, scanning Paperless only when none is usable.
+
+    A snapshot is usable for FRESHNESS_CACHE_TTL_SECONDS, or for any age with `any_age`, which
+    /status passes so that polling never lists Paperless after the first snapshot. A graph change
+    or `force` makes the next read scan. Callers share one scan, but a forced read never accepts a
+    scan that began before it asked: that scan may predate the change the caller wants to see.
+    """
+    global _freshness_scan, _freshness_scan_started, _freshness_scan_generation
+
+    requested = time.monotonic()
+    while True:
+        if (
+            not force
+            and _freshness_cache is not None
+            and (any_age or requested - _freshness_cache_at < FRESHNESS_CACHE_TTL_SECONDS)
+        ):
+            return _aged_snapshot(_freshness_cache, _freshness_cache_at)
+        scan = _freshness_scan
+        if scan is None or scan.done():
+            _freshness_scan_started = time.monotonic()
+            _freshness_scan_generation = _freshness_generation
+            scan = _freshness_scan = asyncio.create_task(_scan_freshness())
+            scan.add_done_callback(_end_freshness_scan)
+        elif _freshness_scan_generation != _freshness_generation or (force and _freshness_scan_started < requested):
+            await asyncio.wait([scan])
+            continue
+        # The scan outlives a caller that disconnects, so the callers that remain still get it.
+        snapshot, scanned_at = await asyncio.shield(scan)
+        return _aged_snapshot(snapshot, scanned_at)
+
+
+def _end_freshness_scan(scan: asyncio.Task):
+    global _freshness_scan
+    if _freshness_scan is scan:
+        _freshness_scan = None
+    if not scan.cancelled():
+        scan.exception()  # retrieved here so a scan whose callers all left logs no warning
+
+
+async def _scan_freshness() -> tuple[dict, float]:
     """Compare Paperless source state with the indexed knowledge graph."""
     global _freshness_cache, _freshness_cache_at
 
+    generation = _freshness_generation
     now = time.monotonic()
-    if (
-        not force
-        and _freshness_cache is not None
-        and now - _freshness_cache_at < FRESHNESS_CACHE_TTL_SECONDS
-    ):
-        return _freshness_cache
-
+    checked_at = datetime.now(timezone.utc).isoformat()  # the scan's start, like `now`, which ages the snapshot
     skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True)
     paperless_docs_list = await paperless_client.get_all_documents(page_size=100)
     indexable_docs_list, held_docs_list = paperless_client.partition_indexable_documents(
@@ -263,6 +309,7 @@ async def _freshness_snapshot(force: bool = False) -> dict:
 
     snapshot = {
         "stale": stale,
+        "checked_at": checked_at,
         "paperless_documents": paperless_docs,
         "paperless_total_documents": len(paperless_docs_list),
         "skip_tag_documents": len(held_ids),
@@ -297,9 +344,10 @@ async def _freshness_snapshot(force: bool = False) -> dict:
         "last_failed_extraction": _last_failed_extraction,
     }
 
-    _freshness_cache = snapshot
-    _freshness_cache_at = now
-    return snapshot
+    if generation == _freshness_generation:
+        _freshness_cache = snapshot
+        _freshness_cache_at = now
+    return snapshot, now
 
 
 @asynccontextmanager
@@ -631,7 +679,7 @@ async def status():
             "active_tasks": {tid: {"status": t["status"], "type": t.get("type", "unknown")} for tid, t in _tasks.items()},
             "entity_steward": {"running": entity_steward.running},
             "cache": cache_stats,
-            "freshness": await _freshness_snapshot(),
+            "freshness": await _freshness_snapshot(any_age=True),
         }
     except Exception as e:
         return {"status": "degraded", "error": str(e)}
@@ -856,8 +904,12 @@ async def document_detail(doc_id: int):
             "processing": processing,
             "feedback": feedback,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Document not found.") from exc
+        # No exception text or traceback: the Logs page shows this buffer to readers.
+        logger.warning("Document %s detail failed", doc_id)
+        raise HTTPException(status_code=500, detail="The document could not be loaded. Please try again.") from exc
 
 
 @app.post("/document/{doc_id}/feedback")
@@ -1174,8 +1226,6 @@ async def query_stream(req: QueryRequest):
         """Background task: runs query to completion, saves result regardless of client."""
         try:
             paperless_base = settings.effective_paperless_external_url
-            full_answer_chunks = []
-            final_answer = None
             final_sources = None
             final_entities = None
             final_confidence = None
@@ -1188,16 +1238,11 @@ async def query_stream(req: QueryRequest):
                         await conversations.set_attempt_step(attempt_id, event.get("message", ""))
                     except Exception:  # Progress is best-effort; it must not discard the answer.
                         logger.exception("Could not record the Ask attempt step")
-                if event.get("type") == "answer_chunk":
-                    full_answer_chunks.append(event.get("content", ""))
-                if event.get("type") == "answer_replace":
-                    final_answer = event.get("content", "")
                 if event.get("type") == "complete" and event.get("sources"):
                     for source in event["sources"]:
                         if source.get("document_id"):
                             source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
                 if event.get("type") == "complete":
-                    final_answer = event.get("answer") or final_answer
                     final_sources = event.get("sources")
                     final_entities = event.get("entities_found")
                     final_confidence = event.get("confidence")

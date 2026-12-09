@@ -544,3 +544,67 @@ test("a slow earlier conversation list cannot hide a conversation created by Sen
   assert.equal(await items.count(), 1, "The slow first list must not replace the newer one");
   assert.equal(await composer.inputValue(), "Question saved before rejection");
 });
+
+test("a failed conversation or model listing says so, retries on its own and keeps drafts and the server default", async t => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const requests = { conversations: 0, models: 0 };
+  let failConversations = true, failModels = true, emptyConversations = false, payload;
+  await page.route("**/api/conversations?*", route => {
+    requests.conversations++;
+    if (failConversations) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: emptyConversations ? [] : [{ id: "listed", title: "Listed conversation", message_count: 0 }] });
+  });
+  await page.route("**/api/models", route => {
+    requests.models++;
+    if (failModels) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: { models: [{ id: "a", name: "Model A" }, { id: "b", name: "Model B" }], default: "a" } });
+  });
+  // The send below saves nothing in the shared synthetic backend.
+  await page.route("**/api/conversations", route => route.request().method() === "POST" ? route.fulfill({ json: { id: "sent" } }) : route.fallback());
+  await page.route("**/api/query/stream", route => { payload = route.request().postDataJSON(); return route.fulfill({ status: 503, json: {} }); });
+  await page.goto(`${base}/query`);
+  const unavailable = page.getByText("Conversations unavailable", { exact: true }).filter({ visible: true });
+  const modelsUnavailable = page.getByText("Models unavailable", { exact: true }).filter({ visible: true });
+  await unavailable.waitFor();
+  await modelsUnavailable.waitFor();
+  if (artifacts) await page.screenshot({ path: `${artifacts}/list-errors.png` });
+  assert.equal(await page.getByText("No conversations yet.", { exact: true }).count(), 0, "An outage must not look like an empty history");
+  const composer = page.getByRole("textbox", { name: "Ask a question", exact: true });
+  await composer.fill("Draft kept through the outage");
+
+  // Retry of the conversations alone asks for conversations only.
+  const before = { ...requests };
+  failConversations = false;
+  await page.getByRole("button", { name: "Retry loading conversations", exact: true }).click();
+  await page.getByRole("button", { name: "Listed conversation", exact: true }).waitFor();
+  assert.equal(await unavailable.count(), 0);
+  assert.equal(requests.models, before.models, "Retrying conversations must not reload models");
+  await modelsUnavailable.waitFor();
+
+  // A send with no model list uses the server default: the request names no model.
+  const streamed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/query/stream");
+  await page.getByRole("button", { name: "Send question", exact: true }).click();
+  await streamed;
+  assert.equal(payload.question, "Draft kept through the outage");
+  assert.equal(payload.model, undefined, "Without models the request omits the model, so the server chooses");
+  failModels = false;
+  const beforeModels = { ...requests };
+  await page.getByRole("button", { name: "Retry loading models", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "Model", exact: true });
+  await page.waitForFunction(() => document.querySelector('[aria-label="Model"]')?.textContent?.includes("Model A"));
+  assert.equal(await modelsUnavailable.count(), 0);
+  assert.equal(requests.conversations, beforeModels.conversations, "Retrying models must not reload conversations");
+  await picker.click();
+  await page.getByRole("option", { name: "Model B", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+
+  // A successful empty list keeps the normal empty state.
+  await page.route("**/api/conversations?*", route => route.fulfill({ json: [] }));
+  const listed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations");
+  await page.reload();
+  await listed;
+  await page.getByText("No conversations yet.", { exact: true }).filter({ visible: true }).waitFor();
+  assert.equal(await unavailable.count(), 0);
+});

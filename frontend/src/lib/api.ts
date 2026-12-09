@@ -42,7 +42,7 @@ const statusListeners = new Set<(healthy: boolean) => void>();
 /** Callers join the request in flight, so the Status page and the sidebar share one, and its results arrive in order. */
 export function getStatus(): Promise<StatusResponse> {
   if (!statusRequest) {
-    // An uncached status reads all of Paperless and can outlast a 10-second poll; 30 seconds only frees a hung request.
+    // The first status after a start or a graph change reads all of Paperless and can outlast a 10-second poll; 30 seconds only frees a hung request.
     const request: Promise<StatusResponse> = apiFetch("/status", { signal: AbortSignal.timeout(30000) });
     statusRequest = request;
     request.then((s) => s?.status === "healthy", () => false).then((healthy) => {
@@ -57,6 +57,19 @@ export function getStatus(): Promise<StatusResponse> {
 export function onStatusHealth(listener: (healthy: boolean) => void) {
   statusListeners.add(listener);
   return () => { statusListeners.delete(listener); };
+}
+
+/** Compare Paperless with the index now, instead of reading the stored comparison. Can take as long as listing the archive. */
+export function refreshFreshness() {
+  return apiFetch("/freshness?force=true");
+}
+
+/** Call `poll` every `ms` while the tab is visible, and once more when the tab returns. Returns the cleanup. */
+export function pollWhileVisible(poll: () => void, ms: number) {
+  const tick = () => { if (!document.hidden) poll(); };
+  const interval = setInterval(tick, ms);
+  document.addEventListener("visibilitychange", tick);
+  return () => { clearInterval(interval); document.removeEventListener("visibilitychange", tick); };
 }
 
 export async function postSync() {
@@ -101,17 +114,23 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000) {
+/** With `retrySignal`, retry failed status reads until the deadline or until the reader leaves. */
+export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retrySignal?: AbortSignal) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const task = await getTask(taskId);
-    if (task.status === "completed") return task;
-    if (task.status === "failed" || task.status === "cancelled") {
+  while (Date.now() - started < timeoutMs && !retrySignal?.aborted) {
+    let task;
+    try {
+      task = await getTask(taskId);
+    } catch (err) {
+      if (!retrySignal) throw err;
+    }
+    if (task?.status === "completed") return task;
+    if (task?.status === "failed" || task?.status === "cancelled") {
       throw new Error(task.error || `Task ${task.status}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
-  throw new Error("Timed out waiting for task to finish");
+  throw new Error(retrySignal?.aborted ? "Stopped waiting for the task" : "Timed out waiting for task to finish");
 }
 
 /** A rejected tracked submission: the server's 409 `detail` (see README, tracked Ask attempts). */

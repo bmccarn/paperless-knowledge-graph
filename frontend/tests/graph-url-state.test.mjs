@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { graphUrl, parseGraphState, linkKey, parseLinkKey, graphNavigation, GRAPH_VIEWS, listedViews, shownView, drawnView, viewForKey, keyedView, rovingIndex } from "../.test-build/graph-url-state.js";
+import { graphUrl, parseGraphState, linkKey, parseLinkKey, graphNavigation, GRAPH_VIEWS, listedViews, shownView, drawnView, viewForKey, keyedView, rovingIndex, phoneTab, phoneTabChange, phoneViewChange } from "../.test-build/graph-url-state.js";
 
 test("focus, every view and selection round-trip without losing later graph parameters", () => {
-  const filters = new URLSearchParams("fam=parties,money&support=inferred&minconf=0.70&noscore=1&mindocs=2&from=2024-01&to=2026-11&dtype=insurance&owner=hide&a=a&b=b&maxlen=4&tab=evidence&q=Harbor+%26+Sons");
+  const filters = new URLSearchParams("fam=parties,money&support=inferred&minconf=0.70&noscore=1&mindocs=2&from=2024-01&to=2026-11&dtype=insurance&owner=hide&a=a&b=b&maxlen=4&q=Harbor+%26+Sons");
   for (const view of ["focus", "explore", "timeline", "table", "path", "overview"]) {
-    for (const [selection, cross] of [[null, true], ["entity-a", false], [linkKey("entity-a", "PAID_TO", "entity-b"), true]]) {
-      const state = { focus: "entity-a", view, selection, cross, expanded: view === "explore" ? ["entity-b", "entity-c"] : [] };
+    for (const [selection, cross, tab] of [[null, true, null], ["entity-a", false, "links"], [linkKey("entity-a", "PAID_TO", "entity-b"), true, "evidence"], [null, true, "graph"]]) {
+      const state = { focus: "entity-a", view, selection, cross, tab, expanded: view === "explore" ? ["entity-b", "entity-c"] : [] };
       const url = new URL(graphUrl(state, filters), "https://example.test");
       assert.deepEqual(parseGraphState(url.searchParams), state);
       for (const [key, value] of filters) assert.equal(url.searchParams.get(key), value);
@@ -19,14 +19,14 @@ test("link keys match summary keys and preserve direction", () => {
   assert.equal(key, "doc-123~PREPARED_BY~entity-b");
   assert.deepEqual(parseLinkKey(key), { source: "doc-123", type: "PREPARED_BY", target: "entity-b" });
   assert.notEqual(key, linkKey("entity-b", "PREPARED_BY", "doc-123"));
-  assert.equal(new URL(graphUrl({ focus: "entity-b", view: "focus", selection: key, cross: true, expanded: [] }), "https://example.test").searchParams.get("sel"), key);
+  assert.equal(new URL(graphUrl({ focus: "entity-b", view: "focus", selection: key, cross: true, tab: null, expanded: [] }), "https://example.test").searchParams.get("sel"), key);
   for (const bad of ["element-id", "a~TYPE", "a~~b", "a~TYPE~b~c"]) assert.equal(parseLinkKey(bad), null);
 });
 
 test("invalid view defaults to Focus, older neighborhood links open Focus, and absent state stays empty", () => {
-  assert.deepEqual(parseGraphState(new URLSearchParams("view=unknown&focus=&sel=")), { focus: null, view: "focus", selection: null, cross: true, expanded: [] });
-  assert.deepEqual(parseGraphState(new URLSearchParams("focus=a&view=neighborhood")), { focus: "a", view: "focus", selection: null, cross: true, expanded: [] });
-  assert.equal(graphUrl({ focus: "a", view: "focus", selection: null, cross: true, expanded: [] }, new URLSearchParams("view=neighborhood")), "/graph?focus=a");
+  assert.deepEqual(parseGraphState(new URLSearchParams("view=unknown&focus=&sel=")), { focus: null, view: "focus", selection: null, cross: true, tab: null, expanded: [] });
+  assert.deepEqual(parseGraphState(new URLSearchParams("focus=a&view=neighborhood")), { focus: "a", view: "focus", selection: null, cross: true, tab: null, expanded: [] });
+  assert.equal(graphUrl({ focus: "a", view: "focus", selection: null, cross: true, tab: null, expanded: [] }, new URLSearchParams("view=neighborhood")), "/graph?focus=a");
   assert.equal(graphUrl(parseGraphState(new URLSearchParams())), "/graph");
 });
 
@@ -34,7 +34,7 @@ test("focus and view push; selection replaces; focus clears old selection", () =
   const current = new URLSearchParams("focus=a&view=table&sel=a~PAID_TO~b&fam=money&q=Harbor");
   const next = graphNavigation(current, { focus: "b" });
   assert.equal(next.method, "push");
-  assert.deepEqual(parseGraphState(new URL(next.href, "https://example.test").searchParams), { focus: "b", view: "table", selection: null, cross: true, expanded: [] });
+  assert.deepEqual(parseGraphState(new URL(next.href, "https://example.test").searchParams), { focus: "b", view: "table", selection: null, cross: true, tab: null, expanded: [] });
   assert.equal(graphNavigation(current, { view: "path" }).method, "push");
   assert.equal(graphNavigation(current, { selection: "b" }).method, "replace");
   assert.equal(graphNavigation(current, { selection: null }).method, "replace");
@@ -179,4 +179,33 @@ test("an Explore expansion or collapse is a history step; a selection keeps x an
   assert.equal(graphNavigation(current, { expanded: [] }).href, "/graph?focus=a&view=explore&sel=c");
   const many = Array.from({ length: 25 }, (_, index) => `e${index}`).join(",");
   assert.equal(parseGraphState(new URLSearchParams(`focus=a&x=${many}`)).expanded.length, 20, "x holds at most 20 ids");
+});
+
+test("tab= keeps its value in the URL, ignores unknown values and replaces the history entry", () => {
+  assert.equal(parseGraphState(new URLSearchParams("focus=a&tab=evidence")).tab, "evidence");
+  assert.equal(parseGraphState(new URLSearchParams("focus=a&tab=map")).tab, null);
+  assert.equal(parseGraphState(new URLSearchParams("focus=a")).tab, null);
+  const change = graphNavigation(new URLSearchParams("focus=a&fam=money"), { tab: "links" });
+  assert.equal(change.method, "replace");
+  assert.equal(change.href, "/graph?focus=a&fam=money&tab=links");
+  assert.equal(graphNavigation(new URLSearchParams("focus=a&tab=graph"), { tab: null }).href, "/graph?focus=a");
+  assert.equal(new URL(graphNavigation(new URLSearchParams("focus=a&tab=graph"), { focus: "b" }).href, "https://example.test").searchParams.get("tab"), "graph", "moving the focus inside the Graph tab keeps the tab");
+});
+
+test("on phone Focus opens on Links, Table is Links, and Explore and Timeline belong to the Graph tab", () => {
+  assert.equal(phoneTab({ view: "focus", tab: null }), "links");
+  for (const tab of ["links", "evidence", "graph"]) assert.equal(phoneTab({ view: "focus", tab }), tab);
+  assert.equal(phoneTab({ view: "table", tab: "graph" }), "links");
+  for (const view of ["explore", "timeline"]) assert.equal(phoneTab({ view, tab: "links" }), "graph");
+});
+
+test("a phone tab or view choice sets view and tab together and clears the selection", () => {
+  assert.deepEqual(phoneTabChange({ view: "explore" }, "graph"), { tab: "graph", view: "explore", selection: null });
+  assert.deepEqual(phoneTabChange({ view: "timeline" }, "links"), { tab: "links", view: "focus", selection: null });
+  assert.deepEqual(phoneTabChange({ view: "table" }, "graph"), { tab: "graph", view: "focus", selection: null });
+  assert.deepEqual(phoneViewChange("table"), { view: "focus", tab: "links", selection: null });
+  assert.deepEqual(phoneViewChange("focus"), { view: "focus", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("explore"), { view: "explore", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("timeline"), { view: "timeline", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("path"), { view: "path", selection: null });
 });

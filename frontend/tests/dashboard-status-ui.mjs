@@ -290,6 +290,25 @@ test("a failed cancellation does not mark a healthy status as unavailable", asyn
   assert.equal(await page.getByText("Showing the last successful status", { exact: false }).count(), 0);
 });
 
+test("a failed task says why: its message, else the error count it reported (#279)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  healthy.active_tasks = { "failed-reindex": { status: "running", type: "reindex" } };
+  await page.route("**/api/status", route => route.fulfill({ json: healthy }));
+  const failed = { status: "failed", total_docs: 10, processed: 7, skipped: 0, errors: 0, result: { errors: 3 } };
+  let task = failed;
+  await page.route("**/api/task/failed-reindex", route => route.fulfill({ json: task }));
+  await page.goto(base);
+  await page.getByRole("alert").getByText("Task failed with 3 errors", { exact: true }).waitFor();
+  // Post-processing errors are in the final count only, so the progress count (2) is not the whole story.
+  task = { ...failed, errors: 2 };
+  await page.reload();
+  await page.getByRole("alert").getByText("Task failed with 3 errors", { exact: true }).waitFor();
+  // An explicit error takes precedence over the count.
+  task = { ...failed, error: "Synthetic reindex failure" };
+  await page.reload();
+  await page.getByRole("alert").getByText("Synthetic reindex failure", { exact: true }).waitFor();
+});
+
 test("on a phone, Sync new documents is inside the first screen even with the stale alert (#88)", async t => {
   const { page, healthy } = await fixturePage(t, { width: 390, height: 844 });
   await page.route("**/api/status", route => route.fulfill({ json: { ...healthy, freshness } }));

@@ -98,8 +98,8 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
 
                 async def pause_after(real, cache, key, *args, **kwargs):
                     value = await real(cache, key, *args, **kwargs)
-                    if stage == "cached read" and real is real_get and value is not None or \
-                            stage == "cache write" and real is real_set:
+                    if (stage == "cached read" and real is real_get and value is not None) or \
+                            (stage == "cache write" and real is real_set):
                         paused.set()
                         await resume.wait()
                     return value

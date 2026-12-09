@@ -2,19 +2,16 @@
 """Count Redis round trips and elapsed time for RedisCache reads and writes.
 
 Run against a disposable local Redis only:
-  python3 scripts/measure_redis_cache.py --redis-url redis://127.0.0.1:6379/15
+  python3 -m scripts.measure_redis_cache --redis-url redis://127.0.0.1:6379/15
 """
 
 from __future__ import annotations
 
 import argparse
 import statistics
-import sys
 import time
-from pathlib import Path
 from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests.runtime import configure_test_environment  # noqa: E402
 
 configure_test_environment()

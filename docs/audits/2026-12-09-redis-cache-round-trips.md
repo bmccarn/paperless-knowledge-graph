@@ -4,14 +4,14 @@ Issue [#64](https://github.com/bmccarn/paperless-knowledge-graph/issues/64). Mea
 
 ## Result
 
-No code change. `RedisCache` spends two Redis round trips on each `get` and `set`: one to read the namespace key, one for the value. The extra read costs about 70 µs on loopback. A single-round-trip alternative saved up to about 90 µs in the probe below, and lost in one of three runs. The answer path takes seconds, so the saving does not justify a second code path.
+No code change. `RedisCache` spends two Redis round trips on each `get` and `set`: one to read the namespace key, one for the value. The extra read costs about 70 µs on loopback. A single-round-trip alternative gained between −38 µs and +92 µs per read in the one-off probe below. The answer path takes seconds, so the saving does not justify a second code path.
 
 ## Method
 
-`scripts/measure_redis_cache.py` runs each operation 2,000 times against a disposable local Redis 7.4 (`redis:7-alpine`, loopback only, redis-py 8.1.0). A wrapper counts the commands the client sends. Each command is one round trip, because the cache uses no pipelines. The server's own `INFO commandstats` agreed with the wrapper on a 100-iteration run (701 `GET`, 101 `SETEX`, 101 `INCRBY`, 100 `PING`).
+`scripts/measure_redis_cache.py` runs each operation 2,000 times against a disposable local Redis 7.4 (`redis:7-alpine`, loopback only, redis-py 8.1.0). A wrapper counts the commands the client sends. Each command is one round trip, because the cache uses no pipelines. The server's own `INFO commandstats` agreed with the wrapper on a 100-iteration run (703 `GET`, 101 `SETEX`, 101 `INCRBY`, 101 `DEL`, 100 `PING`; the `DEL` count is 100 evictions and one cleanup).
 
 ```
-python3 scripts/measure_redis_cache.py --redis-url redis://127.0.0.1:6379/15
+python3 -m scripts.measure_redis_cache --redis-url redis://127.0.0.1:6379/15
 ```
 
 ## Baseline
@@ -32,7 +32,7 @@ The delivery check calls `CorpusGeneration.get` once. It already costs one round
 
 ## Alternative that was measured and not kept
 
-A Lua script can read the namespace and the value in one `EVALSHA`. On the same Redis, three runs of 3,000 reads each gave these means:
+A Lua script can read the namespace and the value in one `EVALSHA`. A throwaway probe, not committed, ran it on the same Redis. Three runs of 3,000 reads each gave these means:
 
 | Run | Two round trips | One round trip (Lua) |
 | --- | --- | --- |
@@ -40,13 +40,13 @@ A Lua script can read the namespace and the value in one `EVALSHA`. On the same 
 | 2 | 203 µs | 111 µs |
 | 3 | 150 µs | 188 µs |
 
-The gain is 0 to 90 µs per operation and reversed in one run. The change would also add script registration, `NOSCRIPT` recovery after a Redis restart or `SCRIPT FLUSH`, and a rule that moves into script text. The namespace key and the value key would no longer be separate commands, which Redis Cluster does not allow without hash tags. Caching the namespace in the process would save more, but another process could clear the cache and this process would keep serving the old entry. That breaks the freshness rule below, so it is not an option.
+The gain is inside the run-to-run noise, and the justification for no change rests on the committed round-trip counts above. The change would also add script registration, `NOSCRIPT` recovery after a Redis restart or `SCRIPT FLUSH`, and a rule that moves into script text. The namespace key and the value key would no longer be separate commands, which Redis Cluster does not allow without hash tags. Caching the namespace in the process would save more, but another process could clear the cache and this process would keep serving the old entry. That breaks the freshness rule below, so it is not an option.
 
 ## Cost per query
 
-Every cache operation pays one extra round trip. At the loopback figure, a request with N cache operations pays about N × 70 µs. On a longer link the cost grows in proportion to the round-trip time. The count N depends on the mode: `app/query.py` calls `cache_get` and `cache_set` for the query, vector and graph caches, and planned strict retrieval runs up to nine searches in parallel (broad and gap searches add more). N × 70 µs is aggregate cache time, not added latency, because parallel calls overlap. The measurement here covers the cost per operation, not a full request. The full-request effect against model latency is not measured.
+Every cache operation pays one extra round trip. At the loopback figure, a request with N cache operations pays about N × 70 µs. On a longer link the cost grows in proportion to the round-trip time. The count N depends on the mode: `app/query.py` calls `cache_get` and `cache_set` for the query, vector and graph caches, and, per the issue, strict mode retrieves up to nine times in parallel (gap follow-ups add more). N × 70 µs is aggregate cache time, not added latency, because parallel calls overlap. The measurement here covers the cost per operation, not a full request. The full-request effect against model latency is not measured.
 
-Revisit this if a deployment puts Redis on a slow link: measure `PING` from the backend host first. A mean above about 1 ms makes the extra read worth another look.
+Revisit this if a deployment puts Redis on a slow link: measure `PING` from the backend host first. A mean above about 1 ms (a rule of thumb, not a measured threshold) makes the extra read worth another look.
 
 ## Freshness behavior that stays covered
 

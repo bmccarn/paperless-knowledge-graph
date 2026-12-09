@@ -251,11 +251,13 @@ test("a status poll that began before Check again cannot bring back the older co
   await page.getByRole("button", { name: "Check again", exact: true }).waitFor();
   hold = true;
   await page.clock.runFor(10000);
-  while (held.length < 1) await new Promise(resolve => setTimeout(resolve, 50));
+  for (const deadline = Date.now() + 5000; held.length < 1 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(held.length, 1);
   await page.getByRole("button", { name: "Check again", exact: true }).click();
   await page.getByRole("button", { name: "Check again", exact: true }).waitFor({ state: "hidden" });
-  await held[0].fulfill({ json: expired });
-  await new Promise(resolve => setTimeout(resolve, 500));
+  // The late poll carries a different count, so seeing it proves the page applied that response.
+  await held[0].fulfill({ json: { ...expired, graph: { ...expired.graph, documents: 999 } } });
+  await page.getByText("The archive holds 999 documents", { exact: false }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
 });
 

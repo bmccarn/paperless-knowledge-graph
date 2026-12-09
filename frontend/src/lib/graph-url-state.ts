@@ -56,9 +56,14 @@ export function rovingIndex(index: number, key: string, count: number): number |
   if (key === "End") return count - 1;
   return null;
 }
+/** The phone entity page's tabs (`tab=`). Desktop ignores the value and keeps it in the address. */
+export type GraphTab = "links" | "evidence" | "graph";
+const TABS: readonly GraphTab[] = ["links", "evidence", "graph"];
+
 export interface GraphUrlState {
   focus: string | null;
   view: GraphView;
+  tab: GraphTab | null;
   selection: string | null;
   /** Focus draws the links between neighbors unless the URL says `cross=0`. */
   cross: boolean;
@@ -85,6 +90,7 @@ export function parseGraphState(params: URLSearchParams): GraphUrlState {
   return {
     focus: params.get("focus") || null,
     view,
+    tab: TABS.find(tab => tab === params.get("tab")) ?? null,
     selection: params.get("sel") || null,
     cross: params.get("cross") !== "0",
     expanded: (params.get("x") ?? "").split(",").filter(Boolean).slice(0, EXPANSION_LIMIT),
@@ -93,7 +99,7 @@ export function parseGraphState(params: URLSearchParams): GraphUrlState {
 
 export function graphUrl(state: GraphUrlState, current = new URLSearchParams()): string {
   const params = new URLSearchParams(current);
-  for (const [key, value] of [["focus", state.focus], ["view", state.view === "focus" ? null : state.view], ["sel", state.selection], ["cross", state.cross ? null : "0"], ["x", state.expanded.join(",")]] as const) {
+  for (const [key, value] of [["focus", state.focus], ["view", state.view === "focus" ? null : state.view], ["tab", state.tab], ["sel", state.selection], ["cross", state.cross ? null : "0"], ["x", state.expanded.join(",")]] as const) {
     if (value) params.set(key, value);
     else params.delete(key);
   }
@@ -105,7 +111,24 @@ export function graphUrl(state: GraphUrlState, current = new URLSearchParams()):
 const viewHolds = (view: GraphView, selection: string) =>
   selection.startsWith("pill:") ? view === "focus" : ["grp:", "pair:", "doc:", "men:"].some(prefix => selection.startsWith(prefix)) ? view === "overview" : true;
 
-/** Focus, view and Explore's expansions are history steps; selection edits the current step. A new focus clears `x`. */
+/** The tab the phone page shows: Table is Links, Explore and Timeline are Graph views, and Focus shows `tab` (Links when absent). */
+export function phoneTab({ view, tab }: Pick<GraphUrlState, "view" | "tab">): GraphTab {
+  if (view === "table") return "links";
+  return view === "explore" || view === "timeline" ? "graph" : tab ?? "links";
+}
+
+/** A tab press on phone. Graph keeps Explore or Timeline; every other tab shows Focus's own list. A selection belongs to one tab. */
+export function phoneTabChange({ view }: Pick<GraphUrlState, "view">, tab: GraphTab): Partial<GraphUrlState> {
+  return { tab, view: tab === "graph" && (view === "explore" || view === "timeline") ? view : "focus", selection: null };
+}
+
+/** A choice in the phone View sheet or a view key: Table opens Links, Paths and Overview leave the tabs, and the rest open the Graph tab. A selection belongs to one tab. */
+export function phoneViewChange(view: GraphView): Partial<GraphUrlState> {
+  if (view === "table") return { view: "focus", tab: "links", selection: null };
+  return view === "path" || view === "overview" ? { view, selection: null } : { view, tab: "graph", selection: null };
+}
+
+/** Focus, view and Explore's expansions are history steps; selection and tab edit the current step. A new focus clears `x`. */
 export function graphNavigation(current: URLSearchParams, change: Partial<GraphUrlState>) {
   const previous = parseGraphState(current);
   const next = { ...previous, ...change };

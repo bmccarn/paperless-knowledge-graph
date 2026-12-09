@@ -205,8 +205,6 @@ const searchWithout = (page, change) => page.route("**/api/graph/search?**", asy
 
 test("the Graph tab opens the owner's graph at once, and Back leaves the Graph page", async t => {
   const { page } = await fixturePage(t);
-  const requests = [];
-  page.on("request", request => requests.push(new URL(request.url()).pathname));
   await page.goto(`${base}/documents`);
   await page.getByRole("link", { name: "Graph", exact: true }).first().click();
   // One history entry: the chosen focus replaces /graph.
@@ -216,7 +214,6 @@ test("the Graph tab opens the owner's graph at once, and Back leaves the Graph p
   const search = page.getByRole("combobox", { name: "Search entities", exact: true });
   assert.equal(await search.evaluate(element => element === document.activeElement), false, "The search box does not take focus");
   assert.equal(await search.getAttribute("aria-expanded"), "false");
-  assert.ok(!requests.some(path => path.startsWith("/api/graph/initial")), "No request goes to /graph/initial");
   await page.goBack();
   await page.waitForURL(url => url.pathname === "/documents");
   await record(page, "graph-opens-owner");

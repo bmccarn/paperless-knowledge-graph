@@ -335,6 +335,8 @@ function QueryContent() {
 
   const paperlessBaseUrl = usePaperlessUrl();
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationsError, setConversationsError] = useState(false);
+  const [modelsError, setModelsError] = useState(false);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   // The page renders only in the browser (useSearchParams under Suspense), so tab storage is readable on the first render.
@@ -399,21 +401,34 @@ function QueryContent() {
 
 
   // Only the newest list request may replace the sidebar, so a slow earlier response cannot hide a new conversation.
+  // A failed request is not an empty list: the error stays until a request succeeds, so Retry never flashes "No conversations yet".
   const listVersion = useRef(0);
   const loadConversations = useCallback(() => {
     const version = ++listVersion.current;
-    return listConversations().then(list => { if (version === listVersion.current) setConversations(list); }).catch((e) => {
+    return listConversations().then(list => {
+      if (version !== listVersion.current) return;
+      setConversations(list);
+      setConversationsError(false);
+    }).catch((e) => {
       console.error("Failed to load conversations:", e);
+      if (version === listVersion.current) setConversationsError(true);
     });
   }, []);
 
+  // Without models the Send still works: the request names no model, so the server chooses its default.
+  const loadModels = useCallback(() => getModels().then(data => {
+    setModels(data.models);
+    setDefaultModel(data.default);
+    setSelectedModel((current) => current || data.default);
+    setModelsError(false);
+  }).catch((e) => {
+    console.error("Failed to load models:", e);
+    setModelsError(true);
+  }), []);
+
   useEffect(() => {
-    getModels().then(data => {
-      setModels(data.models);
-      setDefaultModel(data.default);
-      setSelectedModel((current) => current || data.default);
-    }).catch(() => {});
-  }, []);
+    loadModels();
+  }, [loadModels]);
 
   useEffect(() => {
     loadConversations();
@@ -827,7 +842,7 @@ function QueryContent() {
   const openSource = (source: Source, dates?: Record<string, string>) =>
     setSelectedSource({ ...source, date: dates?.[String(source.document_id)] });
 
-  const renderConversationList = () => <ConversationList conversations={conversations} activeId={activeConvId}
+  const renderConversationList = () => <ConversationList conversations={conversations} unavailable={conversationsError} onRetry={loadConversations} activeId={activeConvId}
     onNew={handleNewConversation} onOpen={loadConversation} onRename={handleRename} onDelete={handleDeleteConversation} />;
 
   return (
@@ -1029,7 +1044,7 @@ function QueryContent() {
           <div className="max-w-3xl min-[1180px]:max-w-[996px] mx-auto space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="question" className="label-14 shrink-0">Ask a question</label>
-              <QueryModel models={models} value={selectedModel || defaultModel} defaultModel={defaultModel} onChange={setSelectedModel} />
+              <QueryModel models={models} unavailable={modelsError} onRetry={loadModels} value={selectedModel || defaultModel} defaultModel={defaultModel} onChange={setSelectedModel} />
             </div>
             <form onSubmit={(e) => { e.preventDefault(); handleSubmit(); }} className="flex gap-2 items-end">
               <Textarea

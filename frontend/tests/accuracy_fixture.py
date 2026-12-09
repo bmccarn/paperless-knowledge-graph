@@ -42,7 +42,7 @@ RELS[0]['props'].update(source_doc_ids=[101], inferred=True, support_records=[js
     'rationale': ['The source names Alex as the customer of Example Utility.'],
 })])
 
-# The neighborhood graph serves only the summary node route, so the sample graph and search stay unchanged.
+# The neighborhood graph serves only the summary node route, so search stays unchanged.
 # Rowan Vale is the owner and a hub (more than 100 links outside evidence) across nine families.
 HUB = 'nb-rowan'
 NB_ENTITIES = {HUB: ('Person', 'Rowan Vale')}
@@ -1018,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
                                    'results': [{'labels': ['Document'], 'properties': doc,
                                                 'entity_count': sum(f"doc-{doc['paperless_id']}" in (rel['start'], rel['end']) for rel in RELS)}
                                                for doc in matches[offset:offset + limit]]})
-            if route == '/graph/initial' or route.startswith('/graph/neighbors/'):
+            if route.startswith('/graph/neighbors/'):
                 return self.reply({'nodes': NODES, 'relationships': RELS})
             if route == '/graph/search':
                 query = get('q').lower().strip()

@@ -88,6 +88,7 @@ try {
   assert.equal(new URL(page.url()).searchParams.has("focus"), false);
 
   // A service failure is retryable and must not claim that the entity was removed.
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.route("**/api/graph/node/nb-rowan?summary=1", route => route.fulfill({ status: 503, json: { detail: "Synthetic outage" } }));
   await page.goto(`${base}/graph?focus=nb-rowan`);
   await page.getByRole("alert").filter({ hasText: "Could not load the neighborhood" }).waitFor();

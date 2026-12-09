@@ -42,7 +42,7 @@ class ExtractionFailuresPostgresTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.store.close()
 
-    async def test_count_resets_on_a_new_fingerprint_survives_a_restart_and_clears_on_completion(self):
+    async def test_count_resets_on_a_new_fingerprint_survives_a_restart_and_clears_on_delete(self):
         for _ in range(3):
             await self.store.record_extraction_failure(9201, "fp-a", FAILED_AT)
         restarted = await self.open_store()
@@ -53,7 +53,7 @@ class ExtractionFailuresPostgresTests(unittest.IsolatedAsyncioTestCase):
         await restarted.record_extraction_failure(9201, "fp-b", FAILED_AT)
         self.assertEqual((await restarted.get_extraction_failures())[9201]["attempts"], 1)
         await restarted.record_extraction_failure(9202, "fp-a", FAILED_AT)
-        await restarted.set_doc_hash(9201, "hash", ingestion_fingerprint="fp-b")
+        await restarted.delete_extraction_failure(9201)
         self.assertEqual(set(await restarted.get_extraction_failures()), {9202})
         await restarted.delete_extraction_failure(9202)
         self.assertEqual(await restarted.get_extraction_failures(), {})

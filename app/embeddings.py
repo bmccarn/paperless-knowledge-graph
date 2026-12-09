@@ -736,7 +736,7 @@ class EmbeddingsStore:
             return {row["document_id"]: row["ingestion_fingerprint"] for row in rows}
 
     async def set_doc_hash(self, doc_id: int, content_hash: str, *, ingestion_fingerprint: str | None = None):
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self.pool.acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO document_hashes (document_id, content_hash, ingestion_fingerprint, processed_at)
@@ -746,8 +746,6 @@ class EmbeddingsStore:
                 """,
                 doc_id, content_hash, ingestion_fingerprint,
             )
-            # A completed document has no failure state; both commit together.
-            await conn.execute("DELETE FROM document_extraction_failures WHERE document_id = $1", doc_id)
 
     async def get_extraction_failures(self) -> dict[int, dict]:
         async with self.pool.acquire() as conn:

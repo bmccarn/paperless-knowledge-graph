@@ -112,7 +112,6 @@ class EmbeddingsFixture:
     async def set_doc_hash(self, doc_id, value, *, ingestion_fingerprint=None):
         self.hashes[doc_id] = value
         self.fingerprints[doc_id] = ingestion_fingerprint
-        self.failures.pop(doc_id, None)
         self.writes.append(('commit_hash', doc_id))
 
     async def get_extraction_failures(self):

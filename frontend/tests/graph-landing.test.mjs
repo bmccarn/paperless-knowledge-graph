@@ -27,6 +27,12 @@ test("search rows keep entities only and read the derived fields", () => {
   assert.equal(entityRow({ labels: ["Person"], properties: { uuid: "c" } }).documents, 0);
 });
 
+test("a record node with only a display_name is named by it; a name wins when both exist", () => {
+  const record = { labels: ["InsurancePolicy"], properties: { uuid: "p", display_name: "Policy KT-7710 · Auto" }, evidence_doc_count: 1 };
+  assert.equal(entityRow(record).name, "Policy KT-7710 · Auto");
+  assert.equal(entityRow({ ...record, properties: { ...record.properties, name: "Named" } }).name, "Named");
+});
+
 test("an unnamed entity shows its kind and a short id, never the id", () => {
   assert.equal(entityName(row("3f2a9c1e-77aa-4c1b-9d00-1234567890ab", "InsurancePolicy", "")), "Insurance policy 3f2a9c");
   assert.equal(entityName(row("abc", "Person", "abc")), "Person abc");

@@ -216,7 +216,7 @@ export default function DocumentDetailPage() {
                 const inferred = new Set(support.filter(record => record.inferred).map(record => record.documentId)).size;
                 const state = !support.length && props.inferred !== true && props.implied !== true ? "No support record" : stated && inferred ? `Stated in ${stated}, inferred in ${inferred}` : inferred || props.inferred === true || props.implied === true ? "Inferred" : "Supported";
                 return <li key={idx} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 copy-14">
-                  <span>{nodeLabelText(String(rel.rel_type).replace(/_/g, " "))} {String(target.name || target.title || "Unknown entity")}</span>
+                  <span>{nodeLabelText(String(rel.rel_type).replace(/_/g, " "))} {String(target.name || target.title || target.display_name || "Unknown entity")}</span>
                   <span className="label-12 text-fg-muted tabular-nums">{state}</span>
                 </li>;
               })}

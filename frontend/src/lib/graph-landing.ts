@@ -12,7 +12,7 @@ export function entityRow(raw: unknown): EntityRow | null {
   const label = row.labels?.[0] ?? "";
   const id = row.properties?.uuid;
   if (typeof id !== "string" || !id || nodeKind(label).kind === "docs") return null;
-  return { id, label, name: String(row.properties?.name ?? ""), documents: Number(row.evidence_doc_count) || 0,
+  return { id, label, name: String(row.properties?.name ?? row.properties?.display_name ?? ""), documents: Number(row.evidence_doc_count) || 0,
     alias: row.matched_alias || null, owner: row.is_owner === true, ownerMatch: row.owner_match === true };
 }
 

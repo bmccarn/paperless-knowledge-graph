@@ -15,6 +15,7 @@ from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
 from app.graph import graph_store, _sanitize_rel_type
 from app.embeddings import embeddings_store, chunk_text
+from app.record_names import record_description, record_display_name
 from app.cache import invalidate_on_sync
 
 logger = logging.getLogger(__name__)
@@ -601,9 +602,16 @@ async def _link(doc_id, doc_node_id, name, entity_type, rel_type, props, allowed
 
 
 async def _attach(doc_node_id, label, node_props, props, rel_type="CONTAINS_RESULT"):
-    """Create a document-owned node and link it from the document."""
-    uuid = await graph_store.create_node(label, node_props)
+    """Create a document-owned node and link it from the document.
+
+    A record node gets a `display_name` and an entity vector. Its `name` stays unset, so
+    identity matching never sees it.
+    """
+    name = record_display_name(label, node_props)
+    uuid = await graph_store.create_node(label, {**node_props, "display_name": name} if name else node_props)
     await _create_relationship(doc_node_id, "Document", uuid, label, rel_type, props)
+    if name:
+        await embeddings_store.store_entity_embedding(uuid, name, label, record_description(label, node_props))
     return uuid
 
 

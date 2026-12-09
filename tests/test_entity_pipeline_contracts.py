@@ -82,8 +82,10 @@ class PipelineContractTests(unittest.IsolatedAsyncioTestCase):
         self.graph = SupportGraph()
         self.resolver = FixedResolver({"Example Laboratories": "org-a", "Example Labs": "org-a",
                                       "Cedar Holdings": "org-b", "Cedar Group": "org-b"})
+        self.embed = AsyncMock()  # record nodes embed when written
         self.patchers = [patch.object(pipeline, "graph_store", self.graph),
-                         patch.object(pipeline, "entity_resolver", self.resolver)]
+                         patch.object(pipeline, "entity_resolver", self.resolver),
+                         patch.object(pipeline.embeddings_store, "store_entity_embedding", self.embed)]
         for item in self.patchers:
             item.start()
         self.addCleanup(lambda: [item.stop() for item in reversed(self.patchers)])

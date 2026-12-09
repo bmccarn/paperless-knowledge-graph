@@ -34,7 +34,7 @@ class PaperlessFixture:
             response.raise_for_status()
         return copy.deepcopy(self.documents[doc_id])
 
-    async def get_skip_tag_ids(self, *, refresh=False):
+    async def get_skip_tag_ids(self, *, refresh=False, cancel_event=None):
         return {99}
 
     has_any_tag = staticmethod(PaperlessClient.has_any_tag)
@@ -646,7 +646,7 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_sync_refreshes_empty_skip_tags_and_purges_newly_held_document(self):
         client = PaperlessClient()
         tags = []
-        client.get_all_tags = AsyncMock(side_effect=lambda: list(tags))
+        client.get_all_tags = AsyncMock(side_effect=lambda **_: list(tags))
         client.get_all_documents = self.paperless.get_all_documents
         client.get_document = self.paperless.get_document
         with patch.object(pipeline, 'paperless_client', client):
@@ -685,7 +685,7 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         from app import main
         client = PaperlessClient()
         tags = []
-        client.get_all_tags = AsyncMock(side_effect=lambda: list(tags))
+        client.get_all_tags = AsyncMock(side_effect=lambda **_: list(tags))
         client.get_all_documents = self.paperless.get_all_documents
         self.graph.get_counts = AsyncMock(return_value={'documents': 0})
         with patch.object(main, 'paperless_client', client), \
@@ -908,6 +908,29 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['checkpoint_advanced'])
         self.assertEqual(self.embeddings.last_sync, old)
         self.assertEqual(self.graph.deleted, [])
+
+    async def test_cancel_between_a_skip_tag_failure_and_its_retry_keeps_the_cancelled_result(self):
+        calls = []
+
+        def unavailable(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        real = PaperlessClient()
+        real.RETRY_BACKOFF_SECONDS = 60
+        real._client = httpx.AsyncClient(transport=httpx.MockTransport(unavailable))
+        self.paperless.get_skip_tag_ids = real.get_skip_tag_ids
+        cancel = asyncio.Event()
+        running = asyncio.create_task(pipeline.sync_documents(cancel_event=cancel))
+        async with asyncio.timeout(2):
+            while not calls:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        cancel.set()
+        result = await asyncio.wait_for(running, 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((result['status'], result['total'], result['errors']), ('cancelled', 0, 0))
+        self.assertFalse(result['checkpoint_advanced'])
 
     async def test_owner_cancellation_also_drains_admitted_writer(self):
         self.extractor.started, self.extractor.release = asyncio.Event(), asyncio.Event()

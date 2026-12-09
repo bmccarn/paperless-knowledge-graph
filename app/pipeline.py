@@ -871,9 +871,9 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     cancel_event = cancel_event or asyncio.Event()
     start_time = time.time()
     scan_started_at = datetime.now(timezone.utc)
-    skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True)
     last_sync = await embeddings_store.get_last_sync()
     try:
+        skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True, cancel_event=cancel_event)
         changed = [] if force else await paperless_client.get_all_documents(
             modified_after=last_sync, cancel_event=cancel_event)
         # This reconciliation was already required for deletion detection. Use the
@@ -881,7 +881,7 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
         all_docs = await paperless_client.get_all_documents(cancel_event=cancel_event)
     except ListingCancelled:
         # Cancel ended the listing, so nothing is selected: the usual cancelled result follows.
-        docs, force_ids, deleted_ids, held, held_ids = [], set(), set(), [], set()
+        skip_tag_ids, docs, force_ids, deleted_ids, held, held_ids = set(), [], set(), set(), [], set()
     else:
         indexable, held = paperless_client.partition_indexable_documents(all_docs, skip_tag_ids)
         current = {int(doc["id"]): doc for doc in indexable}

@@ -14,7 +14,7 @@ class SkipTagTests(unittest.IsolatedAsyncioTestCase):
         tags = []
         clock = Mock(return_value=0)
         with patch('app.paperless.time', SimpleNamespace(monotonic=clock)), \
-             patch.object(client, 'get_all_tags', AsyncMock(side_effect=lambda: list(tags))) as fetch:
+             patch.object(client, 'get_all_tags', AsyncMock(side_effect=lambda **_: list(tags))) as fetch:
             self.assertEqual(await client.get_skip_tag_ids(), set())
             tags.append({'id': 42, 'name': 'needs-review'})
             clock.return_value = 59

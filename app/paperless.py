@@ -159,16 +159,16 @@ class PaperlessClient:
             skip_tag_ids = await self.get_skip_tag_ids()
         return self.has_any_tag(doc, skip_tag_ids)
 
-    async def get_tags(self, page: int = 1, page_size: int = 100) -> dict:
+    async def get_tags(self, page: int = 1, page_size: int = 100, cancel_event: asyncio.Event | None = None) -> dict:
         """Fetch Paperless tags."""
-        return await self._get("/api/tags/", params={"page": page, "page_size": page_size})
+        return await self._get("/api/tags/", params={"page": page, "page_size": page_size}, cancel_event=cancel_event)
 
-    async def get_all_tags(self, page_size: int = 100) -> list[dict]:
+    async def get_all_tags(self, page_size: int = 100, cancel_event: asyncio.Event | None = None) -> list[dict]:
         """Fetch all Paperless tags, paginating automatically."""
         all_tags = []
         page = 1
         while True:
-            data = await self.get_tags(page=page, page_size=page_size)
+            data = await self.get_tags(page=page, page_size=page_size, cancel_event=cancel_event)
             results = data.get("results", [])
             all_tags.extend(results)
             if not data.get("next"):
@@ -176,7 +176,7 @@ class PaperlessClient:
             page += 1
         return all_tags
 
-    async def get_skip_tag_ids(self, *, refresh: bool = False) -> set[int]:
+    async def get_skip_tag_ids(self, *, refresh: bool = False, cancel_event: asyncio.Event | None = None) -> set[int]:
         """Resolve skip tags, caching successful lookups for at most 60 seconds."""
         now = time.monotonic()
         if not refresh and self._skip_tag_ids is not None and now - self._skip_tag_ids_at < SKIP_TAG_CACHE_TTL_SECONDS:
@@ -188,7 +188,7 @@ class PaperlessClient:
             self._skip_tag_ids_at = now
             return set()
 
-        tags = await self.get_all_tags()
+        tags = await self.get_all_tags(cancel_event=cancel_event)
         resolved = set()
         for tag in tags:
             tag_name = str(tag.get("name") or "").strip().lower()

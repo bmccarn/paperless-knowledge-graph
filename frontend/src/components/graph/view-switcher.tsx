@@ -143,7 +143,8 @@ export function useViewKeys() {
       (controls.find(control => control.dataset.graphView === view) ?? controls.find(control => control.dataset.graphView === "sheet"))?.focus();
       // Below 768 px a view key does what the View sheet does: Table opens the Links tab.
       const phone = window.matchMedia("(max-width: 767px)").matches;
-      router.push(graphNavigation(current, phone ? phoneViewChange(view) : { view }).href, { scroll: false });
+      const { href, method } = graphNavigation(current, phone ? phoneViewChange(view) : { view });
+      router[method](href, { scroll: false });
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);

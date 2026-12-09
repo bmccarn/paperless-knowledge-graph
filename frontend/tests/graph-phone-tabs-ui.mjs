@@ -10,6 +10,7 @@ const artifacts = path.resolve(process.env.UI_TEST_ARTIFACTS || ".browser-artifa
 await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch();
 const errors = [];
+const eventually = async check => { for (let i = 0; i < 50 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 100)); assert.ok(check(), "Retry sent another request"); };
 const tab = (page, name) => page.getByRole("tab", { name: new RegExp(`^${name}`) });
 const open = async (url, viewport = { width: 390, height: 844 }, theme = "light") => {
   const context = await browser.newContext({ viewport });
@@ -128,10 +129,14 @@ try {
 
   // The Graph tab keeps the cross-link error and its Retry visible.
   const failing = await open("/graph?focus=nb-rowan&tab=graph");
-  await failing.context().route("**/api/graph/subgraph?**", route => route.fulfill({ status: 503, json: { detail: "Synthetic outage" } }));
+  let requests = 0;
+  await failing.context().route("**/api/graph/subgraph?**", route => { requests += 1; return route.fulfill({ status: 503, json: { detail: "Synthetic outage" } }); });
   await failing.reload();
-  await failing.getByRole("button", { name: "Retry", exact: true }).waitFor({ state: "visible" });
-  assert.ok((await failing.getByRole("button", { name: "Retry", exact: true }).boundingBox()).width > 1, "Retry is not clipped");
+  const retry = failing.getByRole("button", { name: "Retry", exact: true });
+  await retry.waitFor({ state: "visible" });
+  const before = requests;
+  await retry.click();
+  await eventually(() => requests > before);
 
   // Both themes, for the phase screenshot review.
   for (const theme of ["light", "dark"]) {

@@ -166,7 +166,9 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         for node in journal["after_image"]["nodes"]:
             node["props"].pop("display_name", None)
         self.assertEqual(await self.graph.unmerge_entities(journal), "restored")
-        self.assertEqual((await self.graph.get_node(old_copy))["properties"]["full_address"], "9 PIER ST CALDER BAY 01234")
+        # Both restored records are named from their own fields.
+        names = [(await self.graph.get_node(u))["properties"] for u in (old_survivor, old_copy)]
+        self.assertEqual([n["display_name"] for n in names], ["9 Pier St, Calder Bay 01234", "9 PIER ST CALDER BAY 01234"])
 
     async def test_reprocessing_a_document_removes_its_record_nodes_and_their_vectors(self):
         lab = await self.attach("MedicalResult", LAB)

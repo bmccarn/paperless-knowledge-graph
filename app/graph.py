@@ -72,6 +72,15 @@ def _comparable(image: dict) -> str:
                                           for n in image["nodes"]]})
 
 
+def _restored_props(node: dict) -> dict:
+    """A journaled node's properties, plus the display name its fields give a record (an older merge has none to restore)."""
+    props = dict(node["props"])
+    kind = record_label(node["labels"])
+    if kind and "display_name" not in props and not props.get("name") and (name := record_display_name(kind, props)):
+        props["display_name"] = name
+    return props
+
+
 async def _entity_image(tx, uuids: list[str]) -> tuple[dict, dict]:
     """Nodes and incident edges as exact JSON, plus endpoint key -> elementId."""
     result = await tx.run("""MATCH (n) WHERE n.uuid IN $uuids
@@ -823,12 +832,12 @@ class GraphStore:
             for node in before["nodes"]:
                 if node["props"]["uuid"] == primary_uuid:
                     await tx.run("MATCH (n) WHERE elementId(n) = $id SET n = $props",
-                                 id=ids[_canonical({"uuid": primary_uuid})], props=node["props"])
+                                 id=ids[_canonical({"uuid": primary_uuid})], props=_restored_props(node))
                     continue
                 if not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", label) for label in node["labels"]):
                     raise ValueError("Invalid journaled entity label")
                 result = await tx.run(f"CREATE (n:{':'.join(node['labels'])}) SET n = $props RETURN elementId(n) AS id",
-                                      props=node["props"])
+                                      props=_restored_props(node))
                 ids[duplicate_key] = (await result.single(strict=True))["id"]
             by_type = defaultdict(list)
             for edge in before["edges"]:

@@ -465,7 +465,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
         self.assertEqual(result["status"], "reverted")
         self.assertEqual((await self.graph.get_node(remove))["properties"],
-                         {"uuid": remove, "full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
+                         {"uuid": remove, "full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701",
+                          "display_name": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
         self.assertEqual((await links(keep), await links(remove)), ([991711], [991712]))
         self.assertEqual((await self.resolver.auto_merge_check(keep, remove))["blocker"], "decision_row")
 

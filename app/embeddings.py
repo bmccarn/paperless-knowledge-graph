@@ -12,7 +12,7 @@ import asyncpg
 from openai import AsyncOpenAI
 
 from app.config import settings
-from app.retry import retry_db, retry_with_backoff
+from app.retry import model_client_options, retry_db, retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -309,6 +309,7 @@ class EmbeddingsStore:
         self.openai = AsyncOpenAI(
             base_url=settings.litellm_url,
             api_key=settings.litellm_api_key,
+            **model_client_options(),
         )
         self.model = settings.embedding_model
 

@@ -15,6 +15,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from typing import Literal, Optional
 
 from app.config import settings
+from app.retry import model_client_options
 from app.embeddings import embeddings_store
 from app.graph import graph_store, _graph_node_id
 from app.pipeline import sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document
@@ -663,7 +664,8 @@ async def health():
     # LiteLLM (LLM + embeddings gateway)
     try:
         from openai import AsyncOpenAI
-        async with AsyncOpenAI(base_url=settings.litellm_url, api_key=settings.litellm_api_key) as client:
+        async with AsyncOpenAI(base_url=settings.litellm_url, api_key=settings.litellm_api_key,
+                               **model_client_options()) as client:
             response = await client.chat.completions.create(
                 model=settings.gemini_model,
                 messages=[{"role": "user", "content": "Say 'ok'"}],

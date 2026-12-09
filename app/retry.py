@@ -4,9 +4,19 @@ import asyncio
 import logging
 import random
 
-from openai import APIConnectionError, APITimeoutError, RateLimitError, APIStatusError
+from openai import APIConnectionError, APITimeoutError, RateLimitError, APIStatusError, Timeout
+
+from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def model_client_options() -> dict:
+    """Options for every model client: one deadline per call, and no SDK retries.
+
+    Retries belong to the caller (`retry_with_backoff`), so an operation never multiplies the two.
+    """
+    return {"timeout": Timeout(settings.model_call_timeout_seconds, connect=5.0), "max_retries": 0}
 
 # Transient HTTP status codes worth retrying
 _TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}

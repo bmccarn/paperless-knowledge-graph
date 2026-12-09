@@ -16,6 +16,7 @@ from typing import Any
 from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
 from app.config import settings
+from app.retry import model_client_options
 
 def _owner_name():
     return settings.owner_name or "the document owner"
@@ -125,6 +126,7 @@ class QueryEngine:
         self.client = AsyncOpenAI(
             base_url=settings.litellm_url,
             api_key=settings.litellm_api_key,
+            **model_client_options(),
         )
         self.model = settings.gemini_model
 

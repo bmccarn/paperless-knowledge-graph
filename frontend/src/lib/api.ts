@@ -8,9 +8,20 @@ import { parseDocumentDate } from "@/lib/answer-state";
 export const API_URL = "/api";
 
 export class ApiError extends Error {
-  constructor(public status: number, detail: string) {
+  constructor(public status: number, public detail: string) {
     super(`API error: ${status} ${detail}`);
   }
+}
+
+/** The error response's text `detail`, or "" when it has none. */
+async function rejectionDetail(res: Response) {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string") return body.detail.slice(0, 1200);
+  } catch {
+    // Non-JSON upstream failures still retain their HTTP status.
+  }
+  return "";
 }
 
 export async function apiFetch(path: string, options?: RequestInit) {
@@ -21,16 +32,7 @@ export async function apiFetch(path: string, options?: RequestInit) {
       ...options?.headers,
     },
   });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const body = await res.json();
-      if (typeof body?.detail === "string") detail = body.detail.slice(0, 1200);
-    } catch {
-      // Non-JSON upstream failures still retain their HTTP status.
-    }
-    throw new ApiError(res.status, detail);
-  }
+  if (!res.ok) throw new ApiError(res.status, (await rejectionDetail(res)) || res.statusText);
   return res.json();
 }
 
@@ -40,7 +42,7 @@ const statusListeners = new Set<(healthy: boolean) => void>();
 /** Callers join the request in flight, so the Status page and the sidebar share one, and its results arrive in order. */
 export function getStatus(): Promise<StatusResponse> {
   if (!statusRequest) {
-    // An uncached status reads all of Paperless and can outlast a 10-second poll; 30 seconds only frees a hung request.
+    // The first status after a start or a graph change reads all of Paperless and can outlast a 10-second poll; 30 seconds only frees a hung request.
     const request: Promise<StatusResponse> = apiFetch("/status", { signal: AbortSignal.timeout(30000) });
     statusRequest = request;
     request.then((s) => s?.status === "healthy", () => false).then((healthy) => {
@@ -55,6 +57,19 @@ export function getStatus(): Promise<StatusResponse> {
 export function onStatusHealth(listener: (healthy: boolean) => void) {
   statusListeners.add(listener);
   return () => { statusListeners.delete(listener); };
+}
+
+/** Compare Paperless with the index now, instead of reading the stored comparison. Can take as long as listing the archive. */
+export function refreshFreshness() {
+  return apiFetch("/freshness?force=true");
+}
+
+/** Call `poll` every `ms` while the tab is visible, and once more when the tab returns. Returns the cleanup. */
+export function pollWhileVisible(poll: () => void, ms: number) {
+  const tick = () => { if (!document.hidden) poll(); };
+  const interval = setInterval(tick, ms);
+  document.addEventListener("visibilitychange", tick);
+  return () => { clearInterval(interval); document.removeEventListener("visibilitychange", tick); };
 }
 
 export async function postSync() {
@@ -99,17 +114,23 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000) {
+/** With `retrySignal`, retry failed status reads until the deadline or until the reader leaves. */
+export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retrySignal?: AbortSignal) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const task = await getTask(taskId);
-    if (task.status === "completed") return task;
-    if (task.status === "failed" || task.status === "cancelled") {
+  while (Date.now() - started < timeoutMs && !retrySignal?.aborted) {
+    let task;
+    try {
+      task = await getTask(taskId);
+    } catch (err) {
+      if (!retrySignal) throw err;
+    }
+    if (task?.status === "completed") return task;
+    if (task?.status === "failed" || task?.status === "cancelled") {
       throw new Error(task.error || `Task ${task.status}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
-  throw new Error("Timed out waiting for task to finish");
+  throw new Error(retrySignal?.aborted ? "Stopped waiting for the task" : "Timed out waiting for task to finish");
 }
 
 /** A rejected tracked submission: the server's 409 `detail` (see README, tracked Ask attempts). */
@@ -128,12 +149,11 @@ export async function* postQueryStream(question: string, conversationId?: string
   });
 
   if (response.status === 409) {
-    const body = await response.json().catch(() => null);
+    const body = await response.clone().json().catch(() => null);
     if (typeof body?.detail?.reason === "string") throw new AttemptConflict(body.detail);
   }
-  if (!response.ok) {
-    throw new Error(`Stream error: ${response.status} ${response.statusText}`);
-  }
+  // A rejected request carries the server's public detail, which the page shows.
+  if (!response.ok) throw new ApiError(response.status, await rejectionDetail(response));
   onAccepted?.();
 
   const reader = response.body?.getReader();
@@ -193,6 +213,8 @@ export interface AttemptStatus {
   elapsed_ms: number;
   question: { message_id: string; content: string };
   assistant_message_id: string | null;
+  /** With `failed`: the public failure text the server saved. */
+  error?: string | null;
 }
 
 /** The conversation's latest Ask attempt, or the named one. A 404 ApiError means there is none. */

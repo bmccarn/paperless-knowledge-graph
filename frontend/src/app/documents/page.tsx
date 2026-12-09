@@ -402,6 +402,7 @@ function DocumentsTable() {
                     const docType = (p.doc_type as string) || "unknown";
                     const title = (p.title as string) || `Document #${docId}`;
                     const detailId = `document-details-${docId}`;
+                    const paperlessUrl = getPaperlessDocUrl(docId, paperlessBaseUrl);
 
                     return (
                       <Fragment key={key}>
@@ -446,11 +447,11 @@ function DocumentsTable() {
                           <TableCell className="hidden md:table-cell label-13 text-right">{doc.entity_count ?? "—"}</TableCell>
                           <TableCell>
                             <div className="flex justify-end">
-                              <Button asChild variant="ghost" size="icon-sm" className="hidden md:inline-flex">
-                                <a href={getPaperlessDocUrl(docId, paperlessBaseUrl)} target="_blank" rel="noopener noreferrer" aria-label={`Open document ${docId} in Paperless`}>
+                              {paperlessUrl && <Button asChild variant="ghost" size="icon-sm" className="hidden md:inline-flex">
+                                <a href={paperlessUrl} target="_blank" rel="noopener noreferrer" aria-label={`Open document ${docId} in Paperless`}>
                                   <ExternalLink strokeWidth={1.75} />
                                 </a>
-                              </Button>
+                              </Button>}
                               {reindexButton(docId)}
                             </div>
                           </TableCell>
@@ -461,11 +462,11 @@ function DocumentsTable() {
                               <div className="px-4 py-4 md:pl-[5.25rem] md:pr-6">
                                 <dl className="grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-[auto_minmax(0,2fr)_auto_auto]">
                                   {([
-                                    ["Paperless ID", (
-                                      <a key="id" href={getPaperlessDocUrl(docId, paperlessBaseUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4">
+                                    ["Paperless ID", paperlessUrl ? (
+                                      <a key="id" href={paperlessUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4">
                                         {docId}<ExternalLink aria-hidden className="size-3.5" strokeWidth={1.75} /><span className="sr-only">(opens Paperless)</span>
                                       </a>
-                                    )],
+                                    ) : <span key="id">{docId}</span>],
                                     ["Title", <span key="title" className="doc-title text-[15px]">{title}</span>],
                                     ["Date", formatDate(p.date)],
                                     ["Type", <TypeDot key="type" type={docType} />],

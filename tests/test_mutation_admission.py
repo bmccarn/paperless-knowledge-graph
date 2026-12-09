@@ -84,6 +84,74 @@ class MutationAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
+    async def test_shutdown_finishes_a_streamed_ask_and_its_paperless_read_before_closing_the_client(self):
+        from app.paperless import PaperlessClient
+        from uuid import uuid4
+        events, reads = [], []
+        stuck = asyncio.Event()
+
+        def unavailable(request):
+            return httpx.Response(503)
+
+        paperless = PaperlessClient()
+        paperless.RETRY_BACKOFF_SECONDS = 60
+        paperless._client = httpx.AsyncClient(transport=httpx.MockTransport(unavailable))
+        real_aclose = paperless.aclose
+
+        async def aclose():
+            events.append(("close", all(read.done() for read in reads)))
+            await real_aclose()
+
+        async def stream(*args, **kwargs):
+            # Like QueryEngine.query_stream: a task that reads Paperless, drained by the generator's finally.
+            read = asyncio.create_task(paperless.get_document(7))
+            reads.append(read)
+            try:
+                yield {"type": "status", "message": "Searching"}
+                await read
+            finally:
+                await asyncio.sleep(0.05)  # cleanup that takes a moment, as a real drain can
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+                events.append("stream drained")
+
+        async def step(attempt_id, message):
+            await stuck.wait()  # the worker waits here, so its stream is suspended at a yield
+
+        async def started(*args):
+            events.append("worker started")
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(main, "_tasks", {}))
+                stack.enter_context(patch.object(main, "_auto_sync_loop", AsyncMock()))
+                stack.enter_context(patch.object(main, "_entity_steward_loop", AsyncMock()))
+                for dependency in (main.graph_store, main.embeddings_store, main.conversations):
+                    stack.enter_context(patch.object(dependency, "init", AsyncMock()))
+                    stack.enter_context(patch.object(dependency, "close", AsyncMock()))
+                for dependency in (main.query_engine, main.extractor, main.classifier, main.strands_orchestrator):
+                    stack.enter_context(patch.object(dependency, "close", AsyncMock()))
+                stack.enter_context(patch.object(main, "paperless_client", paperless))
+                stack.enter_context(patch.object(paperless, "aclose", aclose))
+                stack.enter_context(patch.object(main, "_existing_conversation_id", AsyncMock(return_value=str(uuid4()))))
+                stack.enter_context(patch.object(main, "_accept_attempt", AsyncMock(return_value=("attempt", []))))
+                stack.enter_context(patch.object(main, "_fail_attempt", AsyncMock()))
+                stack.enter_context(patch.object(main.conversations, "set_attempt_step", step))
+                stack.enter_context(patch.object(main.query_engine, "query_stream", stream))
+                async with main.lifespan(main.app):
+                    await main.query_stream(main.QueryRequest(
+                        question="q", conversation_id=uuid4(), submission_id=uuid4()))
+                    async with asyncio.timeout(2):
+                        while not reads:
+                            await asyncio.sleep(0)
+                    await asyncio.sleep(0.05)  # the worker is now blocked in set_attempt_step
+        finally:
+            stuck.set()
+            for read in reads:
+                read.cancel()
+        self.assertEqual(events, ["stream drained", ("close", True)])
+        self.assertTrue(paperless._client is None)
+
     async def test_post_sync_steward_is_visible_and_holds_mutation_admission_until_drained(self):
         started, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
         async def steward(**kwargs):

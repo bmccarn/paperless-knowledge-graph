@@ -44,14 +44,15 @@ class PaperlessClient:
         A set `cancel_event` raises ListingCancelled before a request starts, in place of a retry and in place of a
         failure. It does not interrupt a request in flight.
         """
+        # One client for every attempt: a retry after aclose() fails on the closed client and never opens a replacement.
+        client = self._client
+        if client is None:
+            client = self._client = httpx.AsyncClient(timeout=30.0)
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
-            # Opened per attempt: a read still retrying after aclose() reopens a client instead of failing.
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=30.0)
             if cancel_event is not None and cancel_event.is_set():
                 raise ListingCancelled
             try:
-                resp = await self._client.get(
+                resp = await client.get(
                     f"{self.base_url}{path}",
                     headers=self.headers,
                     params=params,

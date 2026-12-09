@@ -231,25 +231,31 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(opened), 1)
         await client.aclose()
 
-    async def test_a_read_still_retrying_after_aclose_reopens_a_client(self):
-        calls = []
+    async def test_a_retry_after_aclose_fails_and_opens_no_replacement_client(self):
+        calls, opened = [], []
 
         def handle(request):
             calls.append(request)
-            return httpx.Response(503 if len(calls) == 1 else 200, json={'id': 7})
+            return httpx.Response(503)
 
         real = httpx.AsyncClient
-        client = paperless(handle)
+        client = PaperlessClient()
         client.RETRY_BACKOFF_SECONDS = 0.05
-        with patch('app.paperless.httpx.AsyncClient',
-                   side_effect=lambda **kw: real(transport=httpx.MockTransport(handle))):
+
+        def open_client(**kwargs):
+            opened.append(kwargs)
+            return real(transport=httpx.MockTransport(handle))
+
+        with patch('app.paperless.httpx.AsyncClient', side_effect=open_client):
             read = asyncio.create_task(client.get_document(7))
             async with asyncio.timeout(2):
                 while not calls:
                     await asyncio.sleep(0)
             await client.aclose()
-            self.assertEqual(await read, {'id': 7})
-            await client.aclose()
+            with self.assertRaises(RuntimeError):  # httpx: the client has been closed
+                await read
+        self.assertEqual(len(opened), 1)
+        self.assertIsNone(client._client)
 
     async def test_the_visibility_deadline_still_ends_a_lookup_that_keeps_failing(self):
         client = paperless(lambda request: httpx.Response(503))

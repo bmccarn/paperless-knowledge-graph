@@ -671,8 +671,8 @@ function QueryContent() {
           if (status === undefined) return;
           if (status) {
             if (status.attempt_id === submissionId) { settlePending(convId, submissionId); if (!retry) accepted(convId, q); }
-            // The live text of this send's own failure is the saved text; show it as received.
-            const own = reported && status.state === "failed" && status.attempt_id === submissionId;
+            // The stream's own error text is the saved text, shown as received. A rejection's detail (a proxy 502) never replaces the saved failure.
+            const own = reported && !(e instanceof ApiError) && status.state === "failed" && status.attempt_id === submissionId;
             await showOutcome(convId, newMessages, own ? { ...status, error: reported } : status, isCurrent);
             if (isCurrent()) { clearStream(); loadConversations(); }
             return;

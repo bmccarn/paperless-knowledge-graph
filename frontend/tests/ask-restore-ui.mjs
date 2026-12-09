@@ -352,6 +352,24 @@ test("a stream error shows its reason once, and a second reader sees only the sa
   assert.equal(await second.page.getByText("model route unavailable").count(), 0, "A second reader sees only the saved failure");
 });
 
+test("a proxy 502 after the server saved a failure shows the saved failure, not the proxy's detail", async t => {
+  const { context } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready } = await askPage(context);
+  await page.goto(`${base}/query`);
+  await ready();
+  // The server runs the question to a saved failure; the response then reaches the page as a 502.
+  await page.route("**/api/query/stream", async route => {
+    await context.request.post(route.request().url(), { data: route.request().postDataJSON() });
+    await route.fulfill({ status: 502, json: { detail: "Backend request failed" } });
+  });
+  await composer.fill("Run stream-error synthetic scenario");
+  await composer.press("Enter");
+  await page.getByRole("article", { name: "Answer" }).getByText(SAVED_FAILURE, { exact: true }).waitFor();
+  await ready();
+  assert.equal(await page.getByText("Backend request failed").count(), 0);
+});
+
 test("Retry of a tracked failure reuses its turn and keeps a matching unsent draft through acceptance and reload", async t => {
   const { context, counts } = await counted(t);
   await context.request.post(`${base}/api/_fixture/reset`);

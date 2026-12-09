@@ -37,6 +37,9 @@ async def query_embedding_scope():
 
 
 EMBEDDING_DIMENSIONS = 3072  # text-embedding-3-large
+# OpenAI allows 2048 inputs, 8192 tokens per input and 300,000 tokens per embeddings request
+# (https://github.com/openai/openai-openapi). 32 inputs at the per-input cap stay under that total.
+EMBEDDING_BATCH_SIZE = 32
 
 INIT_SQL = f"""
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -303,6 +306,19 @@ def table_header_chunks(content: str, raw_chunks: list[str]) -> dict[int, int | 
     return result
 
 
+def entity_embedding_text(name: str, entity_type: str = "", description: str = "",
+                          connected_names: list[str] = None) -> str:
+    """The text embedded for an entity: name + type + description + connections."""
+    parts = [name]
+    if entity_type:
+        parts.append(f"type: {entity_type}")
+    if description:
+        parts.append(description)
+    if connected_names:
+        parts.append("connected to: " + ", ".join(connected_names[:10]))
+    return " | ".join(parts)
+
+
 class SearchUnavailable(RuntimeError):
     """A failed sampled search retains any rows already returned by the store."""
     def __init__(self, partial_results=()):
@@ -369,33 +385,49 @@ class EmbeddingsStore:
             logger.error(f"Embedding generation failed: {e}")
             return []
 
+    async def generate_embeddings(self, texts: list[str]) -> list[list[float]]:
+        """Embed many texts in few requests; result[i] belongs to texts[i].
+
+        Raises on any failed request or malformed reply, so a caller never stores a
+        missing, misplaced or wrong-sized vector.
+        """
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            batch = [text[:24000] for text in texts[start:start + EMBEDDING_BATCH_SIZE]]
+            async def _call():
+                resp = await self.openai.embeddings.create(model=self.model, input=batch)
+                rows = sorted(resp.data, key=lambda row: row.index)
+                if [row.index for row in rows] != list(range(len(batch))):
+                    raise ValueError("Embedding reply does not cover each input exactly once")
+                if any(len(row.embedding) != EMBEDDING_DIMENSIONS for row in rows):
+                    raise ValueError(f"Embedding reply has a vector that is not {EMBEDDING_DIMENSIONS} values long")
+                return [row.embedding for row in rows]
+            vectors.extend(await retry_with_backoff(_call, operation='generate_embeddings'))
+        return vectors
+
     async def generate_rich_embedding(self, name: str, entity_type: str = "",
                                        description: str = "", connected_names: list[str] = None) -> list[float]:
         """Generate a richer embedding for entities: name + type + description + connections."""
-        parts = [name]
-        if entity_type:
-            parts.append(f"type: {entity_type}")
-        if description:
-            parts.append(description)
-        if connected_names:
-            parts.append("connected to: " + ", ".join(connected_names[:10]))
-        text = " | ".join(parts)
-        return await self.generate_embedding(text)
+        return await self.generate_embedding(entity_embedding_text(name, entity_type, description, connected_names))
 
     async def store_entity_embedding(self, entity_uuid: str, entity_name: str,
                                       entity_type: str = "", content: str = "",
-                                      connected_names: list[str] = None, *, only_missing: bool = False):
-        """Store entity embedding in the entity_embeddings table."""
+                                      connected_names: list[str] = None, *, only_missing: bool = False,
+                                      embedding: list[float] | None = None):
+        """Store entity embedding in the entity_embeddings table.
+
+        A caller that batched the request passes the vector for entity_embedding_text(...)."""
         if only_missing:
             async with self.pool.acquire() as conn:
                 if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM entity_embeddings WHERE entity_uuid=$1)", entity_uuid):
                     return False
         if not content:
             content = entity_name
-        embedding = await self.generate_rich_embedding(
-            entity_name, entity_type=entity_type,
-            description=content, connected_names=connected_names
-        )
+        if embedding is None:
+            embedding = await self.generate_rich_embedding(
+                entity_name, entity_type=entity_type,
+                description=content, connected_names=connected_names
+            )
         if not embedding:
             raise RuntimeError("Entity embedding generation returned no vector")
         conflict = "DO NOTHING" if only_missing else """DO UPDATE

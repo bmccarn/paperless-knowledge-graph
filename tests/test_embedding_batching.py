@@ -1,0 +1,206 @@
+"""Ingestion sends embedding inputs in batches without changing which vector belongs to which input."""
+import hashlib
+import json
+import unittest
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from tests.runtime import configure_test_environment
+
+configure_test_environment()
+
+from app import pipeline
+from app.embeddings import EMBEDDING_DIMENSIONS, chunk_text, embeddings_store as store
+from app.entity_bindings import ResolvedEntity
+
+
+def vector_for(text):
+    """The per-item fixture: the vector the provider returns for one input."""
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    vector[0] = int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) / 2 ** 32
+    vector[1] = float(len(text))
+    return vector
+
+
+class ProviderFixture:
+    """Returns data in reverse order, each row carrying its true index, as a provider may."""
+    def __init__(self, corrupt=None):
+        self.requests = []
+        self.corrupt = corrupt
+
+    async def create(self, *, model, input):
+        inputs = [input] if isinstance(input, str) else list(input)
+        self.requests.append(inputs)
+        rows = [SimpleNamespace(index=i, embedding=vector_for(text)) for i, text in enumerate(inputs)]
+        rows.reverse()
+        return SimpleNamespace(data=self.corrupt(rows) if self.corrupt else rows)
+
+
+class PoolFixture:
+    def __init__(self):
+        self.writes = []
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    async def execute(self, sql, *args):
+        self.writes.append(("document", args[0], args[1], args[2], json.loads(args[5])))
+
+    async def fetchval(self, sql, *args):
+        self.writes.append(("entity", args[0], args[3], json.loads(args[4])))
+        return args[0]
+
+
+def long_document():
+    paragraphs = [f"Paragraph {i}. " + "Synthetic statement. " * 40 for i in range(30)]
+    return "\n\n".join(paragraphs)
+
+
+def short_reply(rows):
+    return rows[:-1]
+
+
+def duplicate_index(rows):
+    rows[0].index = rows[1].index
+    return rows
+
+
+def out_of_range_index(rows):
+    rows[0].index = len(rows)
+    return rows
+
+
+def wrong_dimension(rows):
+    rows[0].embedding = rows[0].embedding[:-1]
+    return rows
+
+
+def empty_vector(rows):
+    rows[0].embedding = []
+    return rows
+
+
+class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.pool = PoolFixture()
+        self.set_hash = AsyncMock()
+        self.purge = AsyncMock()
+        self.extracted = {"parties": [], "all_entities": [], "confidence": .9,
+                          "extraction_coverage": {"status": "complete"}}
+        self.entity_text = None
+
+    def run_document(self, provider, content, *, entities=()):
+        async def resolve(doc_id, node, doc_type, extracted, *, bindings):
+            for uuid, name, kind, description in entities:
+                bindings.resolved[name] = ResolvedEntity(uuid, kind, name, description)
+        patches = [
+            patch.object(store, "pool", self.pool),
+            patch.object(store.openai, "embeddings", provider),
+            patch.object(pipeline.paperless_client, "get_skip_tag_ids", AsyncMock(return_value=set())),
+            patch.object(pipeline.paperless_client, "has_any_tag", return_value=False),
+            patch.object(store, "get_doc_hash", AsyncMock(return_value=None)),
+            patch.object(store, "get_ingestion_fingerprints", AsyncMock(return_value={})),
+            patch.object(store, "delete_doc_hash", AsyncMock()),
+            patch.object(store, "delete_extraction_failure", AsyncMock()),
+            patch.object(store, "record_extraction_failure", AsyncMock()),
+            patch.object(store, "set_doc_hash", self.set_hash),
+            patch.object(pipeline, "purge_document_index", self.purge),
+            patch.object(pipeline.graph_store, "create_document_node", AsyncMock(return_value="1")),
+            patch.object(pipeline.classifier, "classify", AsyncMock(return_value={"doc_type": "general", "confidence": 1.0})),
+            patch.object(pipeline.extractor, "extract", AsyncMock(return_value=self.extracted)),
+            patch.object(pipeline, "_generate_document_summary", AsyncMock(return_value="Synthetic summary")),
+            patch.object(pipeline, "_process_extraction", resolve),
+            patch.object(pipeline, "_process_implied_relationships", AsyncMock()),
+            patch.object(pipeline, "invalidate_on_sync"),
+            patch("app.retry.asyncio.sleep", AsyncMock()),
+        ]
+        class Stack:
+            async def run(inner):
+                for item in patches:
+                    item.start()
+                try:
+                    return await pipeline.process_document({"id": 7, "title": "Synthetic", "content": content})
+                finally:
+                    for item in reversed(patches):
+                        item.stop()
+        return Stack().run()
+
+    async def test_ten_chunk_document_sends_one_chunk_request_with_each_vector_on_its_own_chunk(self):
+        content = long_document()
+        chunks = chunk_text(content, chunk_size=4000, overlap=800)
+        self.assertEqual(len(chunks), 10)
+        provider = ProviderFixture()
+        result = await self.run_document(provider, content)
+        self.assertEqual(result["status"], "processed", result)
+        self.assertEqual(len(provider.requests), 1)  # ten chunks and the summary share one request
+        texts = provider.requests[0]
+        self.assertEqual(len(texts), 11)
+        stored = [w for w in self.pool.writes if w[0] == "document"]
+        self.assertEqual([w[2] for w in stored], list(range(10)) + [9999])
+        for _, _, index, text, vector in stored:
+            self.assertEqual(vector, vector_for(text))
+            self.assertEqual(len(vector), EMBEDDING_DIMENSIONS)
+        self.assertEqual([w[3] for w in stored], texts)
+        self.set_hash.assert_awaited_once()
+
+    async def test_entity_vectors_use_one_request_and_match_the_per_item_text(self):
+        entities = [(f"uuid-{i}", f"Synthetic Entity {i}", "Organization", f"Description {i}") for i in range(10)]
+        provider = ProviderFixture()
+        result = await self.run_document(provider, "Short source text.", entities=entities)
+        self.assertEqual(result["status"], "processed", result)
+        entity_requests = [r for r in provider.requests if any("type: Organization" in t for t in r)]
+        self.assertEqual(len(entity_requests), 1)
+        stored = [w for w in self.pool.writes if w[0] == "entity"]
+        self.assertEqual([w[1] for w in stored], [e[0] for e in entities])
+        for (uuid, name, kind, description), (_, _, _, vector) in zip(entities, stored):
+            content = f"{name} | {kind.lower()} | {description} | from doc 7"
+            expected = vector_for(f"{name} | type: {kind} | {content}")  # generate_rich_embedding's text
+            self.assertEqual(vector, expected)
+
+    async def test_batch_matches_per_item_vectors_by_input_order_and_dimension(self):
+        provider = ProviderFixture()
+        texts = [f"input {i} " + "x" * i for i in range(5)] + ["y" * 30000]
+        with patch.object(store.openai, "embeddings", provider):
+            batch = await store.generate_embeddings(texts)
+            single = [await store.generate_embedding(text) for text in texts]
+        self.assertEqual(batch, single)
+        self.assertEqual(batch[-1], vector_for("y" * 24000))  # same cut as a per-item request
+        self.assertTrue(all(len(v) == EMBEDDING_DIMENSIONS for v in batch))
+
+    async def test_requests_stay_within_the_batch_size_and_keep_order(self):
+        provider = ProviderFixture()
+        texts = [f"input {i}" for i in range(70)]
+        with patch.object(store.openai, "embeddings", provider):
+            batch = await store.generate_embeddings(texts)
+        self.assertEqual([len(r) for r in provider.requests], [32, 32, 6])
+        self.assertEqual(batch, [vector_for(t) for t in texts])
+        with patch.object(store.openai, "embeddings", provider):
+            self.assertEqual(await store.generate_embeddings([]), [])
+        self.assertEqual(len(provider.requests), 3)
+
+    async def test_invalid_replies_attach_no_vector_and_never_mark_the_document_complete(self):
+        for corrupt in (short_reply, duplicate_index, out_of_range_index, wrong_dimension, empty_vector):
+            with self.subTest(corrupt=corrupt.__name__):
+                self.pool.writes.clear()
+                self.set_hash.reset_mock()
+                self.purge.reset_mock()
+                result = await self.run_document(ProviderFixture(corrupt), long_document())
+                self.assertEqual(result["status"], "error", result)
+                self.assertEqual(self.pool.writes, [])
+                self.purge.assert_not_awaited()  # the previous index stays usable
+                self.set_hash.assert_not_awaited()
+
+    async def test_an_invalid_entity_reply_writes_no_entity_and_never_marks_the_document_complete(self):
+        entities = [(f"uuid-{i}", f"Synthetic Entity {i}", "Organization", "d") for i in range(3)]
+        def corrupt_entities(rows):
+            return short_reply(rows) if len(rows) == 3 else rows
+        result = await self.run_document(ProviderFixture(corrupt_entities), "Short source text.", entities=entities)
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual([w for w in self.pool.writes if w[0] == "entity"], [])
+        self.set_hash.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()

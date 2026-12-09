@@ -24,7 +24,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Entity steward**: A conservative reviewer that records merge, split, or ignore suggestions. Suggestions are distinct from the mutations performed by entity resolution or an explicit merge. Its automatic merge pass is in shadow mode by default: it records `suggest_auto_merge`, with the key that matched, for each exact-duplicate pair that passes the gate and merges nothing. Only the setting `on` lets it merge such a pair, as `auto_merged`, and each merge can be undone from the merge journal. Its agent review can block an automatic merge but never authorize one.
 
-**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures.
+**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures. Ingestion embeds a document's chunks in one provider request, and a document's entities in another, each split at 32 inputs; a reply that is short, repeats an index or has a wrong-sized vector fails the document before its completion marker, and resolver-time entity vectors are still requested one by one.
 
 **Hybrid retrieval**: Combining vector, keyword, and graph evidence for a question, with additional planning and expansion depending on query mode.
 

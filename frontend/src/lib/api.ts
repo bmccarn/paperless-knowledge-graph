@@ -8,9 +8,20 @@ import { parseDocumentDate } from "@/lib/answer-state";
 export const API_URL = "/api";
 
 export class ApiError extends Error {
-  constructor(public status: number, detail: string) {
+  constructor(public status: number, public detail: string) {
     super(`API error: ${status} ${detail}`);
   }
+}
+
+/** The error response's text `detail`, or its status text. */
+async function rejectionDetail(res: Response) {
+  try {
+    const body = await res.json();
+    if (typeof body?.detail === "string") return body.detail.slice(0, 1200);
+  } catch {
+    // Non-JSON upstream failures still retain their HTTP status.
+  }
+  return res.statusText;
 }
 
 export async function apiFetch(path: string, options?: RequestInit) {
@@ -21,16 +32,7 @@ export async function apiFetch(path: string, options?: RequestInit) {
       ...options?.headers,
     },
   });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const body = await res.json();
-      if (typeof body?.detail === "string") detail = body.detail.slice(0, 1200);
-    } catch {
-      // Non-JSON upstream failures still retain their HTTP status.
-    }
-    throw new ApiError(res.status, detail);
-  }
+  if (!res.ok) throw new ApiError(res.status, await rejectionDetail(res));
   return res.json();
 }
 
@@ -128,12 +130,11 @@ export async function* postQueryStream(question: string, conversationId?: string
   });
 
   if (response.status === 409) {
-    const body = await response.json().catch(() => null);
+    const body = await response.clone().json().catch(() => null);
     if (typeof body?.detail?.reason === "string") throw new AttemptConflict(body.detail);
   }
-  if (!response.ok) {
-    throw new Error(`Stream error: ${response.status} ${response.statusText}`);
-  }
+  // A rejected request carries the server's public detail, which the page shows.
+  if (!response.ok) throw new ApiError(response.status, await rejectionDetail(response));
   onAccepted?.();
 
   const reader = response.body?.getReader();
@@ -193,6 +194,8 @@ export interface AttemptStatus {
   elapsed_ms: number;
   question: { message_id: string; content: string };
   assistant_message_id: string | null;
+  /** With `failed`: the public failure text the server saved. */
+  error?: string | null;
 }
 
 /** The conversation's latest Ask attempt, or the named one. A 404 ApiError means there is none. */

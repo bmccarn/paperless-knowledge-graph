@@ -17,6 +17,7 @@ after(() => browser?.close());
 
 const STEP = "Synthetic source audit in progress";
 const FAILED = "The answer failed. Your question was not answered.";
+const SAVED_FAILURE = "The query failed. Please try again.";
 
 /** A context that counts question sends, conversation creations and title generations. */
 async function counted(t, options = {}) {
@@ -289,15 +290,15 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   await composer.press("Enter");
   await status.getByText(STEP).waitFor();
   await page.goto(`${base}/documents`);
-  // The safe-error example from issue #76: the live stream error names a model route failure.
+  // The reader was away, so it sees the saved public failure, not the live stream error.
   await control(context, { finish: "fail", message: "model route unavailable" });
   await page.goto(`${base}/query`);
   const failedTurn = page.getByRole("article", { name: "Answer" }).nth(1);
-  await failedTurn.getByText(FAILED, { exact: true }).waitFor();
-  const turns = await page.locator("h2.question, article[aria-label=Answer]").evaluateAll(nodes => nodes.map(node => node.tagName === "H2" ? node.textContent : node.textContent.includes("The answer failed") ? "failed" : "answer"));
+  await failedTurn.getByText(SAVED_FAILURE, { exact: true }).waitFor();
+  const turns = await page.locator("h2.question, article[aria-label=Answer]").evaluateAll(nodes => nodes.map(node => node.tagName === "H2" ? node.textContent : node.textContent.includes("The query failed") ? "failed" : "answer"));
   assert.deepEqual(turns, ["What premium does the January statement list?", "answer", "Failing question hold", "failed"]);
   assert.equal(await page.getByText(/Connection lost/).count(), 0, "A failure is not shown as a lost connection (issue #76)");
-  assert.equal(await page.getByText("model route unavailable").count(), 0, "Live stream error details stay with issue #76");
+  assert.equal(await page.getByText("model route unavailable").count(), 0, "A reader that was away sees only the saved failure");
   assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 1, "The latest tracked failure offers Retry");
   await ready();
   await composer.fill("What premium does the January statement list?");
@@ -323,6 +324,32 @@ test("an outcome reached while away shows on its own turn, and reads resume afte
   await ready();
   assert.equal(counts.streams, 4, "Reconnecting never sends the question again");
   assert.equal(counts.titles, titles, "An arriving reader starts no title generation");
+});
+
+test("a stream error shows its reason once, and a second reader sees only the saved failure (issue #76)", async t => {
+  const { context, counts } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready, status } = await askPage(context);
+  await page.goto(`${base}/query`);
+  await ready();
+  await composer.fill("Reported failure hold");
+  await composer.press("Enter");
+  await status.getByText(STEP).waitFor();
+  const conversation = await currentConversation(page);
+  await control(context, { finish: "fail", message: "model route unavailable" });
+  const failedTurn = page.getByRole("article", { name: "Answer" });
+  await failedTurn.getByText("model route unavailable", { exact: true }).waitFor();
+  await ready();
+  assert.equal(await page.getByText("model route unavailable").count(), 1, "The reason shows once");
+  assert.equal(await page.getByText(/Connection lost|still be processing|Reconnecting/).count(), 0, "A reported failure is not a lost connection");
+  assert.equal(await failedTurn.getByRole("button", { name: "Retry" }).count(), 1, "A tracked failure offers Retry");
+  assert.equal(counts.streams, 1);
+
+  const { context: other } = await counted(t);
+  const second = await askPage(other);
+  await second.page.goto(`${base}/query?conversation=${conversation}`);
+  await second.page.getByRole("article", { name: "Answer" }).getByText(SAVED_FAILURE, { exact: true }).waitFor();
+  assert.equal(await second.page.getByText("model route unavailable").count(), 0, "A second reader sees only the saved failure");
 });
 
 test("Retry of a tracked failure reuses its turn and keeps a matching unsent draft through acceptance and reload", async t => {

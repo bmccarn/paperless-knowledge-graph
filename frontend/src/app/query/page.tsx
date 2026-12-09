@@ -161,6 +161,8 @@ interface Message {
   failed?: boolean;
   /** With `failed`: the server lost the worker before it answered. */
   interrupted?: boolean;
+  /** With `failed`: the server's public failure text; without it the page shows a generic failure. */
+  failure?: string;
   /** With `failed`: the tracked attempt that Retry runs again, with its submitted settings. */
   attempt?: RetryTarget;
   cached?: boolean;
@@ -235,7 +237,7 @@ function withFailure(messages: Message[], status: AttemptStatus | null): Message
   const at = messages.findIndex(m => m.id === status.question.message_id);
   if (at < 0 || messages[at + 1]?.role === "assistant") return messages;
   const outcome: Message = { role: "assistant", content: "", failed: true, interrupted: status.state === "interrupted",
-    attempt: { id: status.attempt_id, mode: status.mode, model: status.model } };
+    failure: status.error || undefined, attempt: { id: status.attempt_id, mode: status.mode, model: status.model } };
   return [...messages.slice(0, at + 1), outcome, ...messages.slice(at + 1)];
 }
 
@@ -560,6 +562,8 @@ function QueryContent() {
     const startTime = Date.now();
     let completed = false;
     let submissionId = "";
+    // The server's public failure text for this send: a stream error event or a rejected request.
+    let reported = "";
     // Accumulates the final answer and its trust artifacts; nothing shows until the complete event.
     const acc: Message = {
       role: "assistant", content: "", sources: [], cached: false,
@@ -613,7 +617,8 @@ function QueryContent() {
             acc.source_dates = event.source_dates;
             break;
           case "error":
-            throw new Error(event.message || "Stream error");
+            reported = event.message || "";
+            throw new Error(reported || "Stream error");
         }
       }
 
@@ -646,6 +651,7 @@ function QueryContent() {
       }
     } catch (e) {
       if (!isCurrent()) return;
+      if (e instanceof ApiError) reported = e.detail;
       // The server decides what happened: read the attempt instead of guessing from the broken stream.
       let attemptId: string | undefined = submissionId || undefined;
       if (e instanceof AttemptConflict) {
@@ -665,7 +671,9 @@ function QueryContent() {
           if (status === undefined) return;
           if (status) {
             if (status.attempt_id === submissionId) { settlePending(convId, submissionId); if (!retry) accepted(convId, q); }
-            await showOutcome(convId, newMessages, status, isCurrent);
+            // The live text of this send's own failure is the saved text; show it as received.
+            const own = reported && status.state === "failed" && status.attempt_id === submissionId;
+            await showOutcome(convId, newMessages, own ? { ...status, error: reported } : status, isCurrent);
             if (isCurrent()) { clearStream(); loadConversations(); }
             return;
           }
@@ -673,7 +681,7 @@ function QueryContent() {
         if (!isCurrent()) return;
       }
       // Not accepted: the composer keeps the question, and Retry resends it with the same submission ID.
-      setMessages(withOutcome({ role: "assistant", content: "", failed: true, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
+      setMessages(withOutcome({ role: "assistant", content: "", failed: true, failure: reported || undefined, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
       clearStream();
     } finally {
       if (isCurrent()) { busy.current = false; setLoading(false); }

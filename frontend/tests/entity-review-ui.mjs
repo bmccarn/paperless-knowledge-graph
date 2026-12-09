@@ -135,6 +135,62 @@ try {
   assert.equal(await recent.getByText('Undone', { exact: true }).count(), 2);
   record('entity_recent_merge_undo_sends_once_and_marks_the_merge_undone');
 
+  // The backend refuses graph mutations until the post-merge steward task ends, so the page waits for it.
+  assert.equal((await context.request.post(`${base}/api/_fixture/reset`)).status(), 200);
+  await page.reload();
+  await candidate('Cedar Lab 1').waitFor();
+  const withSteward = async id => page.route('**/api/entity-review/merge', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), steward_task_id: id } });
+  });
+  const runSteward = page.getByRole('button', { name: 'Run steward', exact: true });
+  const enabledControls = async () => [
+    ...await queue.getByRole('button').evaluateAll(buttons => buttons.filter(button => !button.disabled).map(button => button.textContent)),
+    ...(await toasts.getByRole('button', { name: 'Undo', exact: true }).isEnabled() ? ['toast Undo'] : []),
+    ...(await runSteward.isEnabled() ? ['Run steward'] : []),
+  ];
+  const candidateLoads = [];
+  page.on('request', request => { if (new URL(request.url()).pathname === '/api/entity-review/candidates') candidateLoads.push(Date.now()); });
+
+  // The task runs for two polls, then completes: every control stays locked until then.
+  await withSteward('steward-running');
+  let polls = 0, enabledWhileRunning, loadsAtLastPoll, settledAt;
+  await page.route('**/api/task/steward-running', async route => {
+    polls += 1;
+    if (polls < 3) return route.fulfill({ json: { status: 'running' } });
+    enabledWhileRunning = await enabledControls();
+    loadsAtLastPoll = candidateLoads.length;
+    settledAt = Date.now();
+    return route.fulfill({ json: { status: 'completed', result: { reviewed_count: 1 } } });
+  });
+  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  await page.getByRole('status').getByText('Steward reviewing the merge. Actions unlock when it finishes.', { exact: true }).waitFor();
+  assert.deepEqual(await enabledControls(), []);
+  await page.getByRole('status').getByText('Steward reviewing', { exact: false }).waitFor({ state: 'detached', timeout: 15000 });
+  assert.equal(polls, 3);
+  assert.deepEqual(enabledWhileRunning, []);
+  assert.ok(await mergeButtons.first().isEnabled());
+  assert.ok(await runSteward.isEnabled());
+  assert.ok(candidateLoads.length > loadsAtLastPoll, 'candidates reload after the steward settles');
+  assert.ok(candidateLoads.at(-1) >= settledAt);
+  await page.unroute('**/api/task/steward-running');
+  await page.unroute('**/api/entity-review/merge');
+  record('entity_merge_keeps_actions_locked_until_the_steward_task_completes');
+
+  // A failed steward reports its error; the merge itself is already committed.
+  await withSteward('steward-failed');
+  await page.route('**/api/task/steward-failed', route => route.fulfill({ json: { status: 'failed', error: 'Synthetic steward failure' } }));
+  await candidate('Cedar Lab 2').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  await page.getByRole('alert').getByText('Merge saved, but the steward failed: Synthetic steward failure', { exact: true }).waitFor();
+  await candidate('Cedar Lab 2').waitFor({ state: 'detached' });
+  await recent.getByText('Cedar Laboratory 2', { exact: false }).waitFor();
+  assert.ok(await mergeButtons.first().isEnabled());
+  await page.unroute('**/api/task/steward-failed');
+  await page.unroute('**/api/entity-review/merge');
+  record('entity_merge_reports_a_failed_steward_and_keeps_the_committed_merge');
+
   // A merge whose undo hit a conflict shows that status instead of Undo.
   await page.route('**/api/entity-review/merges', route => route.fulfill({ json: { merges: [
     { merge_id: 'synthetic-conflict', primary_uuid: 'synthetic-review-9-left', duplicate_uuid: 'synthetic-review-9-right',

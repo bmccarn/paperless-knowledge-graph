@@ -191,6 +191,17 @@ export default function EntityReviewPage() {
       const result = await fn();
       setCandidates((prev) => prev.filter((candidate) => pairKey(candidate) !== key));
       done(result);
+      // The backend refuses every graph mutation (409) until the post-merge steward task ends, so stay locked.
+      const stewardTaskId = (result as { steward_task_id?: string } | null)?.steward_task_id;
+      if (stewardTaskId) {
+        setNotice({ kind: "info", text: "Steward reviewing the merge. Actions unlock when it finishes." });
+        try {
+          await waitForTask(stewardTaskId);
+          setNotice(null);
+        } catch (err) {
+          setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });
+        }
+      }
       void load(false);
       void loadMerges();
     } catch (err) {
@@ -254,7 +265,7 @@ export default function EntityReviewPage() {
             </p>
           </div>
           <div className="flex gap-2">
-            <Button onClick={runSteward} disabled={loading || stewardRunning} loading={stewardRunning} variant="secondary" size="sm">
+            <Button onClick={runSteward} disabled={loading || stewardRunning || locked} loading={stewardRunning} variant="secondary" size="sm">
               <GitMerge />
               Run steward
             </Button>

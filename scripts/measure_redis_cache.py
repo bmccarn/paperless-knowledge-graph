@@ -11,6 +11,7 @@ import argparse
 import statistics
 import time
 from urllib.parse import urlparse
+import uuid
 
 from tests.runtime import configure_test_environment  # noqa: E402
 
@@ -70,7 +71,9 @@ def main() -> int:
     import redis
     raw = redis.Redis.from_url(args.redis_url)
     counted = CountingRedis(raw)
-    cache, n = RedisCache(counted, PREFIX), args.iterations
+    # A fresh prefix per run keeps concurrent runs and other keys out of this run's cleanup.
+    prefix = f"{PREFIX}-{uuid.uuid4().hex}"
+    cache, n = RedisCache(counted, prefix), args.iterations
     try:
         cache.clear()
         cache.set("warm", VALUE)
@@ -86,7 +89,7 @@ def main() -> int:
         generation = CorpusGeneration(counted)
         measure("corpus generation get", counted, lambda i: generation.get(), n)
     finally:
-        keys = list(raw.scan_iter(match=f"{PREFIX}:*"))
+        keys = list(raw.scan_iter(match=f"{prefix}:*"))
         if keys:
             raw.delete(*keys)
         raw.close()

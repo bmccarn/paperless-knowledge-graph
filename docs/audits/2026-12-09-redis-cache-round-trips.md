@@ -8,7 +8,7 @@ No code change. `RedisCache` spends two Redis round trips on each `get` and `set
 
 ## Method
 
-`scripts/measure_redis_cache.py` runs each operation 2,000 times against a disposable local Redis 7.4 (`redis:7-alpine`, loopback only, redis-py 8.1.0). A wrapper counts the commands the client sends. Each command is one round trip, because the cache uses no pipelines. The server's own `INFO commandstats` agreed with the wrapper on a 100-iteration run (703 `GET`, 101 `SETEX`, 101 `INCRBY`, 101 `DEL`, 100 `PING`; the `DEL` count is 100 evictions and one cleanup).
+`scripts/measure_redis_cache.py` runs each operation 2,000 times against a disposable local Redis 7.4 (`redis:7-alpine`, loopback only, redis-py 8.1.0). A wrapper counts the commands the client sends. Each command is one round trip, because the cache uses no pipelines. Each run writes under its own random key prefix and deletes only that prefix on exit, so concurrent runs and other keys on the same Redis are left alone. The server's own `INFO commandstats` agreed with the wrapper on a 100-iteration run (703 `GET`, 101 `SETEX`, 101 `INCRBY`, 101 `DEL`, 100 `PING`; the `DEL` count is 100 evictions and one cleanup).
 
 ```
 python3 -m scripts.measure_redis_cache --redis-url redis://127.0.0.1:6379/15

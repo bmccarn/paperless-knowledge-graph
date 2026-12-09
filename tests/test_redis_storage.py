@@ -119,6 +119,27 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["finalization"]["disposition"], "corpus_changed")
                 self.assertNotIn("321", result["answer"])
 
+    async def test_measurement_runs_do_not_touch_each_others_or_older_keys(self):
+        import sys
+        old = ["measure-redis-cache:namespace", "measure-redis-cache:v0:sentinel"]
+        for key in old:
+            await asyncio.to_thread(self.client.set, key, "keep")
+        command = [sys.executable, "-m", "scripts.measure_redis_cache", "--iterations", "20",
+                   "--redis-url", os.environ["REDIS_TEST_URL"]]
+        try:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            runs = [await asyncio.create_subprocess_exec(*command, cwd=root, stdout=asyncio.subprocess.PIPE,
+                                                         stderr=asyncio.subprocess.DEVNULL) for _ in range(2)]
+            outputs = [(await run.communicate())[0].decode() for run in runs]
+            self.assertEqual([run.returncode for run in runs], [0, 0])
+            for output in outputs:
+                self.assertIn("get hit                round_trips/op=2.00", output)
+            self.assertEqual([await asyncio.to_thread(self.client.get, key) for key in old], [b"keep"] * 2)
+            self.assertEqual(await asyncio.to_thread(
+                lambda: list(self.client.scan_iter(match="measure-redis-cache-*"))), [])
+        finally:
+            await asyncio.to_thread(self.client.delete, *old)
+
     async def test_shared_corpus_generation(self):
         first, second = CorpusGeneration(self.client), CorpusGeneration(self.client)
         before = await asyncio.to_thread(second.get)

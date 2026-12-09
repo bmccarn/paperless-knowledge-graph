@@ -6,7 +6,7 @@ import { Check, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
-import { GRAPH_VIEWS, graphNavigation, keyedView, parseGraphState, rovingIndex, type GraphView, type GraphViewInfo } from "@/lib/graph-url-state";
+import { GRAPH_VIEWS, graphNavigation, keyedView, parseGraphState, phoneViewChange, rovingIndex, type GraphView, type GraphViewInfo } from "@/lib/graph-url-state";
 
 const NO_FOCUS = "Pick an entity on the map or search first.";
 const keyOf = (id: GraphView) => GRAPH_VIEWS.findIndex(view => view.id === id) + 1;
@@ -141,7 +141,10 @@ export function useViewKeys() {
       const controls = Array.from(document.querySelectorAll<HTMLElement>("[data-graph-view]"))
         .filter(control => control.getClientRects().length);
       (controls.find(control => control.dataset.graphView === view) ?? controls.find(control => control.dataset.graphView === "sheet"))?.focus();
-      router.push(graphNavigation(current, { view }).href, { scroll: false });
+      // Below 768 px a view key does what the View sheet does: Table opens the Links tab.
+      const phone = window.matchMedia("(max-width: 767px)").matches;
+      const { href, method } = graphNavigation(current, phone ? phoneViewChange(view) : { view });
+      router[method](href, { scroll: false });
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);

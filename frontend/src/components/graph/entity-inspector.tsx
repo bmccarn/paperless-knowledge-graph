@@ -31,7 +31,7 @@ const DOCUMENT_ROWS = 5;
 const GROUP_ROWS = 10;
 
 const familyName = (family: string) => FAMILIES.find(([key]) => key === family)?.[1] ?? "Other";
-const askHref = (name: string) => `/query?draft=${encodeURIComponent(askAbout(name))}`;
+export const askHref = (name: string) => `/query?draft=${encodeURIComponent(askAbout(name))}`;
 const heading = "mt-6 mb-2 label-13 font-semibold text-fg";
 
 interface RowEvents {
@@ -97,7 +97,7 @@ export function LinkRow({ link, onSelectLink, onFocusRow }: { link: SummaryLink 
   );
 }
 
-function DocumentList({ documents, limit }: { documents: SummaryDocument[]; limit: number }) {
+export function DocumentList({ documents, limit }: { documents: SummaryDocument[]; limit: number }) {
   const [all, setAll] = useState(false);
   return (
     <>
@@ -159,26 +159,19 @@ function Actions({ name, children }: { name: string; children?: ReactNode }) {
   );
 }
 
-/** The focus entity: kind, name, aliases, actions, key facts, support summary, links by family and documents. */
-export function FocusInspector({ summary, onClose, onOpenTable, ...events }: { summary: NodeSummary; onClose?: () => void; onOpenTable: () => void } & RowEvents) {
+/** The focus entity's kind, name, aliases, actions, key facts and support summary. "facts" leaves out the support summary. */
+export function EntityFacts({ summary, detail = "full", children }: { summary: NodeSummary; detail?: "full" | "facts"; children?: ReactNode }) {
   const { focus } = summary;
   const name = entityName(focus);
-  const documents = documentsByDate(summary);
   const facts = keyFacts(summary);
-  const groups = linksByFamily(summary);
   return (
-    <Shell label={`Inspector: ${name}`} onClose={onClose}>
+    <>
       <p className="flex items-center label-12 text-fg-muted">
         <KindShape label={focus.label} className="label-12 text-fg-muted" />{focus.is_owner && ", the archive owner"}
       </p>
       <h2 className="mt-2 mb-1 page-title break-words pr-8">{name}</h2>
       {focus.aliases.length > 0 && <p className="label-13 text-fg-muted">Also {focus.aliases.join(", ")}</p>}
-      <Actions name={name}>
-        <Button variant="outline" asChild>
-          <Link href={`/documents?entity=${encodeURIComponent(focus.id)}`}><FileText /><span className="tabular-nums">{plural(documents.length, "document")}</span></Link>
-        </Button>
-        <Button variant="outline" onClick={onOpenTable}>Open in table</Button>
-      </Actions>
+      <Actions name={name}>{children}</Actions>
       {facts.length > 0 && (
         <>
           <h3 className={heading}>Key facts</h3>
@@ -193,7 +186,24 @@ export function FocusInspector({ summary, onClose, onOpenTable, ...events }: { s
           </dl>
         </>
       )}
-      <p className="mt-3 copy-14 text-fg-muted">{supportSummary(summary)}</p>
+      {detail === "full" && <p className="mt-3 copy-14 text-fg-muted">{supportSummary(summary)}</p>}
+    </>
+  );
+}
+
+/** The focus entity: kind, name, aliases, actions, key facts, support summary, links by family and documents. */
+export function FocusInspector({ summary, onClose, onOpenTable, ...events }: { summary: NodeSummary; onClose?: () => void; onOpenTable: () => void } & RowEvents) {
+  const name = entityName(summary.focus);
+  const documents = documentsByDate(summary);
+  const groups = linksByFamily(summary);
+  return (
+    <Shell label={`Inspector: ${name}`} onClose={onClose}>
+      <EntityFacts summary={summary}>
+        <Button variant="outline" asChild>
+          <Link href={`/documents?entity=${encodeURIComponent(summary.focus.id)}`}><FileText /><span className="tabular-nums">{plural(documents.length, "document")}</span></Link>
+        </Button>
+        <Button variant="outline" onClick={onOpenTable}>Open in table</Button>
+      </EntityFacts>
       {summary.owner_duplicates.length > 0 && (
         <>
           <h3 className={heading}>Possible duplicates of this entity</h3>

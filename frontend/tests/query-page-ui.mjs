@@ -417,7 +417,7 @@ test("a rejected Send keeps its draft and an accepted Send clears only that draf
     ? route.fulfill({ status: 503, json: { detail: "busy" } })
     : route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ type: "complete", answer: "Synthetic accepted answer", sources: [], follow_up_suggestions: ["Synthetic follow-up?"] })}\n\n` }));
   await send();
-  await page.getByText("The answer failed. Your question was not answered.").waitFor();
+  await page.getByText("busy", { exact: true }).waitFor();
   await ready();
   assert.equal(await composer.inputValue(), question, "A rejected Send keeps the text");
   await page.getByRole("list", { name: "Saved conversations" }).getByRole("listitem").first().waitFor();

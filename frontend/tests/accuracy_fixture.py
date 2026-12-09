@@ -1036,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows += [{**row, 'evidence_doc_count': 1, 'matched_alias': None, 'is_owner': False, 'owner_match': False}
                              for row in record_rows(query)]
                     if get('sort') == 'documents':
-                        rows.sort(key=lambda row: (-row['evidence_doc_count'], row['properties']['name'].lower()))
+                        rows.sort(key=lambda row: (-row['evidence_doc_count'], backend_name(row['properties']).lower()))
                     else:
                         # Relevance ties fall back to the uuid, as in the backend; an empty query lists nothing.
                         rows = sorted(rows, key=lambda row: row['properties']['uuid']) if query else []

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 from tests.runtime import configure_test_environment
 configure_test_environment()
 from app import pipeline
+from app.entity_bindings import DocumentBindings
 from app.entity_decisions import entity_identity
 from app.entity_policy import auto_merge_blocker, auto_merge_key
 from app.record_names import RECORD_LABELS, record_description, record_display_name, record_label
@@ -88,7 +89,7 @@ class IdentityIsUntouchedTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auto_merge_key(props, label), "")
             self.assertEqual(auto_merge_blocker(left, right, label, 2), "label")
 
-    async def test_ingestion_writes_a_display_name_and_vector_but_no_name_or_binding(self):
+    async def test_ingestion_writes_a_display_name_but_no_name_or_binding_and_embeds_after_the_document(self):
         created = []
 
         class Graph:
@@ -96,22 +97,27 @@ class IdentityIsUntouchedTests(unittest.IsolatedAsyncioTestCase):
                 created.append((label, props))
                 return f"node-{len(created)}"
 
-        resolve = AsyncMock()
-        embed = AsyncMock()
-        with patch.object(pipeline, "graph_store", Graph()), patch.object(pipeline, "_create_relationship", AsyncMock()), \
-                patch.object(pipeline.entity_resolver, "resolve", resolve), \
-                patch.object(pipeline.embeddings_store, "store_entity_embedding", embed):
-            fields = {"policy_number": "KT-9030", "coverage_type": "auto", "provider": "", "premium": ""}
-            for _ in range(2):  # two records with one display name
-                await pipeline._attach("doc", "InsurancePolicy", fields, {"source_doc": 1})
-            await pipeline._attach("doc", "Contract", {"type": "", "effective_date": ""}, {"source_doc": 1})
+        resolve, embed = AsyncMock(), AsyncMock()
+        bindings = DocumentBindings(1, {}, "", None)
+        token = pipeline._document_bindings.set(bindings)
+        try:
+            with patch.object(pipeline, "graph_store", Graph()), patch.object(pipeline, "_create_relationship", AsyncMock()), \
+                    patch.object(pipeline.entity_resolver, "resolve", resolve), \
+                    patch.object(pipeline.embeddings_store, "store_entity_embedding", embed):
+                fields = {"policy_number": "KT-9030", "coverage_type": "auto", "provider": "", "premium": ""}
+                for _ in range(2):  # two records with one display name
+                    await pipeline._attach("doc", "InsurancePolicy", fields, {"source_doc": 1})
+                await pipeline._attach("doc", "Contract", {"type": "", "effective_date": ""}, {"source_doc": 1})
+                embed.assert_not_awaited()  # a failed model call must not abort the write before the document's own vectors
+                await pipeline._store_entity_embeddings(1, bindings)
+        finally:
+            pipeline._document_bindings.reset(token)
         self.assertEqual([props.get("display_name") for _, props in created], ["Policy KT-9030 · Auto"] * 2 + [None])
         self.assertTrue(all("name" not in props for _, props in created))
         self.assertEqual([call.args[0] for call in embed.await_args_list], ["node-1", "node-2"])  # a nameless Contract has no vector
         self.assertEqual(embed.await_args_list[0].args[1:3], ("Policy KT-9030 · Auto", "InsurancePolicy"))
         self.assertIn("policy number: KT-9030", embed.await_args_list[0].args[3])
         resolve.assert_not_awaited()  # no name-based identity lookup happens for a record
-
 
 if __name__ == "__main__":
     unittest.main()

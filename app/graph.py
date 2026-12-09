@@ -13,6 +13,7 @@ from rapidfuzz import fuzz
 from app.config import settings
 from app.retry import retry_db
 from app.relationship_support import merge_support_properties, support_records
+from app.record_names import record_display_name, record_label
 from app.graph_fields import EVIDENCE_TYPES, HUB_LINKS, link_support, owner_matches
 from app.relationship_families import FAMILIES, classify_relationship
 
@@ -65,6 +66,12 @@ def _canonical(value) -> str:
     return json.dumps(value, sort_keys=True)
 
 
+def _comparable(image: dict) -> str:
+    """An image as canonical JSON without `display_name`, a field derived from other fields that a backfill may add later."""
+    return _canonical({**image, "nodes": [{**n, "props": {k: v for k, v in n["props"].items() if k != "display_name"}}
+                                          for n in image["nodes"]]})
+
+
 async def _entity_image(tx, uuids: list[str]) -> tuple[dict, dict]:
     """Nodes and incident edges as exact JSON, plus endpoint key -> elementId."""
     result = await tx.run("""MATCH (n) WHERE n.uuid IN $uuids
@@ -94,7 +101,7 @@ async def _entity_image(tx, uuids: list[str]) -> tuple[dict, dict]:
 
 def _merge_risk_flags(primary: dict, duplicate: dict, edges: list[dict]) -> list[str]:
     from app.entity_policy import extract_identifiers
-    skip = {"uuid", "name", "source_doc_ids", *MERGED_LIST_FIELDS}
+    skip = {"uuid", "name", "display_name", "source_doc_ids", *MERGED_LIST_FIELDS}
     flags = []
     if set(primary.get("source_doc_ids") or []) & set(duplicate.get("source_doc_ids") or []):
         flags.append("shared_source_document")
@@ -735,6 +742,10 @@ class GraphStore:
                 for source_node in nodes:
                     for alias in trusted_aliases(source_node["props"], kind, -1, ""):
                         records.append(json.dumps(human_alias_record(primary["props"]["name"], alias, kind, review_id, review_method=review_method), sort_keys=True))
+            # A record's display name follows the surviving fields, not whichever node had one.
+            props.pop("display_name", None)
+            if (kind := record_label(primary["labels"])) and (name := record_display_name(kind, props)):
+                props["display_name"] = name
             props["alias_records"] = list(dict.fromkeys(records))
             props["identity_hints"] = sorted({value for node in nodes for value in node["props"].get("identity_hints", [])})
 
@@ -798,10 +809,10 @@ class GraphStore:
             await tx.run("MATCH (n) WHERE n.uuid IN $uuids SET n.uuid = n.uuid", uuids=[primary_uuid, duplicate_uuid])
             current, ids = await _entity_image(tx, [primary_uuid, duplicate_uuid])
             if any(node["props"].get("uuid") == duplicate_uuid for node in current["nodes"]):
-                if _canonical(current) == _canonical({k: before[k] for k in ("nodes", "edges")}):
+                if _comparable(current) == _comparable({k: before[k] for k in ("nodes", "edges")}):
                     return "already_restored"
                 raise MergeDrift("The duplicate entity exists again in another state")
-            if not after or _canonical(current) != _canonical(after):
+            if not after or _comparable(current) != _comparable(after):
                 raise MergeDrift("The surviving entity changed after the merge")
             duplicate_key = _canonical({"uuid": duplicate_uuid})
             if any(_canonical(edge[end]) not in ids and _canonical(edge[end]) != duplicate_key

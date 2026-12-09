@@ -147,6 +147,27 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         again = await backfill_record_display_names(self.graph.driver, apply=True, batch_size=2)
         self.assertEqual((again["missing"], again["updated"]), (0, 0))
 
+    async def test_merging_addresses_names_the_survivor_from_its_own_fields(self):
+        survivor = await self.graph.create_node("Address", {"full_address": "14 Larkspur Court Springfield IL 62701"})
+        copy = await self.attach("Address", {"full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701"}, "LOCATED_AT")
+        merged = await self.graph.merge_entities(survivor, copy, merge_id=self.prefix + "m1")
+        self.assertEqual(merged["properties"]["display_name"], "14 Larkspur Court Springfield IL 62701")
+
+    async def test_undo_of_an_older_merge_ignores_a_display_name_the_backfill_added_later(self):
+        old_survivor = await self.graph.create_node("Address", {"full_address": "9 Pier St, Calder Bay 01234"})
+        old_copy = await self.graph.create_node("Address", {"full_address": "9 PIER ST CALDER BAY 01234"})
+        await self.graph.merge_entities(old_survivor, old_copy, merge_id=self.prefix + "m2")
+        # Merges made before display names existed have none in their after-image.
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n {uuid: $uuid}) REMOVE n.display_name", uuid=old_survivor)
+        await backfill_record_display_names(self.graph.driver, apply=True)
+        self.assertEqual((await self.graph.get_node(old_survivor))["properties"]["display_name"], "9 Pier St, Calder Bay 01234")
+        journal = await self.store.get_merge_journal(self.prefix + "m2")
+        for node in journal["after_image"]["nodes"]:
+            node["props"].pop("display_name", None)
+        self.assertEqual(await self.graph.unmerge_entities(journal), "restored")
+        self.assertEqual((await self.graph.get_node(old_copy))["properties"]["full_address"], "9 PIER ST CALDER BAY 01234")
+
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)
         lab = await self.graph.create_node("MedicalResult", LAB)

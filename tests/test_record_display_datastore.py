@@ -168,6 +168,14 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.graph.unmerge_entities(journal), "restored")
         self.assertEqual((await self.graph.get_node(old_copy))["properties"]["full_address"], "9 PIER ST CALDER BAY 01234")
 
+    async def test_reprocessing_a_document_removes_its_record_nodes_and_their_vectors(self):
+        lab = await self.attach("MedicalResult", LAB)
+        await self.store.store_entity_embedding(lab, "LDL cholesterol 131 mg/dL", "MedicalResult")
+        self.assertIsNotNone(await self.vector(lab))
+        await self.graph.delete_document_graph(DOC)
+        self.assertIsNone(await self.graph.get_node(lab))
+        self.assertIsNone(await self.vector(lab))
+
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)
         lab = await self.graph.create_node("MedicalResult", LAB)

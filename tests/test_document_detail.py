@@ -1,5 +1,6 @@
 """Document detail status codes through the full ASGI application, using synthetic stores only."""
 import unittest
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -23,19 +24,13 @@ class DocumentDetailTests(unittest.IsolatedAsyncioTestCase):
             main.embeddings_store: {"get_document_chunks": [], "get_document_processing_status": {"processed": True},
                                     "get_document_feedback": []},
         }
-        patches = []
-        for target, methods in stores.items():
-            for name, result in methods.items():
-                fake = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
-                patches.append(patch.object(target, name, fake))
-        for p in patches:
-            p.start()
-        try:
+        with ExitStack() as stack:
+            for target, methods in stores.items():
+                for name, result in methods.items():
+                    fake = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
+                    stack.enter_context(patch.object(target, name, fake))
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
                 return await client.get("/document/9/detail")
-        finally:
-            for p in patches:
-                p.stop()
 
     async def test_a_missing_document_is_404_without_upstream_text(self):
         response = await self.get(paperless=paperless_error(404))

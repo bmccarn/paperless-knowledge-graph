@@ -9,7 +9,7 @@ import json as _json
 from app.entity_bindings import DocumentBindings, ResolvedEntity
 
 from app.config import settings
-from app.paperless import paperless_client, PaperlessClient
+from app.paperless import ListingCancelled, paperless_client, PaperlessClient
 from app.classifier import classifier
 from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
@@ -899,33 +899,39 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     cancel_event = cancel_event or asyncio.Event()
     start_time = time.time()
     scan_started_at = datetime.now(timezone.utc)
-    skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True)
     last_sync = await embeddings_store.get_last_sync()
-    changed = [] if force else await paperless_client.get_all_documents(modified_after=last_sync)
-    # This reconciliation was already required for deletion detection. Use the
-    # same complete snapshot to discover interrupted replacements across stores.
-    all_docs = await paperless_client.get_all_documents()
-    indexable, held = paperless_client.partition_indexable_documents(all_docs, skip_tag_ids)
-    current = {int(doc["id"]): doc for doc in indexable}
-    graph_ids = await graph_store.get_all_document_ids()
-    embedding_ids = await embeddings_store.get_document_embedding_ids()
-    hash_ids = await embeddings_store.get_document_hash_ids()
-    complete_ids = graph_ids & embedding_ids & hash_ids
-    missing_ids = set(current) - complete_ids
-    fingerprints = await embeddings_store.get_ingestion_fingerprints()
-    changed_index_ids = {doc_id for doc_id, doc in current.items()
-                         if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
-    changed_ids = {int(doc["id"]) for doc in changed}
-    selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
-    deferred_ids = set()
-    if not force and selected_ids:
-        deferred_ids = deferred_extraction_ids(
-            await embeddings_store.get_extraction_failures(), {i: current[i] for i in selected_ids})
-        selected_ids -= deferred_ids
-    docs = [current[doc_id] for doc_id in sorted(selected_ids)]
-    force_ids = selected_ids if force else missing_ids
-    deleted_ids = (graph_ids | embedding_ids | hash_ids) - set(current)
-    held_ids = {int(doc["id"]) for doc in held}
+    try:
+        skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True, cancel_event=cancel_event)
+        changed = [] if force else await paperless_client.get_all_documents(
+            modified_after=last_sync, cancel_event=cancel_event)
+        # This reconciliation was already required for deletion detection. Use the
+        # same complete snapshot to discover interrupted replacements across stores.
+        all_docs = await paperless_client.get_all_documents(cancel_event=cancel_event)
+    except ListingCancelled:
+        # Cancel ended the listing, so nothing is selected: the usual cancelled result follows.
+        skip_tag_ids, docs, force_ids, deleted_ids, held, held_ids, deferred_ids = set(), [], set(), set(), [], set(), set()
+    else:
+        indexable, held = paperless_client.partition_indexable_documents(all_docs, skip_tag_ids)
+        current = {int(doc["id"]): doc for doc in indexable}
+        graph_ids = await graph_store.get_all_document_ids()
+        embedding_ids = await embeddings_store.get_document_embedding_ids()
+        hash_ids = await embeddings_store.get_document_hash_ids()
+        complete_ids = graph_ids & embedding_ids & hash_ids
+        missing_ids = set(current) - complete_ids
+        fingerprints = await embeddings_store.get_ingestion_fingerprints()
+        changed_index_ids = {doc_id for doc_id, doc in current.items()
+                             if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
+        changed_ids = {int(doc["id"]) for doc in changed}
+        selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
+        deferred_ids = set()
+        if not force and selected_ids:
+            deferred_ids = deferred_extraction_ids(
+                await embeddings_store.get_extraction_failures(), {i: current[i] for i in selected_ids})
+            selected_ids -= deferred_ids
+        docs = [current[doc_id] for doc_id in sorted(selected_ids)]
+        force_ids = selected_ids if force else missing_ids
+        deleted_ids = (graph_ids | embedding_ids | hash_ids) - set(current)
+        held_ids = {int(doc["id"]) for doc in held}
 
     if progress_callback:
         progress_callback("init", {"total_docs": len(docs) + len(deleted_ids)})

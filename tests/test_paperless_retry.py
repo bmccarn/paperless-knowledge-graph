@@ -69,6 +69,16 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
             await paperless(handle).get_document(7)
         self.assertEqual(len(calls), 1)
 
+    async def test_a_cancel_wins_over_a_reply_that_cannot_be_decoded(self):
+        cancel = asyncio.Event()
+
+        def handle(request):
+            cancel.set()
+            return httpx.Response(200, headers={'content-encoding': 'gzip'}, content=b'not gzip')
+
+        with self.assertRaises(ListingCancelled):
+            await paperless(handle).get_documents(cancel_event=cancel)
+
     async def test_a_cancel_before_the_reply_is_parsed_wins_over_malformed_content(self):
         cancel = asyncio.Event()
 

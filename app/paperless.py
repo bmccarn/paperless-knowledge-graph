@@ -60,7 +60,7 @@ class PaperlessClient:
                     raise ListingCancelled
                 resp.raise_for_status()
                 return resp.json()
-            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            except (httpx.RequestError, httpx.HTTPStatusError) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ListingCancelled from exc
                 # Only a dropped connection or an overload reply is transient. A timeout is not: the read already waited

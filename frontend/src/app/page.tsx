@@ -25,7 +25,7 @@ import { TypeDot } from "@/components/kind-shape";
 import { errMsg } from "@/lib/utils";
 import { answerState, type AnswerMessage, type AnswerState } from "@/lib/answer-state";
 import {
-  getStatus, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
+  getStatus, pollWhileVisible, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
   listConversations, getConversation, getEntityReviewCandidates, getDocuments,
 } from "@/lib/api";
 import type { FreshnessDocumentRef, FreshnessStatus, HealthyStatusResponse } from "@/lib/types";
@@ -197,8 +197,7 @@ export default function DashboardPage() {
   useEffect(() => {
     fetchStatus();
     loadOverview();
-    const i = setInterval(fetchStatus, 10000);
-    return () => clearInterval(i);
+    return pollWhileVisible(fetchStatus, 10000);
   }, [fetchStatus, loadOverview]);
 
   // Select the running task before rendering its controls.

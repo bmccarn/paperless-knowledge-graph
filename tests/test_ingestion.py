@@ -1,6 +1,7 @@
 """Ingestion behavior through real modules and controlled dependency adapters."""
 import asyncio
 import copy
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
@@ -700,6 +701,140 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second['paperless_documents'], 0)
         self.assertEqual(second['skip_tag_documents'], 1)
         self.assertEqual(client.get_all_tags.await_count, 2)
+
+    def serve_status(self, main):
+        """Point the app's status and freshness reads at the fixtures, with no snapshot stored."""
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for name, value in [('paperless_client', self.paperless), ('embeddings_store', self.embeddings),
+                            ('_freshness_cache', None), ('_freshness_cache_at', 0.0), ('_freshness_scan', None),
+                            ('get_all_cache_stats', lambda: {})]:
+            stack.enter_context(patch.object(main, name, value))
+        for name in ('get_embedding_count', 'get_entity_embedding_count', 'get_docs_with_embeddings_count'):
+            stack.enter_context(patch.object(self.embeddings, name, AsyncMock(return_value=0), create=True))
+        stack.enter_context(patch.object(main.graph_store, 'get_all_document_ids', AsyncMock(return_value={1})))
+        stack.enter_context(patch.object(main.graph_store, 'get_counts', AsyncMock(return_value={'documents': 1})))
+
+    def hold_listing(self):
+        """Make each Paperless listing wait for `release.set()` after it has read the documents."""
+        release, listing = asyncio.Event(), self.paperless.get_all_documents
+
+        async def held(*args, **kwargs):
+            documents = await listing(*args, **kwargs)
+            await release.wait()
+            return documents
+
+        self.paperless.get_all_documents = held
+        return release
+
+    async def test_status_polling_reuses_the_snapshot_without_listing_paperless(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.paperless.fetches.clear()
+        self.serve_status(main)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            first = (await client.get('/status')).json()
+            self.assertEqual(len(self.paperless.fetches), 1)
+            self.assertEqual(first['freshness']['paperless_documents'], 1)
+            # Five minutes of 10-second polls, long after the snapshot's refresh time.
+            with patch.object(main, '_freshness_cache_at', main._freshness_cache_at - 3600):
+                polls = [(await client.get('/status')).json() for _ in range(30)]
+        self.assertEqual(len(self.paperless.fetches), 1)
+        self.assertTrue(all(poll['status'] == 'healthy' for poll in polls))
+        self.assertTrue(polls[-1]['freshness']['refresh_due'])
+        self.assertGreaterEqual(polls[-1]['freshness']['age_seconds'], 3600)
+        self.assertEqual(polls[-1]['freshness']['checked_at'], first['freshness']['checked_at'])
+
+    async def test_freshness_endpoint_still_refreshes_an_expired_snapshot(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.paperless.fetches.clear()
+        self.serve_status(main)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            await client.get('/freshness')
+            await client.get('/freshness')
+            self.assertEqual(len(self.paperless.fetches), 1)
+            del self.paperless.documents[1]
+            with patch.object(main, '_freshness_cache_at', main._freshness_cache_at - 3600):
+                refreshed = (await client.get('/freshness')).json()
+        self.assertEqual(len(self.paperless.fetches), 2)
+        self.assertEqual(refreshed['paperless_documents'], 0)
+        self.assertFalse(refreshed['refresh_due'])
+
+    async def test_changing_the_graph_costs_one_listing_not_one_per_poll(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.paperless.fetches.clear()
+        self.serve_status(main)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            await client.get('/status')
+            main._clear_freshness_cache()
+            for _ in range(5):
+                await client.get('/status')
+        self.assertEqual(len(self.paperless.fetches), 2)
+
+    async def test_cold_status_reads_share_one_scan(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.paperless.fetches.clear()
+        self.serve_status(main)
+        release = self.hold_listing()
+        reads = [asyncio.create_task(main._freshness_snapshot(any_age=True)) for _ in range(5)]
+        await asyncio.sleep(0.05)
+        release.set()
+        snapshots = await asyncio.gather(*reads)
+        self.assertEqual(len(self.paperless.fetches), 1)
+        self.assertEqual({snapshot['checked_at'] for snapshot in snapshots}, {snapshots[0]['checked_at']})
+
+    async def test_forced_refresh_waits_out_an_older_scan_and_returns_current_drift(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.paperless.fetches.clear()
+        self.serve_status(main)
+        release = self.hold_listing()
+        cold = asyncio.create_task(main._freshness_snapshot(any_age=True))
+        await asyncio.sleep(0.05)
+        # The cold scan has read Paperless. This deletion happens after that read.
+        del self.paperless.documents[1]
+        forced = [asyncio.create_task(main._freshness_snapshot(force=True)) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        release.set()
+        cold_snapshot, *forced_snapshots = await asyncio.gather(cold, *forced)
+        self.assertEqual(cold_snapshot['paperless_documents'], 1)
+        self.assertEqual([snapshot['paperless_documents'] for snapshot in forced_snapshots], [0, 0, 0])
+        self.assertEqual(len(self.paperless.fetches), 2)
+
+    async def test_a_failed_scan_reaches_every_waiter_and_is_not_stored(self):
+        from app import main
+        self.serve_status(main)
+        release = asyncio.Event()
+        calls = []
+
+        async def failing(*args, **kwargs):
+            calls.append(1)
+            await release.wait()
+            raise httpx.ConnectError('paperless down')
+
+        self.paperless.get_all_documents = failing
+        reads = [asyncio.create_task(main._freshness_snapshot(any_age=True)) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        release.set()
+        results = await asyncio.gather(*reads, return_exceptions=True)
+        self.assertTrue(all(isinstance(result, httpx.ConnectError) for result in results))
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(main._freshness_cache)
+
+    async def test_a_scan_that_began_before_a_graph_change_is_not_stored(self):
+        from app import main
+        await pipeline.sync_documents()
+        self.serve_status(main)
+        release = self.hold_listing()
+        scan = asyncio.create_task(main._freshness_snapshot(any_age=True))
+        await asyncio.sleep(0.05)
+        main._clear_freshness_cache()
+        release.set()
+        await scan
+        self.assertIsNone(main._freshness_cache)
 
     async def test_skip_tag_purges_all_derived_state(self):
         self.existing()

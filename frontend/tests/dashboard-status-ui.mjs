@@ -168,6 +168,35 @@ test("a slow status reply still lands, and a hung one is abandoned after 30 seco
   await health(page).getByText("Backend up", { exact: true }).waitFor();
 });
 
+test("a hidden tab makes no status requests, and returning makes one shared request that recovers the status (#72)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const requests = [];
+  let response = healthy;
+  await page.route("**/api/status", route => { requests.push(route); return route.fulfill({ json: response }); });
+  await page.goto(base);
+  await page.getByText(summaryText, { exact: false }).waitFor();
+  await settle(page, requests, 1);
+  const setHidden = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  // A minute covers the page's 10-second polls and the sidebar's 30-second ones.
+  await setHidden(true);
+  await page.clock.runFor(60000);
+  await settle(page, requests, 1);
+  // The backend failed while the tab was hidden: returning shows it with one request for the page and the sidebar.
+  response = { status: "degraded", error: "paperless down" };
+  await setHidden(false);
+  await settle(page, requests, 2);
+  await page.getByText("paperless down", { exact: true }).waitFor();
+  await health(page).getByText("Backend down", { exact: true }).waitFor();
+  response = healthy;
+  await page.clock.runFor(10000);
+  await settle(page, requests, 3);
+  await page.getByRole("alert").filter({ hasText: "Showing the last successful status" }).waitFor({ state: "hidden" });
+  await health(page).getByText("Backend up", { exact: true }).waitFor();
+});
+
 test("a failed cancellation does not mark a healthy status as unavailable", async t => {
   const { page, healthy } = await fixturePage(t);
   healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };

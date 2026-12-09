@@ -115,6 +115,11 @@ function indexAge(lastSync: string | null): string {
   return `The index was updated on ${at.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })} at ${time}.`;
 }
 
+/** The comparison made last, so a status read that began before Check again cannot bring back an older one. */
+function newerComparison(shown: FreshnessStatus | undefined, read: FreshnessStatus | undefined) {
+  return shown?.checked_at && read?.checked_at && Date.parse(shown.checked_at) > Date.parse(read.checked_at) ? shown : read;
+}
+
 /** "3 minutes ago", or hours from two hours on. */
 function checkedAgo(seconds: number): string {
   const minutes = Math.max(1, Math.round(seconds / 60));
@@ -122,7 +127,7 @@ function checkedAgo(seconds: number): string {
   return `${minutes} ${minutes === 1 ? "minute" : "minutes"} ago`;
 }
 
-type StoredMessage =AnswerMessage & { role: string };
+type StoredMessage = AnswerMessage & { role: string };
 
 /** The question and stored state of the last answer in each of the five newest conversations. */
 async function recentAnswers(): Promise<RecentAnswer[]> {
@@ -182,7 +187,7 @@ export default function DashboardPage() {
           setError(s.error || "Backend degraded");
           return;
         }
-        setStatus(s);
+        setStatus((previous) => ({ ...s, freshness: newerComparison(previous?.freshness, s.freshness) }));
         setError(null);
       })
       .catch((e) => setError(e.message));

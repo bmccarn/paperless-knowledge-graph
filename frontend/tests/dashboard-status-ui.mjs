@@ -50,6 +50,11 @@ const pageScroll = page => page.getByRole("heading", { level: 1 }).evaluate(elem
 
 const health = page => page.getByRole("complementary", { name: "App navigation" }).getByRole("status");
 const navigate = (page, label) => page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true }).click();
+/** Make the page believe its tab is hidden or visible again. */
+const setTabHidden = (page, hidden) => page.evaluate(hidden => {
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
 /** Wait until the page has made `count` status requests, then confirm no extra one follows. */
 async function settle(page, requests, count) {
   const deadline = Date.now() + 5000;
@@ -176,10 +181,7 @@ test("a hidden tab makes no status requests, and returning makes one shared requ
   await page.goto(base);
   await page.getByText(summaryText, { exact: false }).waitFor();
   await settle(page, requests, 1);
-  const setHidden = hidden => page.evaluate(hidden => {
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, hidden);
+  const setHidden = hidden => setTabHidden(page, hidden);
   // A minute covers the page's 10-second polls and the sidebar's 30-second ones.
   await setHidden(true);
   await page.clock.runFor(60000);
@@ -208,10 +210,7 @@ test("a hidden tab stops polling a running task, and returning shows how it ende
   });
   await page.goto(base);
   await page.getByRole("button", { name: "Cancel", exact: true }).waitFor();
-  const setHidden = hidden => page.evaluate(hidden => {
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, hidden);
+  const setHidden = hidden => setTabHidden(page, hidden);
   await setHidden(true);
   const before = taskRequests;
   await page.clock.runFor(30000);
@@ -238,6 +237,26 @@ test("an expired comparison says how old it is, and Check again refreshes it (#7
   await page.getByRole("button", { name: "Check again", exact: true }).click();
   await page.getByRole("button", { name: "Check again", exact: true }).waitFor({ state: "hidden" });
   assert.equal(forced.length, 1);
+});
+
+test("a status poll that began before Check again cannot bring back the older comparison (#72)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const expired = { ...healthy, freshness: { ...freshness, stale: false, missing_documents: 0, refresh_due: true, age_seconds: 600, checked_at: "2026-09-04T12:00:00+00:00" } };
+  const current = { ...expired.freshness, refresh_due: false, age_seconds: 0, checked_at: "2026-09-04T12:10:00+00:00" };
+  let hold = false;
+  const held = [];
+  await page.route("**/api/status", route => hold ? held.push(route) : route.fulfill({ json: expired }));
+  await page.route("**/api/freshness?force=true", route => route.fulfill({ json: current }));
+  await page.goto(base);
+  await page.getByRole("button", { name: "Check again", exact: true }).waitFor();
+  hold = true;
+  await page.clock.runFor(10000);
+  while (held.length < 1) await new Promise(resolve => setTimeout(resolve, 50));
+  await page.getByRole("button", { name: "Check again", exact: true }).click();
+  await page.getByRole("button", { name: "Check again", exact: true }).waitFor({ state: "hidden" });
+  await held[0].fulfill({ json: expired });
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).count(), 0);
 });
 
 test("a failed Check again says so without marking the status as old (#72)", async t => {

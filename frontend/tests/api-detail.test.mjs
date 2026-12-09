@@ -16,6 +16,12 @@ test('a multi-field response keeps every reason', async () => {
   assert.equal(text, "mode: Input should be 'strict' or 'broad'; limit.0: Input should be a valid integer; Bad body");
   assert.equal(text.includes('private') || text.includes('abc'), false);
 });
+test('a UUID rejection drops the echoed character, and a long reason list stays whole', async () => {
+  const uuid = { type: 'uuid_parsing', loc: ['body', 'submission_id'], msg: 'Input should be a valid UUID, invalid character: expected an optional prefix of `urn:uuid:` followed by [0-9a-fA-F-], found `x` at 0', input: 'x' };
+  assert.equal(await rejectionDetail(reply({ detail: [uuid] })), 'submission_id: Input should be a valid UUID');
+  const many = Array.from({ length: 100 }, (_, i) => item(['body', `field${i}`], 'Field required'));
+  assert.ok((await rejectionDetail(reply({ detail: many }))).includes('field99: Field required'));
+});
 test('a string detail is returned as before', async () => {
   assert.equal(await rejectionDetail(reply({ detail: 'retry_of requires submission_id' })), 'retry_of requires submission_id');
 });

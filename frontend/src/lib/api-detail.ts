@@ -5,8 +5,10 @@ const LOCATIONS = ["body", "query", "path", "header", "cookie"];
 function validationReasons(items: unknown[]) {
   const reasons: string[] = [];
   for (const item of items) {
-    const { loc, msg } = (item ?? {}) as { loc?: unknown; msg?: unknown };
-    if (typeof msg !== "string" || !msg) continue;
+    const { loc, msg: raw, type } = (item ?? {}) as { loc?: unknown; msg?: unknown; type?: unknown };
+    if (typeof raw !== "string" || !raw) continue;
+    // Pydantic's UUID message ends with the rejected character ("found `x` at 0"), so keep only the rule.
+    const msg = type === "uuid_parsing" ? raw.split(",")[0] : raw;
     const path = Array.isArray(loc) ? loc.filter((part) => typeof part === "string" || typeof part === "number") : [];
     if (LOCATIONS.includes(path[0] as string)) path.shift();
     reasons.push(path.length ? `${path.join(".")}: ${msg}` : msg);
@@ -18,8 +20,8 @@ function validationReasons(items: unknown[]) {
 export async function rejectionDetail(res: Response) {
   try {
     const body = await res.json();
-    const detail = typeof body?.detail === "string" ? body.detail : Array.isArray(body?.detail) ? validationReasons(body.detail) : "";
-    return detail.slice(0, 1200);
+    if (typeof body?.detail === "string") return body.detail.slice(0, 1200);
+    if (Array.isArray(body?.detail)) return validationReasons(body.detail);
   } catch {
     // Non-JSON upstream failures still retain their HTTP status.
   }

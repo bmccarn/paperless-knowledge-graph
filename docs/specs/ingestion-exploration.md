@@ -14,7 +14,8 @@ Use cooperative cancellation: set `cancelling`, stop admission of new documents,
 
 ## Rejected alternatives and limits
 
-- Advancing only to scan start does not retry unchanged failures. Holding the checkpoint handles incremental failures without another retry table; missing completion markers cover targeted partial writes.
+- Advancing only to scan start does not retry unchanged failures. Holding the checkpoint handles incremental failures; missing completion markers cover targeted partial writes.
+- A document whose classification or extraction fails keeps no completion marker, so each sync would retry it in full. The `document_extraction_failures` table counts failures per document and ingestion fingerprint. After three failures of one fingerprint, sync makes no attempt for 24 hours after the last failure. A changed fingerprint, an explicit reindex or a repair retries at once, and a completed document clears the row. A sync whose only failures are deferred ones advances the checkpoint and runs the post-sync steward. The deferred document keeps no completion marker, so freshness still reports it as drift.
 - Deleting all data then rebuilding is unnecessary for a full reindex and makes model outages destructive. Rebuilding documents individually preserves useful data during preparation and stable unrelated entities.
 - Cross-database rollback or generation-swapped shadow indexes would improve read consistency but requires a broader storage redesign. This change reports incomplete replacement, leaves retryable markers, and does not claim atomicity.
 - Task admission remains process-local. Cooperative cancellation and clean status do not provide a persistent distributed task queue or prevent separate API worker processes from starting independent ingestion.
@@ -22,7 +23,7 @@ Use cooperative cancellation: set `cancelling`, stop admission of new documents,
 
 ## Acceptance
 
-Real imported modules with controlled Paperless/model/store adapters must demonstrate: unchanged failures retry; a document modified during a paused scan remains eligible next scan; missing hash/chunks/graph recover despite old modification dates; deletion failures retain the checkpoint; targeted classification/extraction/vector failures preserve the old graph/chunks; partial storage writes never commit a success hash and retry converges; partial extraction cannot commit; skipped-tag purge removes all derived stores; cancellation rejects competing task admission until active writers finish and reports cancelled; errors report failed; completion and partial writes invalidate caches. Positive clean sync/reindex must process successfully and advance only the eligible watermark.
+Real imported modules with controlled Paperless/model/store adapters must demonstrate: unchanged failures retry (three times, then daily); a document modified during a paused scan remains eligible next scan; missing hash/chunks/graph recover despite old modification dates; deletion failures retain the checkpoint; targeted classification/extraction/vector failures preserve the old graph/chunks; partial storage writes never commit a success hash and retry converges; partial extraction cannot commit; skipped-tag purge removes all derived stores; cancellation rejects competing task admission until active writers finish and reports cancelled; errors report failed; completion and partial writes invalidate caches. Positive clean sync/reindex must process successfully and advance only the eligible watermark.
 
 No tests call production datastores, Paperless, or model endpoints. Fault-injection tests demonstrate orchestration behavior; real Neo4j/PostgreSQL integration remains necessary to assess underlying transactional behavior.
 

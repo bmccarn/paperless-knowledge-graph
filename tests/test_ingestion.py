@@ -2,7 +2,7 @@
 import asyncio
 import copy
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -76,6 +76,7 @@ class EmbeddingsFixture:
     def __init__(self):
         self.hashes = {}
         self.fingerprints = {}
+        self.failures = {}
         self.chunks = {}
         self.last_sync = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.fail_generate = False
@@ -112,6 +113,17 @@ class EmbeddingsFixture:
         self.hashes[doc_id] = value
         self.fingerprints[doc_id] = ingestion_fingerprint
         self.writes.append(('commit_hash', doc_id))
+
+    async def get_extraction_failures(self):
+        return copy.deepcopy(self.failures)
+
+    async def record_extraction_failure(self, doc_id, fingerprint, failed_at):
+        same = self.failures.get(doc_id, {}).get('fingerprint') == fingerprint
+        attempts = self.failures[doc_id]['attempts'] + 1 if same else 1
+        self.failures[doc_id] = {'fingerprint': fingerprint, 'attempts': attempts, 'last_failed_at': failed_at}
+
+    async def delete_extraction_failure(self, doc_id):
+        self.failures.pop(doc_id, None)
 
     async def delete_document_embeddings(self, doc_id):
         self.chunks = {key: value for key, value in self.chunks.items() if key[0] != doc_id}
@@ -234,6 +246,176 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['checkpoint_advanced'])
         self.assertEqual(self.embeddings.last_sync.isoformat(), result['scan_started_at'])
         self.assertIn(1, self.embeddings.hashes)
+
+    def clock(self):
+        """Control the pipeline clock; advance it with `now[0] += timedelta(...)`."""
+        now = [datetime(2026, 6, 1, tzinfo=timezone.utc)]
+        patcher = patch.object(pipeline, '_now', lambda: now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return now
+
+    async def fail_three_times(self, now):
+        self.extractor.fail = True
+        for _ in range(3):
+            self.assertEqual((await pipeline.sync_documents())['status'], 'failed')
+            now[0] += timedelta(minutes=5)
+        self.assertEqual(len(self.extractor.seen), 3)
+
+    async def test_third_failure_defers_retries_for_a_day_then_retries_once(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        previous = self.embeddings.last_sync
+        failed_at = self.embeddings.failures[1]['last_failed_at']
+        now[0] = failed_at + timedelta(hours=24) - timedelta(seconds=1)
+        result = await pipeline.sync_documents()
+        self.assertEqual(len(self.extractor.seen), 3)
+        self.assertEqual((result['status'], result['errors'], result['deferred_failures']), ('completed', 0, [1]))
+        self.assertTrue(result['checkpoint_advanced'])
+        self.assertGreater(self.embeddings.last_sync, previous)
+        self.assertNotIn(1, self.embeddings.hashes)
+        now[0] = failed_at + timedelta(hours=24)
+        self.assertEqual((await pipeline.sync_documents())['status'], 'failed')
+        self.assertEqual(len(self.extractor.seen), 4)
+        self.assertEqual(self.embeddings.failures[1]['attempts'], 4)
+        self.assertEqual((await pipeline.sync_documents())['deferred_failures'], [1])
+        self.assertEqual(len(self.extractor.seen), 4)
+
+    async def test_a_retried_listing_still_defers_the_failing_document_and_advances_the_checkpoint(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        previous = self.embeddings.last_sync
+        calls = []
+
+        def listing(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={'results': list(self.paperless.documents.values()), 'next': None})
+
+        real = PaperlessClient()
+        real.RETRY_BACKOFF_SECONDS = 0
+        real._client = httpx.AsyncClient(transport=httpx.MockTransport(listing))
+        self.paperless.get_all_documents = real.get_all_documents
+        result = await pipeline.sync_documents()
+        self.assertEqual(len(calls), 3)  # the 503, its retry, and the second full listing
+        self.assertEqual(len(self.extractor.seen), 3)
+        self.assertEqual((result['status'], result['errors'], result['deferred_failures']), ('completed', 0, [1]))
+        self.assertTrue(result['checkpoint_advanced'])
+        self.assertGreater(self.embeddings.last_sync, previous)
+
+    async def test_a_cancelled_listing_defers_nothing_and_keeps_the_failure_records(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        previous, failures = self.embeddings.last_sync, copy.deepcopy(self.embeddings.failures)
+        cancel = asyncio.Event()
+        cancel.set()
+
+        def unavailable(request):
+            return httpx.Response(503)
+
+        real = PaperlessClient()
+        real._client = httpx.AsyncClient(transport=httpx.MockTransport(unavailable))
+        self.paperless.get_all_documents = real.get_all_documents
+        result = await pipeline.sync_documents(cancel_event=cancel)
+        self.assertEqual((result['status'], result['total'], result['errors'], result['deferred_failures']),
+                         ('cancelled', 0, 0, []))
+        self.assertFalse(result['checkpoint_advanced'])
+        self.assertEqual(self.embeddings.last_sync, previous)
+        self.assertEqual(self.embeddings.failures, failures)
+
+    async def test_changed_fingerprint_and_explicit_reindex_bypass_the_delay(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.paperless.documents[1]['title'] = 'Corrected title'
+        self.assertEqual((await pipeline.sync_documents())['status'], 'failed')
+        self.assertEqual(len(self.extractor.seen), 4)
+        self.assertEqual(self.embeddings.failures[1]['attempts'], 1)
+        await pipeline.sync_documents()
+        await pipeline.sync_documents()
+        self.assertEqual(self.embeddings.failures[1]['attempts'], 3)
+        self.assertEqual((await pipeline.sync_documents())['deferred_failures'], [1])
+        self.assertEqual(len(self.extractor.seen), 6)
+        self.assertEqual((await pipeline.reindex_document(1))['status'], 'error')
+        self.assertEqual(len(self.extractor.seen), 7)
+        self.extractor.fail = False
+        self.assertEqual((await pipeline.reindex_document(1))['status'], 'processed')
+        self.assertEqual(self.embeddings.failures, {})
+        self.assertIn(1, self.embeddings.hashes)
+
+    async def test_success_after_the_delay_clears_the_failure_state(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.extractor.fail = False
+        now[0] += timedelta(hours=25)
+        result = await pipeline.sync_documents()
+        self.assertEqual(result['processed'], 1)
+        self.assertEqual(self.embeddings.failures, {})
+
+    async def test_a_new_failure_beside_a_deferred_one_still_holds_the_checkpoint(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.paperless.documents[2] = document(2)
+        previous = self.embeddings.last_sync
+        result = await pipeline.sync_documents()
+        self.assertEqual((result['status'], result['errors'], result['deferred_failures']), ('failed', 1, [1]))
+        self.assertFalse(result['checkpoint_advanced'])
+        self.assertEqual(self.embeddings.last_sync, previous)
+
+    async def test_failed_listing_keeps_failed_sync_behavior(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        previous = self.embeddings.last_sync
+        self.paperless.get_all_documents = AsyncMock(side_effect=RuntimeError('listing failed'))
+        with self.assertRaises(RuntimeError):
+            await pipeline.sync_documents()
+        self.assertEqual(self.embeddings.last_sync, previous)
+
+    async def test_successful_extraction_clears_failures_even_when_a_later_write_fails(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.extractor.fail = False
+        self.embeddings.fail_generate = True
+        self.assertEqual((await pipeline.reindex_document(1))['status'], 'error')
+        self.assertEqual(self.embeddings.failures, {})
+        self.embeddings.fail_generate = False
+        self.assertEqual((await pipeline.sync_documents())['processed'], 1)
+
+    async def test_only_classification_and_extraction_failures_count(self):
+        self.embeddings.fail_generate = True
+        self.assertEqual((await pipeline.sync_documents())['status'], 'failed')
+        self.assertEqual(self.embeddings.failures, {})
+        self.embeddings.fail_generate = False
+        self.classifier.fail = True
+        try:
+            await pipeline.sync_documents()
+        finally:
+            self.classifier.fail = False
+        self.assertEqual(self.embeddings.failures[1]['attempts'], 1)
+
+    async def test_deferred_document_stays_failed_in_freshness_and_steward_runs_after_sync(self):
+        from app import main
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.serve_status(main)
+        main._last_failed_extraction = None  # as after a restart: only the persisted rows remain
+        snapshot = await main._freshness_snapshot(force=True)
+        self.assertEqual([ref['id'] for ref in snapshot['drift']['missing_hashes']], [1])
+        self.assertEqual([ref['id'] for ref in snapshot['drift']['deferred_failures']], [1])
+        self.assertEqual(snapshot['deferred_failure_documents'], 1)
+        now[0] += timedelta(hours=25)
+        self.assertEqual((await main._freshness_snapshot(force=True))['deferred_failure_documents'], 0)
+        now[0] -= timedelta(hours=25)
+        main._tasks.clear()
+        main._cancel_events.clear()
+        steward = AsyncMock(return_value='steward-task')
+        with patch.object(main, 'invalidate_on_sync', lambda: None), patch.object(main, '_run_entity_steward_task', steward):
+            task_id = await main._run_sync_task()
+            await asyncio.wait_for(asyncio.gather(*tuple(main._background_workers)), timeout=5)
+        self.assertEqual(main._tasks[task_id]['status'], 'completed')
+        self.assertEqual(main._tasks[task_id]['result']['deferred_failures'], [1])
+        steward.assert_awaited_once()
+        self.assertEqual(len(self.extractor.seen), 3)
 
     async def test_large_legacy_document_finishes_backfill_and_is_not_reprocessed(self):
         from app.extractor import EntityExtractor

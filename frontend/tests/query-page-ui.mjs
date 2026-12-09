@@ -584,8 +584,9 @@ test("a failed conversation or model listing says so, retries on its own and kee
   await modelsUnavailable.waitFor();
 
   // A send with no model list uses the server default: the request names no model.
+  const streamed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/query/stream");
   await page.getByRole("button", { name: "Send question", exact: true }).click();
-  await page.waitForResponse(response => new URL(response.url()).pathname === "/api/query/stream");
+  await streamed;
   assert.equal(payload.question, "Draft kept through the outage");
   assert.equal(payload.model, undefined, "Without models the request omits the model, so the server chooses");
   failModels = false;
@@ -601,7 +602,9 @@ test("a failed conversation or model listing says so, retries on its own and kee
 
   // A successful empty list keeps the normal empty state.
   await page.route("**/api/conversations?*", route => route.fulfill({ json: [] }));
+  const listed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/conversations");
   await page.reload();
+  await listed;
   await page.getByText("No conversations yet.", { exact: true }).filter({ visible: true }).waitFor();
   assert.equal(await unavailable.count(), 0);
 });

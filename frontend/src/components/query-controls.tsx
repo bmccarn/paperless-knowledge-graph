@@ -27,7 +27,7 @@ export function QueryModes({ value, onChange }: { value: QueryMode; onChange: (v
 }
 
 export function QueryModel({ models, unavailable, onRetry, value, defaultModel, onChange }: {
-  models: ModelInfo[]; unavailable: boolean; onRetry: () => void; value: string; defaultModel: string; onChange: (value: string) => void;
+  models: ModelInfo[]; unavailable?: boolean; onRetry?: () => void; value: string; defaultModel: string; onChange: (value: string) => void;
 }) {
   if (unavailable && !models.length) return <div role="alert" className="flex items-center gap-2 copy-14">
     <span className="text-error">Models unavailable</span>

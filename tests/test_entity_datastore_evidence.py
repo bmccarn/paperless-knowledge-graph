@@ -180,6 +180,56 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         after_cleanup = sorted(await self.store.get_entity_review_decisions(), key=lambda row: row["id"])
         self.assertEqual(after_cleanup, rows)
 
+    async def test_narrowed_candidate_read_keeps_every_node_that_can_match(self):
+        """Resolution reads only some nodes of a label. That is exact when the read is a superset of the matches."""
+        from app.entity_policy import human_alias_record, name_key
+        spellings = {
+            "Person": ["Jane Doe", "Doe, Jane", "Dr. Jane Doe", "JANE  DOE", "Jane Doe Jr.", "Doe, Jane Jr.", "J. R. Smith",
+                       "J.R. Smith", "Zoë Müller", "Zoe Müller", "Straße Müller", "Strasse Müller", "O’Brien Jane",
+                       "O'Brien Jane", "Mary-Anne Smith", "MARY-ANNE SMITH", "Li Wu", "Jane\tDoe", "Katherine Brown",
+                       "Kate Brown", "Bob Roe", "Böb Roe", "Robert Roe"],
+            "Organization": ["Example, Inc.", "Example Incorporated", "Example Inc", "EXAMPLE INC.", "A B C Corp", "ABC Corp",
+                             "A.B.C. Corp", "Acme Limited Liability Company", "Acme LLC", "Acme, Limited", "Acme Ltd",
+                             "Example Corporation", "Example Corp.", "Network Entity Systems", "NES"]}
+        for kind, names in spellings.items():
+            for index, name in enumerate(names):
+                await self.seed(f"{kind}-{index}", name, kind, [index])
+        for suffix, alias in (("roe", "Bob Roe"), ("roe-accent", "Böb Roe")):  # a record holds a non-ASCII alias as an escape
+            record = human_alias_record("Robert Roe", alias, "Person", "review-roe", review_method="entity_review_api")
+            await self.seed(suffix, "Robert Roe", "Person", [1], alias_records=[json.dumps(record, sort_keys=True)], aliases=[alias])
+        await self.seed("revoked", "Crystal Research", "Person", [1], alias_records=[json.dumps(
+            {"alias": "Quartz Labs", "canonical_name": "Crystal Research", "type": "Person", "status": "revoked"})])
+        await self.seed("isolated", "Unrelated Name", "Person", [7], resolution_status="isolated", isolated_source_key="key-1")
+        for suffix, name, extra in (("int", 5, {}), ("list", ["Jane Doe"], {}), ("text-records", "Jane Doe", {"alias_records": "oops"}),
+                                    ("number-records", "Jane Doe", {"alias_records": [1, 2]})):
+            await self.seed(f"malformed-{suffix}", name, "Person", [1], **extra)
+        decisions = [{"decision": "merged", "provenance": "human_review", "identity_status": "active", "review_id": "r",
+                      "review_method": "entity_review_api",
+                      "left_identity": {"type": "Person", "canonical_name": "Katherine Brown"},
+                      "right_identity": {"type": "Person", "canonical_name": "Kate Brown"}}]
+        resolver, narrowed_smaller = module.EntityResolver(), 0
+        for kind, names in spellings.items():
+            full = [c for c in await self.graph.get_entities_by_type(kind) if c["uuid"].startswith(self.prefix)]
+            self.assertTrue(full)
+            for name in names + ["Unrelated Name", "Quartz Labs"]:
+                expansions = ["Network Entity Systems"] if name == "NES" else []
+                tokens = resolver._candidate_tokens(name, kind, expansions, None, decisions)
+                found = {c["uuid"] for c in await self.graph.get_entity_candidates(kind, tokens, "key-1")
+                         if c["uuid"].startswith(self.prefix)}
+                expected = {c["uuid"] for c in full if isinstance(c.get("name"), str) and (
+                    resolver._match(name, kind, 11, "", c, decisions, [], False, "")[0]
+                    or any(name_key(c["name"], kind) == name_key(x, kind) for x in [name, *expansions]))}
+                self.assertLessEqual(expected, found, f"{kind} {name!r} lost a node that can match it")
+                self.assertTrue({c["uuid"] for c in full if "revoked" in json.dumps(c.get("alias_records"))
+                                 or c.get("isolated_source_key") == "key-1"} <= found, name)
+                narrowed_smaller += len(found) < len(full)
+        # Plain names do narrow the read; a node that is not plain ASCII or has odd property types stays in it.
+        self.assertGreater(narrowed_smaller, 10)
+        plain = {c["uuid"] for c in await self.graph.get_entity_candidates("Person", ["jane"], "none")}
+        self.assertTrue({self.prefix + "malformed-int", self.prefix + "malformed-list", self.prefix + "malformed-text-records",
+                         self.prefix + "malformed-number-records", self.prefix + "Person-8", self.prefix + "Person-17"} <= plain)
+        self.assertNotIn(self.prefix + "Person-6", plain)  # "J. R. Smith" holds no "jane"
+
     async def test_quarantine_cleanup_new_uuid_blocks_durable_positive_replay(self):
         from app.entity_decisions import entity_identity
         from app.entity_policy import RESOLUTION_POLICY

@@ -4,6 +4,7 @@ This module has no clients or I/O; it is shared by ingestion, review and tests.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -121,6 +122,7 @@ def display_name(name: str) -> str:
     return " ".join(unicodedata.normalize("NFC", name).split())
 
 
+@functools.lru_cache(maxsize=1 << 17)  # pure; one resolve keys every node of a label, and the names repeat
 def name_key(name: str, kind: str = "") -> str:
     """Narrow orthography, not fuzzy normalization or legal-identity inference.
 

@@ -1174,8 +1174,6 @@ async def query_stream(req: QueryRequest):
         """Background task: runs query to completion, saves result regardless of client."""
         try:
             paperless_base = settings.effective_paperless_external_url
-            full_answer_chunks = []
-            final_answer = None
             final_sources = None
             final_entities = None
             final_confidence = None
@@ -1188,16 +1186,11 @@ async def query_stream(req: QueryRequest):
                         await conversations.set_attempt_step(attempt_id, event.get("message", ""))
                     except Exception:  # Progress is best-effort; it must not discard the answer.
                         logger.exception("Could not record the Ask attempt step")
-                if event.get("type") == "answer_chunk":
-                    full_answer_chunks.append(event.get("content", ""))
-                if event.get("type") == "answer_replace":
-                    final_answer = event.get("content", "")
                 if event.get("type") == "complete" and event.get("sources"):
                     for source in event["sources"]:
                         if source.get("document_id"):
                             source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
                 if event.get("type") == "complete":
-                    final_answer = event.get("answer") or final_answer
                     final_sources = event.get("sources")
                     final_entities = event.get("entities_found")
                     final_confidence = event.get("confidence")

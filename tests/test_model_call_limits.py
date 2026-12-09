@@ -18,10 +18,20 @@ configure_test_environment()
 from app.config import settings
 
 
+class Calls(list):
+    """Request lines the endpoint received, and the backoff delays the retry helper asked for."""
+    sleeps: list
+
+
 @asynccontextmanager
 async def endpoint(status=None):
-    """A local endpoint. status=None accepts requests and never answers; otherwise it replies with that status."""
-    requests = []
+    """A local endpoint. status=None accepts requests and never answers; "drip" answers one byte at a time
+    for ever; otherwise it replies with that status."""
+    requests = Calls()
+    requests.sleeps = []
+
+    async def no_delay(seconds):
+        requests.sleeps.append(seconds)
 
     async def handle(reader, writer):
         try:
@@ -33,6 +43,12 @@ async def endpoint(status=None):
             if status is None:
                 await reader.read()  # hold the connection open without answering
                 return
+            if status == "drip":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n")
+                while True:
+                    writer.write(b" ")
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
             body = json.dumps({"error": {"message": "synthetic failure"}}).encode()
             writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                          "Connection: close\r\n\r\n".encode() + body)
@@ -46,7 +62,7 @@ async def endpoint(status=None):
     try:
         with patch.object(settings, "litellm_url", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"), \
              patch.object(settings, "litellm_api_key", "synthetic-test-only"), \
-             patch("app.retry.asyncio", SimpleNamespace(sleep=AsyncMock())):  # no real backoff delay
+             patch("app.retry.asyncio", SimpleNamespace(sleep=no_delay, timeout=asyncio.timeout)):  # no real backoff delay
             yield requests
     finally:
         server.close()
@@ -59,6 +75,21 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
 
         async with endpoint() as requests:
             with patch.object(settings, "model_call_timeout_seconds", 0.4):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(APITimeoutError):
+                        await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
+                finally:
+                    await engine.close()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(requests), 1)
+
+    async def test_a_response_that_keeps_trickling_in_still_ends_at_the_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint("drip") as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 0.5):
                 engine = QueryEngine()
                 started = time.monotonic()
                 try:
@@ -86,11 +117,15 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
         async with endpoint(503) as requests:
             store = EmbeddingsStore()
             try:
-                with self.assertRaises(SearchUnavailable):
-                    await store.generate_embedding("Synthetic text", strict=True)
+                with self.assertLogs("app.retry", "WARNING") as logged:
+                    with self.assertRaises(SearchUnavailable):
+                        await store.generate_embedding("Synthetic text", strict=True)
             finally:
                 await store.close()
         self.assertEqual(len(requests), 4)
+        self.assertLessEqual(sum(requests.sleeps), 3 * 4.0)
+        self.assertEqual(len(logged.records), 3)
+        self.assertNotIn("synthetic failure", "\n".join(logged.output))
 
     async def test_classifier_keeps_its_fallback_after_four_attempts(self):
         from app.classifier import DocumentClassifier

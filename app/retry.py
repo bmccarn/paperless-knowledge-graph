@@ -4,11 +4,29 @@ import asyncio
 import logging
 import random
 
-from openai import APIConnectionError, APITimeoutError, RateLimitError, APIStatusError, Timeout
+import httpx
+from openai import (APIConnectionError, APITimeoutError, DefaultAsyncHttpxClient, RateLimitError,
+                    APIStatusError, Timeout)
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+class _DeadlineClient(DefaultAsyncHttpxClient):
+    """httpx times each network wait, not the request, so a response that trickles in can outlast the
+    setting. This caps the whole request (non-streaming: body included)."""
+
+    def __init__(self, deadline: float, **kwargs):
+        super().__init__(**kwargs)
+        self._deadline = deadline
+
+    async def send(self, request, **kwargs):
+        try:
+            async with asyncio.timeout(self._deadline):
+                return await super().send(request, **kwargs)
+        except TimeoutError:
+            raise httpx.ReadTimeout("model call deadline", request=request) from None
 
 
 def model_client_options() -> dict:
@@ -16,7 +34,8 @@ def model_client_options() -> dict:
 
     Retries belong to the caller (`retry_with_backoff`), so an operation never multiplies the two.
     """
-    return {"timeout": Timeout(settings.model_call_timeout_seconds, connect=5.0), "max_retries": 0}
+    deadline = settings.model_call_timeout_seconds
+    return {"timeout": Timeout(deadline, connect=5.0), "max_retries": 0, "http_client": _DeadlineClient(deadline)}
 
 # Transient HTTP status codes worth retrying
 _TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -54,10 +73,12 @@ async def retry_with_backoff(
     base_delay: float = 2.0,
     max_delay: float = 30.0,
     operation: str = "",
+    redact: bool = False,
 ):
     """Retry an async callable with exponential backoff + jitter.
-    
+
     Only retries transient errors; non-transient errors are raised immediately.
+    `redact` keeps the error text out of the log: only the exception type and HTTP status.
     """
     for attempt in range(max_retries + 1):
         try:
@@ -69,8 +90,9 @@ async def retry_with_backoff(
                 raise
             delay = min(base_delay * (2 ** attempt) + random.uniform(0, 1), max_delay)
             op_str = f" [{operation}]" if operation else ""
+            reason = f"{type(e).__name__} {getattr(e, 'status_code', '')}".strip() if redact else e
             logger.warning(
-                f"Attempt {attempt + 1}/{max_retries + 1}{op_str} failed: {e}. "
+                f"Attempt {attempt + 1}/{max_retries + 1}{op_str} failed: {reason}. "
                 f"Retrying in {delay:.1f}s..."
             )
             await asyncio.sleep(delay)

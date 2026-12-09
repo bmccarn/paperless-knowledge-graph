@@ -356,7 +356,9 @@ class EmbeddingsStore:
                     input=text if strict else text[:24000],
                 )
                 return resp.data[0].embedding
-            return await retry_with_backoff(_call, operation='generate_embedding')
+            # A strict (question-pipeline) search waits briefly between attempts and keeps provider text out of the log.
+            pacing = {"base_delay": 0.5, "max_delay": 4.0, "redact": True} if strict else {}
+            return await retry_with_backoff(_call, operation='generate_embedding', **pacing)
         except Exception as e:
             if strict:
                 raise SearchUnavailable() from None

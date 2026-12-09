@@ -196,6 +196,20 @@ test('"Ask about this" opens Ask with the question in the composer and sends not
   assert.deepEqual(writes, [], 'Nothing is sent');
 });
 
+test('an evidence card offers no Paperless link while the configuration fails, and keeps its document link', async t => {
+  const page = await newPage(t);
+  await page.route('**/api/config', route => route.fulfill({ status: 500, json: { detail: 'Synthetic config failure' } }));
+  await open(page, 'nb-renewal', 'Renewal notice 2026: 1 links in 1 families.');
+  await settled(page);
+  await inspector(page).getByRole('button', { name: /^2014 Honda Fit/ }).click();
+  const cards = inspector(page).getByRole('region', { name: 'Inspector: link' }).getByRole('article');
+  await cards.locator('blockquote').first().waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.equal(await cards.count(), 2);
+  assert.equal(await cards.getByRole('link', { name: /^Open document/ }).count(), 2);
+  assert.equal(await cards.getByRole('link', { name: /^Open in Paperless/ }).count(), 0);
+});
+
 test('selecting the mixed link shows two evidence cards, the inferred one with its rationale', async t => {
   const page = await newPage(t);
   const evidence = [];

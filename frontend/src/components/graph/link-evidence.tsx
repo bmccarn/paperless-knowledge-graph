@@ -46,6 +46,7 @@ export function LinkEvidence({ link, documents, names }: { link: Pick<SummaryLin
         const title = card.doc?.title || "Untitled document";
         const evidence = records?.get(card.doc_id);
         const hidden = <span className="sr-only"> {title}</span>;
+        const paperlessUrl = getPaperlessDocUrl(card.doc_id, paperless);
         return (
           <article key={card.doc_id} aria-label={title}
             className={cn("mt-4 border-l-2 pl-3.5", card.inferred ? "border-dashed border-fg-subtle" : "border-fg-muted")}>
@@ -70,9 +71,9 @@ export function LinkEvidence({ link, documents, names }: { link: Pick<SummaryLin
             )}
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" asChild><Link href={`/documents/${card.doc_id}`}>Open document{hidden}</Link></Button>
-              <Button variant="outline" size="sm" asChild>
-                <a href={getPaperlessDocUrl(card.doc_id, paperless)} target="_blank" rel="noopener noreferrer"><ExternalLink />Open in Paperless{hidden}</a>
-              </Button>
+              {paperlessUrl && <Button variant="outline" size="sm" asChild>
+                <a href={paperlessUrl} target="_blank" rel="noopener noreferrer"><ExternalLink />Open in Paperless{hidden}</a>
+              </Button>}
               <Link href={`/documents/${card.doc_id}#review`}
                 className="ml-1 inline-flex items-center gap-1 label-12 text-fg underline decoration-border-strong underline-offset-3 max-md:min-h-11">
                 <Flag aria-hidden className="size-3.5" />Wrong link?{hidden}

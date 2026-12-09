@@ -213,6 +213,7 @@ test("each source row shows its serif title, type, the date when known, the clai
   assert.doesNotMatch(await second.innerText(), /\d{4}|—\s*$|Unknown date/i);
   for (const row of [first, second]) {
     assert.equal(await row.getByRole("link", { name: /^Open\b(?! in Paperless)/ }).count(), 1);
+    await row.getByRole("link", { name: /^Open in Paperless/ }).waitFor();
     assert.equal(await row.getByRole("link", { name: /^Open in Paperless/ }).count(), 1);
   }
   assert.equal(await first.getByRole("link", { name: /^Open\b(?! in Paperless)/ }).getAttribute("href"), "/documents/101");

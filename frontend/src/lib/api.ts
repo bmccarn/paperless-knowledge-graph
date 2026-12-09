@@ -99,15 +99,15 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-/** With `retryReads`, a failed status request is retried until the timeout (pass `Infinity` for none); only an unknown task (404) stops the wait. */
-export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retryReads = false) {
+/** With `retrySignal`, a failed status request is retried until the timeout (pass `Infinity` for none) or until the signal aborts; only an unknown task (404) stops the wait. */
+export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retrySignal?: AbortSignal) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
+  while (Date.now() - started < timeoutMs && !retrySignal?.aborted) {
     let task;
     try {
       task = await getTask(taskId);
     } catch (err) {
-      if (!retryReads || (err instanceof ApiError && err.status === 404)) throw err;
+      if (!retrySignal || (err instanceof ApiError && err.status === 404)) throw err;
     }
     if (task?.status === "completed") return task;
     if (task?.status === "failed" || task?.status === "cancelled") {
@@ -115,7 +115,7 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
-  throw new Error("Timed out waiting for task to finish");
+  throw new Error(retrySignal?.aborted ? "Stopped waiting for the task" : "Timed out waiting for task to finish");
 }
 
 /** A rejected tracked submission: the server's 409 `detail` (see README, tracked Ask attempts). */

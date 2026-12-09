@@ -219,6 +219,26 @@ try {
   await page.unroute('**/api/entity-review/merge');
   record('entity_merge_reports_a_failed_steward_and_keeps_the_committed_merge');
 
+  // Leaving the page ends the status retries.
+  assert.equal((await context.request.post(`${base}/api/_fixture/reset`)).status(), 200);
+  await page.reload();
+  await candidate('Cedar Lab 1').waitFor();
+  await withSteward('steward-away');
+  let awayCalls = 0;
+  await page.route('**/api/task/steward-away', route => { awayCalls += 1; return route.fulfill({ status: 502, json: { detail: 'Synthetic gateway failure' } }); });
+  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  while (awayCalls < 2) await page.waitForTimeout(100);
+  await page.getByRole('navigation').getByRole('link', { name: 'Documents', exact: true }).click();
+  await page.waitForURL('**/documents');
+  const callsOnLeaving = awayCalls;
+  await page.waitForTimeout(5000);
+  assert.ok(awayCalls <= callsOnLeaving + 1, 'status retries stop after the reader leaves the page');
+  await page.unroute('**/api/task/steward-away');
+  await page.unroute('**/api/entity-review/merge');
+  await page.goto(`${base}/entities/review`);
+  record('entity_merge_status_retries_stop_when_the_reader_leaves_the_page');
+
   // A merge whose undo hit a conflict shows that status instead of Undo.
   await page.route('**/api/entity-review/merges', route => route.fulfill({ json: { merges: [
     { merge_id: 'synthetic-conflict', primary_uuid: 'synthetic-review-9-left', duplicate_uuid: 'synthetic-review-9-right',

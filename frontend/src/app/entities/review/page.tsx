@@ -183,6 +183,14 @@ export default function EntityReviewPage() {
 
   useEffect(() => { load(); loadMerges(); }, []);
 
+  // Stops the steward status retries when the reader leaves this page.
+  const leftPage = useRef<AbortController>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    leftPage.current = controller;
+    return () => controller.abort();
+  }, []);
+
   const act = async <T,>(key: string, action: string, fn: () => Promise<T>, done: (result: T) => void) => {
     setBusyKey(key);
     setBusyAction(action);
@@ -196,7 +204,7 @@ export default function EntityReviewPage() {
       if (stewardTaskId) {
         setNotice({ kind: "info", text: "Steward reviewing the merge. Actions unlock when it finishes." });
         try {
-          await waitForTask(stewardTaskId, undefined, Infinity, true);
+          await waitForTask(stewardTaskId, undefined, Infinity, leftPage.current?.signal);
           setNotice(null);
         } catch (err) {
           setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });

@@ -69,11 +69,14 @@ class MutationAdmissionTests(unittest.IsolatedAsyncioTestCase):
                                    main.strands_orchestrator, main.graph_store,
                                    main.embeddings_store, main.conversations):
                     stack.enter_context(patch.object(dependency, "close", close))
+                scan = asyncio.create_task(asyncio.Event().wait())
+                stack.enter_context(patch.object(main, "_freshness_scan", scan))
                 paperless_close = AsyncMock(side_effect=close)
                 stack.enter_context(patch.object(main.paperless_client, "aclose", paperless_close))
                 async with main.lifespan(main.app):
                     await asyncio.wait_for(started.wait(), 1)
                 paperless_close.assert_awaited_once()
+                self.assertTrue(scan.cancelled())
                 self.assertTrue(all(worker.done() for worker in workers))
                 self.assertEqual([task["status"] for task in main._tasks.values()], ["cancelled"])
         finally:

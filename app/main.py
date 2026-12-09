@@ -566,6 +566,10 @@ async def lifespan(app: FastAPI):
         background_tasks = [task for task in (_auto_sync_task, _entity_steward_task) if task]
         if background_tasks:
             await asyncio.gather(*background_tasks, return_exceptions=True)
+        # A freshness scan outlives its callers and reads Paperless, so it stops before the client closes.
+        if _freshness_scan:
+            _freshness_scan.cancel()
+            await asyncio.gather(_freshness_scan, return_exceptions=True)
         # Schedulers are stopped first, so no new graph workers can be admitted.
         workers = list(_background_workers)
         for worker in workers:

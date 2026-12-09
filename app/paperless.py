@@ -55,15 +55,18 @@ class PaperlessClient:
                     headers=self.headers,
                     params=params,
                 )
+                # Checked before the reply is parsed, so a cancelled sync never fails on that reply's content.
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ListingCancelled
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ListingCancelled from exc
-                if isinstance(exc, httpx.HTTPStatusError):
-                    transient = exc.response.status_code in self.RETRY_STATUSES
-                else:  # A timeout is not retried: the read already waited its full timeout.
-                    transient = not isinstance(exc, httpx.TimeoutException)
+                # Only a dropped connection or an overload reply is transient. A timeout is not: the read already waited
+                # its full timeout. Other transport errors, such as an unsupported URL scheme, are permanent.
+                transient = (exc.response.status_code in self.RETRY_STATUSES if isinstance(exc, httpx.HTTPStatusError)
+                             else isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)))
                 if not transient or attempt == self.RETRY_ATTEMPTS:
                     raise
                 logger.warning("Paperless GET %s failed (%s); retry %d of %d", path, exc.__class__.__name__,

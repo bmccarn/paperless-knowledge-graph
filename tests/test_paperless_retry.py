@@ -58,6 +58,27 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
             await paperless(handle).get_document(7)
         self.assertEqual(len(calls), 1)
 
+    async def test_a_permanent_transport_error_is_not_retried(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            raise httpx.UnsupportedProtocol('bad scheme', request=request)
+
+        with self.assertRaises(httpx.UnsupportedProtocol):
+            await paperless(handle).get_document(7)
+        self.assertEqual(len(calls), 1)
+
+    async def test_a_cancel_before_the_reply_is_parsed_wins_over_malformed_content(self):
+        cancel = asyncio.Event()
+
+        def handle(request):
+            cancel.set()
+            return httpx.Response(200, content=b'not json')
+
+        with self.assertRaises(ListingCancelled):
+            await paperless(handle).get_documents(cancel_event=cancel)
+
     async def test_a_permanent_404_is_not_retried(self):
         calls = []
 

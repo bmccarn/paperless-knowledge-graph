@@ -228,7 +228,8 @@ try {
   await page.route('**/api/task/steward-away', route => { awayCalls += 1; return route.fulfill({ status: 502, json: { detail: 'Synthetic gateway failure' } }); });
   await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
   await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
-  while (awayCalls < 2) await page.waitForTimeout(100);
+  for (let wait = 0; awayCalls < 2 && wait < 150; wait += 1) await page.waitForTimeout(100);
+  assert.ok(awayCalls >= 2, 'the page retried the failed status read');
   await page.getByRole('navigation').getByRole('link', { name: 'Documents', exact: true }).click();
   await page.waitForURL('**/documents');
   const callsOnLeaving = awayCalls;

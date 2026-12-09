@@ -580,8 +580,8 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
     @one_model_deadline  # one budget for the whole question: every stage, retry, backoff and fallback shares it
     async def query(self, question: str, conversation_history: list = None, model_override: str = None, mode: str = "strict") -> dict:
+        generation = await get_corpus_generation_async()  # before any context is set: a deadline here leaks nothing
         token = _REQUEST_MODEL.set(model_override or self.model)
-        generation = await get_corpus_generation_async()
         generation_token = _REQUEST_GENERATION.set(generation)
         metrics = QueryMetrics() if self.question_pipeline else None
         metrics_token = CURRENT_QUERY_METRICS.set(metrics)

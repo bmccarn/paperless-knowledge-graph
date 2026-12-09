@@ -188,6 +188,22 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual(len(requests), 1)
 
+    async def test_a_deadline_during_the_corpus_read_leaves_no_model_override_behind(self):
+        from app.query import QueryEngine, _REQUEST_MODEL
+
+        async def never(*args):
+            await asyncio.sleep(60)
+
+        with patch.object(settings, "model_call_timeout_seconds", 0.2), \
+             patch("app.query.get_corpus_generation_async", never):
+            engine = QueryEngine()
+            try:
+                with self.assertRaises(APITimeoutError):
+                    await engine.query("Synthetic question", model_override="synthetic-override")
+            finally:
+                await engine.close()
+        self.assertIsNone(_REQUEST_MODEL.get())
+
     async def test_concurrent_asks_have_independent_deadlines(self):
         from app.query import QueryEngine
 

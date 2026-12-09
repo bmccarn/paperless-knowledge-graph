@@ -155,12 +155,13 @@ def alias_revocations(node: dict) -> list[dict]:
     Records are appended to the durable review ledger, never replacing reviews.
     """
     from app.entity_policy import alias_records, digest, name_key
-    identity = entity_identity(node)
     props = node.get("properties", node)
+    revoked = [record for record in alias_records(props) if record.get("status") in {"quarantined", "revoked", "untrusted"}]
+    if not revoked:
+        return []  # most nodes have none; building their identity first made each resolve scan the whole label
+    identity = entity_identity(node)
     records = []
-    for record in alias_records(props):
-        if record.get("status") not in {"quarantined", "revoked", "untrusted"}:
-            continue
+    for record in revoked:
         kind, alias = record.get("type"), record.get("alias")
         canonical = record.get("canonical_name") or identity["canonical_name"]
         if not isinstance(alias, str) or not alias.strip() or kind != identity["type"] or not canonical:

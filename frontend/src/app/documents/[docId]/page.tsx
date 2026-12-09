@@ -45,6 +45,7 @@ export default function DocumentDetailPage() {
   const requestVersion = useRef(0);
   const detail = loadedDocumentId === docId ? loadedDetail : null;
   const paperlessBaseUrl = usePaperlessUrl();
+  const paperlessUrl = getPaperlessDocUrl(docId, paperlessBaseUrl);
   const [loading, setLoading] = useState(true);
   const [reindexing, setReindexing] = useState(false);
   const [feedbackNote, setFeedbackNote] = useState("");
@@ -183,7 +184,7 @@ export default function DocumentDetailPage() {
             {detail.processing.open_feedback_count ? <Badge variant="destructive">{detail.processing.open_feedback_count} open review reports</Badge> : null}
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button asChild variant="outline"><a href={getPaperlessDocUrl(docId, paperlessBaseUrl)} target="_blank" rel="noopener noreferrer"><ExternalLink aria-hidden />Open in Paperless</a></Button>
+            {paperlessUrl && <Button asChild variant="outline"><a href={paperlessUrl} target="_blank" rel="noopener noreferrer"><ExternalLink aria-hidden />Open in Paperless</a></Button>}
             <Button onClick={handleReindex} loading={reindexing}><RefreshCw aria-hidden />Reindex</Button>
             <Button asChild variant="ghost"><Link href={`/query?q=${encodeURIComponent(`Why would document ${docId} be used as a source?`)}`}>Why sourced?</Link></Button>
           </div>

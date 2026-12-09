@@ -44,7 +44,8 @@ export default function DocumentDetailPage() {
   const [loadedDocumentId, setLoadedDocumentId] = useState<number | null>(null);
   const requestVersion = useRef(0);
   const detail = loadedDocumentId === docId ? loadedDetail : null;
-  const paperlessUrl = getPaperlessDocUrl(docId, usePaperlessUrl());
+  const paperlessBaseUrl = usePaperlessUrl();
+  const paperlessUrl = getPaperlessDocUrl(docId, paperlessBaseUrl);
   const [loading, setLoading] = useState(true);
   const [reindexing, setReindexing] = useState(false);
   const [feedbackNote, setFeedbackNote] = useState("");

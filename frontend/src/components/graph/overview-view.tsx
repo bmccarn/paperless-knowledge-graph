@@ -183,7 +183,8 @@ function DocumentPanel({ map, node, mention, onClose, onSelect }: {
 }) {
   const doc = Number(map.nodes[node].id.slice(4));
   const { source, error, retry } = useDocumentSource(doc);
-  const paperlessUrl = getPaperlessDocUrl(doc, usePaperlessUrl());
+  const paperlessBaseUrl = usePaperlessUrl();
+  const paperlessUrl = getPaperlessDocUrl(doc, paperlessBaseUrl);
   const entities = mentionsOf(map, node);
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label={mention === null ? "Inspector: document" : "Inspector: mention"}>

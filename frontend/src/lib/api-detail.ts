@@ -1,7 +1,7 @@
 /** Where FastAPI says a rejected value came from; the reason leads with the field, not this. */
 const LOCATIONS = ["body", "query", "path", "header", "cookie"];
 
-/** One reason per rejected field, e.g. "question: Field required". Never the submitted `input`. */
+/** One reason per rejected field, e.g. "question: Field required". Leaves out the item's `input`; the request models have no custom validators whose message could repeat it. */
 function validationReasons(items: unknown[]) {
   const reasons: string[] = [];
   for (const item of items) {

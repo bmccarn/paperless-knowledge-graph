@@ -850,17 +850,27 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         """Progress may stream; factual prose is delivered only at the acceptance boundary."""
         yield {"type": "status", "message": "Retrieving source evidence and auditing the complete answer…"}
         task = asyncio.create_task(self.query(question, conversation_history, model_override, mode))
+        await asyncio.sleep(0)  # the question starts its own clock first, so this one ends after it
+        loop = asyncio.get_running_loop()
+        expires = loop.time() + settings.model_call_timeout_seconds
         try:
             while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=10)
-                if not done:
+                remaining = expires - loop.time()
+                if remaining <= 0:
+                    # The budget is spent, but the question may still be draining its cancelled work. Tell the
+                    # consumer now; closing this generator waits for that work in the finally block.
+                    yield {"type": "expired"}
+                    return
+                done, _ = await asyncio.wait({task}, timeout=min(10, remaining))
+                if not done and loop.time() < expires:
                     yield {"type": "status", "message": "Source checks are still running…"}
             result = await task
             yield {"type": "complete", **result}
         finally:
             if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                if not task.cancelling():  # the question's own deadline has usually cancelled it already
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):  # the consumer has the failure already
                     await task
 
     # ── Retrieval (TUNED: wider net) ────────────────────────────────

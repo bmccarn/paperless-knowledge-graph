@@ -1263,6 +1263,8 @@ async def query_stream(req: QueryRequest):
             final_metadata = None
 
             async for event in events:
+                if event.get("type") == "expired":
+                    raise TimeoutError("The question's time budget ended")  # the failure path below reports it
                 if event.get("type") == "status" and attempt_id:
                     # Progress is best-effort and never holds the question: a slow write must not delay the
                     # answer, the deadline or the failure report. Each write waits for the one before it.
@@ -1303,12 +1305,12 @@ async def query_stream(req: QueryRequest):
             # The reader gets the reason now, even while a cancelled progress write is still giving its connection
             # back. The failure is saved next, and the Ask page follows a running attempt until it is saved.
             await queue.put({"type": "error", "message": QUERY_FAILED})
-            await _fail_attempt(attempt_id)
+            await _finish_despite_cancel(_fail_attempt(attempt_id))  # shutdown must not leave the failure unsaved
         finally:
             drop_pending_steps()
             # A cancelled worker finishes the stream's cleanup, and its Paperless read, before shutdown closes the client.
             try:
-                await events.aclose()
+                await _finish_despite_cancel(events.aclose())
             finally:
                 await queue.put(None)  # sentinel
 

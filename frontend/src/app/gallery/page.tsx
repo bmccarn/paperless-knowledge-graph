@@ -123,7 +123,7 @@ export default function GalleryPage() {
 
         <Section id="ask-controls" title="Ask controls">
           <Row name="Query mode"><QueryModes value={mode} onChange={setMode} /></Row>
-          <Row name="Model"><QueryModel models={[{ id: "example", name: "Example model" }]} value={model} defaultModel="example" onChange={setModel} /></Row>
+          <Row name="Model"><QueryModel models={[{ id: "example", name: "Example model" }]} unavailable={false} onRetry={() => {}} value={model} defaultModel="example" onChange={setModel} /></Row>
           <Row name="Delete confirmation"><AlertDialog><AlertDialogTrigger asChild><Button variant="outline">Delete conversation</Button></AlertDialogTrigger><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Delete conversation?</AlertDialogTitle><AlertDialogDescription>The conversation and its messages will be permanently deleted.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction asChild><Button variant="destructive">Delete conversation</Button></AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog></Row>
         </Section>
 

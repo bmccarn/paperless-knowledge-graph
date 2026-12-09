@@ -11,12 +11,13 @@ const link = "inline-flex min-h-11 items-center label-12 text-fg underline under
 export function SourceLinks({ source, title, paperlessBaseUrl }: { source: AnswerSource; title?: string; paperlessBaseUrl: string }) {
   const hidden = title && <span className="sr-only"> {title}</span>;
   if (!source.document_id) return null;
+  const paperless = getPaperlessDocUrl(source.document_id, paperlessBaseUrl, source.paperless_url);
   return (
     <span className="flex flex-wrap gap-x-4">
       <a href={`/documents/${source.document_id}`} className={link}>Open{hidden}</a>
-      <a href={source.paperless_url || getPaperlessDocUrl(source.document_id, paperlessBaseUrl)} target="_blank" rel="noopener noreferrer" className={link}>
+      {paperless && <a href={paperless} target="_blank" rel="noopener noreferrer" className={link}>
         Open in Paperless{hidden}
-      </a>
+      </a>}
     </span>
   );
 }

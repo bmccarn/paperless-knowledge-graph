@@ -50,6 +50,8 @@ export interface AnswerMessage {
   failed?: boolean;
   /** With `failed`: the server lost the worker (a restart) before it answered. */
   interrupted?: boolean;
+  /** With `failed`: the public failure text from the server, shown as the reason. */
+  failure?: string;
   confidence?: number;
   evidence?: { score?: number; level?: string };
   finalization?: { disposition?: string };
@@ -134,5 +136,5 @@ export function answerView(m: AnswerMessage): { state: AnswerState; reason: stri
     : sent && LEVELS.has(sent) ? sent as EvidenceLevel : scoreLevel(m.evidence?.score ?? m.confidence ?? 0);
   const candidate = m.claim_ledger?.candidate_text;
   const prose = !PROSE_STATES.has(state) ? null : typeof candidate === "string" && candidate ? candidate : plainAnswer(m.content);
-  return { state, reason: reason ?? reasonFor(state, m), level, prose };
+  return { state, reason: (m.failed && m.failure) || (reason ?? reasonFor(state, m)), level, prose };
 }

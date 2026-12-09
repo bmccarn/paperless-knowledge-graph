@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
@@ -903,8 +904,12 @@ async def document_detail(doc_id: int):
             "processing": processing,
             "feedback": feedback,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Document not found.") from exc
+        # No exception text or traceback: the Logs page shows this buffer to readers.
+        logger.warning("Document %s detail failed", doc_id)
+        raise HTTPException(status_code=500, detail="The document could not be loaded. Please try again.") from exc
 
 
 @app.post("/document/{doc_id}/feedback")

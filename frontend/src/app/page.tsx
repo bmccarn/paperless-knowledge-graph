@@ -482,7 +482,7 @@ export default function DashboardPage() {
             Cancelling. Finishing documents already in progress before another task can start.
           </p>
         )}
-        {tp.status === "failed" && (tp.error || !(tp.errors > 0)) && (
+        {tp.status === "failed" && (
           <p role="alert" className="label-13 text-error">{taskFailureMessage(tp)}</p>
         )}
         <p className="label-13 text-fg-muted tabular-nums">

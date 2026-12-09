@@ -299,6 +299,10 @@ test("a failed task says why: its message, else the error count it reported (#27
   await page.route("**/api/task/failed-reindex", route => route.fulfill({ json: task }));
   await page.goto(base);
   await page.getByRole("alert").getByText("Task failed with 3 errors", { exact: true }).waitFor();
+  // Post-processing errors are in the final count only, so the progress count (2) is not the whole story.
+  task = { ...failed, errors: 2 };
+  await page.reload();
+  await page.getByRole("alert").getByText("Task failed with 3 errors", { exact: true }).waitFor();
   // An explicit error takes precedence over the count.
   task = { ...failed, error: "Synthetic reindex failure" };
   await page.reload();

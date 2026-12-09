@@ -8,7 +8,7 @@ import httpx
 
 from tests.runtime import configure_test_environment
 configure_test_environment()
-from app.paperless import PaperlessClient
+from app.paperless import ListingCancelled, PaperlessClient
 
 
 def paperless(handle):
@@ -100,6 +100,47 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await read
         self.assertEqual(len(calls), 1)
+
+    async def test_a_cancel_between_the_failure_and_its_retry_stops_the_retry(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        client = paperless(handle)
+        client.RETRY_BACKOFF_SECONDS = 60
+        cancel = asyncio.Event()
+        read = asyncio.create_task(client.get_all_documents(cancel_event=cancel))
+        async with asyncio.timeout(2):
+            while not calls:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        cancel.set()
+        with self.assertRaises(ListingCancelled):
+            await asyncio.wait_for(read, 2)
+        self.assertEqual(len(calls), 1)
+
+    async def test_a_cancel_that_is_already_set_stops_after_the_first_failure(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        client = paperless(handle)
+        client.RETRY_BACKOFF_SECONDS = 60
+        cancel = asyncio.Event()
+        cancel.set()
+        with self.assertRaises(ListingCancelled):
+            await client.get_documents(cancel_event=cancel)
+        self.assertEqual(len(calls), 1)
+
+    async def test_a_permanent_error_is_raised_even_when_cancel_is_set(self):
+        cancel = asyncio.Event()
+        cancel.set()
+        with self.assertRaises(httpx.HTTPStatusError):
+            await paperless(lambda request: httpx.Response(404)).get_documents(cancel_event=cancel)
 
     async def test_reads_reuse_one_client_and_aclose_closes_it(self):
         client = PaperlessClient()

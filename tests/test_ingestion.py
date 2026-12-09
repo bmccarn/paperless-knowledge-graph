@@ -23,7 +23,7 @@ class PaperlessFixture:
         self.documents = {doc['id']: copy.deepcopy(doc) for doc in documents}
         self.fetches = []
 
-    async def get_all_documents(self, modified_after=None, page_size=100):
+    async def get_all_documents(self, modified_after=None, page_size=100, cancel_event=None):
         self.fetches.append(modified_after)
         return [copy.deepcopy(doc) for doc in self.documents.values()
                 if modified_after is None or datetime.fromisoformat(doc['modified']) > modified_after]
@@ -554,7 +554,7 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
                 self.paperless.documents = {i: document(i) for i in range(1, 7)}
                 self.existing(missing_id)
 
-                async def page(modified_after=None, page=1, page_size=50):
+                async def page(modified_after=None, page=1, page_size=50, cancel_event=None):
                     if modified_after is not None:
                         return {'results': [], 'next': None}
                     if page == 1:
@@ -881,6 +881,33 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.graph.documents[1]['title'], 'Existing usable document')
         self.assertEqual(self.graph.deleted, [])
         self.assertIn(1, self.embeddings.hashes)
+
+    async def test_cancel_between_a_listing_failure_and_its_retry_keeps_the_cancelled_result(self):
+        calls = []
+
+        def unavailable(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        real = PaperlessClient()
+        real.RETRY_BACKOFF_SECONDS = 60
+        real._client = httpx.AsyncClient(transport=httpx.MockTransport(unavailable))
+        self.paperless.get_all_documents = real.get_all_documents
+        cancel = asyncio.Event()
+        old = self.embeddings.last_sync
+        running = asyncio.create_task(pipeline.sync_documents(cancel_event=cancel))
+        async with asyncio.timeout(2):
+            while not calls:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        cancel.set()
+        result = await asyncio.wait_for(running, 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((result['status'], result['cancelled'], result['total'], result['errors']),
+                         ('cancelled', True, 0, 0))
+        self.assertFalse(result['checkpoint_advanced'])
+        self.assertEqual(self.embeddings.last_sync, old)
+        self.assertEqual(self.graph.deleted, [])
 
     async def test_owner_cancellation_also_drains_admitted_writer(self):
         self.extractor.started, self.extractor.release = asyncio.Event(), asyncio.Event()

@@ -57,6 +57,11 @@ export function onStatusHealth(listener: (healthy: boolean) => void) {
   return () => { statusListeners.delete(listener); };
 }
 
+/** Compare Paperless with the index now, instead of reading the stored comparison. Can take as long as listing the archive. */
+export function refreshFreshness() {
+  return apiFetch("/freshness?force=true");
+}
+
 /** Call `poll` every `ms` while the tab is visible, and once more when the tab returns. Returns the cleanup. */
 export function pollWhileVisible(poll: () => void, ms: number) {
   const tick = () => { if (!document.hidden) poll(); };

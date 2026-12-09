@@ -223,6 +223,23 @@ test("a hidden tab stops polling a running task, and returning shows how it ende
   assert.equal(taskRequests, before + 1);
 });
 
+test("an expired comparison says how old it is, and Check again refreshes it (#72)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  let status = { ...healthy, freshness: { ...freshness, stale: false, missing_documents: 0, refresh_due: true, age_seconds: 600 } };
+  const forced = [];
+  await page.route("**/api/status", route => route.fulfill({ json: status }));
+  await page.route("**/api/freshness?force=true", route => {
+    forced.push(route.request().url());
+    status = { ...healthy, freshness: { ...status.freshness, refresh_due: false, age_seconds: 0 } };
+    return route.fulfill({ json: status.freshness });
+  });
+  await page.goto(base);
+  await page.getByText("Paperless was last compared with the index 10 minutes ago.", { exact: false }).waitFor();
+  await page.getByRole("button", { name: "Check again", exact: true }).click();
+  await page.getByRole("button", { name: "Check again", exact: true }).waitFor({ state: "hidden" });
+  assert.equal(forced.length, 1);
+});
+
 test("a failed cancellation does not mark a healthy status as unavailable", async t => {
   const { page, healthy } = await fixturePage(t);
   healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };

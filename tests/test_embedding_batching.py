@@ -72,6 +72,13 @@ def out_of_range_index(rows):
     return rows
 
 
+def boolean_index(rows):
+    for row in rows:
+        if row.index == 1:
+            row.index = True  # True == 1 would otherwise pass as index 1
+    return rows
+
+
 def wrong_dimension(rows):
     rows[0].embedding = rows[0].embedding[:-1]
     return rows
@@ -180,7 +187,7 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.requests), 3)
 
     async def test_invalid_replies_attach_no_vector_and_never_mark_the_document_complete(self):
-        for corrupt in (short_reply, duplicate_index, out_of_range_index, wrong_dimension, empty_vector):
+        for corrupt in (short_reply, duplicate_index, out_of_range_index, boolean_index, wrong_dimension, empty_vector):
             with self.subTest(corrupt=corrupt.__name__):
                 self.pool.writes.clear()
                 self.set_hash.reset_mock()

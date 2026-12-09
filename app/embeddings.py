@@ -396,6 +396,8 @@ class EmbeddingsStore:
             batch = [text[:24000] for text in texts[start:start + EMBEDDING_BATCH_SIZE]]
             async def _call():
                 resp = await self.openai.embeddings.create(model=self.model, input=batch)
+                if any(type(row.index) is not int for row in resp.data):  # the SDK does not coerce a JSON true
+                    raise ValueError("Embedding reply has a non-integer index")
                 rows = sorted(resp.data, key=lambda row: row.index)
                 if [row.index for row in rows] != list(range(len(batch))):
                     raise ValueError("Embedding reply does not cover each input exactly once")

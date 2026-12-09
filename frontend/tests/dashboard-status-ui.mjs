@@ -240,6 +240,19 @@ test("an expired comparison says how old it is, and Check again refreshes it (#7
   assert.equal(forced.length, 1);
 });
 
+test("a failed Check again says so without marking the status as old (#72)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  const status = { ...healthy, freshness: { ...freshness, stale: false, missing_documents: 0, refresh_due: true, age_seconds: 600 } };
+  await page.route("**/api/status", route => route.fulfill({ json: status }));
+  await page.route("**/api/freshness?force=true", route => route.fulfill({ status: 502, json: { detail: "paperless down" } }));
+  await page.goto(base);
+  await page.getByRole("button", { name: "Check again", exact: true }).click();
+  await page.getByText("API error: 502 paperless down", { exact: true }).waitFor();
+  // The status itself is fine, so the page does not claim it is showing an old one.
+  assert.equal(await page.getByText("Showing the last successful status", { exact: false }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).isEnabled(), true);
+});
+
 test("a failed cancellation does not mark a healthy status as unavailable", async t => {
   const { page, healthy } = await fixturePage(t);
   healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };

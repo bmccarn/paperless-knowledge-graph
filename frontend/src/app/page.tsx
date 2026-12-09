@@ -190,7 +190,11 @@ export default function DashboardPage() {
 
   const checkAgain = () => {
     setChecking(true);
-    refreshFreshness().then(fetchStatus).catch((e) => setError(errMsg(e, "The check could not run."))).finally(() => setChecking(false));
+    // Apply the new comparison directly: a status read now could join a poll that started before it.
+    refreshFreshness()
+      .then((freshness) => setStatus((s) => s && { ...s, freshness }))
+      .catch((e) => showToast(errMsg(e, "The check could not run.")))
+      .finally(() => setChecking(false));
   };
 
   const loadOverview = useCallback(() => {
@@ -253,6 +257,7 @@ export default function DashboardPage() {
           loadOverview();
         }
       } catch {
+        if (mine !== latest) return;
         stop();
         setActiveTaskId(null);
         setTaskProgress(null);

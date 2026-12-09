@@ -105,11 +105,11 @@ try {
   await visible('Original OCR text');
   record('query_supported_citation', 'Accepted answer displays supported claim and complete quote; Document 101 citation opens original document inspection.');
 
-  for (const scenario of ['interrupt', 'stream-error']) {
+  for (const [scenario, reason] of [['interrupt', 'The query failed. Please try again.'], ['stream-error', 'Synthetic verifier outage']]) {
     await page.goto(`${base}/query`);
     await page.getByPlaceholder('Ask a question...').fill(`Run ${scenario} synthetic scenario`);
     await page.getByPlaceholder('Ask a question...').press('Enter');
-    await visible('The answer failed. Your question was not answered.');
+    await visible(reason);
     assert.ok(!(await page.locator('body').innerText()).includes('DO_NOT_KEEP_UNSUPPORTED_$999'));
     await capture(`query-${scenario}`);
     record(`query_${scenario}`, 'Uncompleted provisional draft is removed instead of finalized.');

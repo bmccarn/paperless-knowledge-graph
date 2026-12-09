@@ -25,7 +25,7 @@ import { TypeDot } from "@/components/kind-shape";
 import { errMsg } from "@/lib/utils";
 import { answerState, type AnswerMessage, type AnswerState } from "@/lib/answer-state";
 import {
-  getStatus, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
+  getStatus, pollWhileVisible, refreshFreshness, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
   listConversations, getConversation, getEntityReviewCandidates, getDocuments,
 } from "@/lib/api";
 import type { FreshnessDocumentRef, FreshnessStatus, HealthyStatusResponse } from "@/lib/types";
@@ -115,6 +115,18 @@ function indexAge(lastSync: string | null): string {
   return `The index was updated on ${at.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })} at ${time}.`;
 }
 
+/** The comparison made last, so a status read that began before Check again cannot bring back an older one. */
+function newerComparison(shown: FreshnessStatus | undefined, read: FreshnessStatus | undefined) {
+  return shown?.checked_at && read?.checked_at && Date.parse(shown.checked_at) > Date.parse(read.checked_at) ? shown : read;
+}
+
+/** "3 minutes ago", or hours from two hours on. */
+function checkedAgo(seconds: number): string {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes >= 120) return `${Math.round(minutes / 60)} hours ago`;
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"} ago`;
+}
+
 type StoredMessage = AnswerMessage & { role: string };
 
 /** The question and stored state of the last answer in each of the five newest conversations. */
@@ -160,6 +172,7 @@ export default function DashboardPage() {
   const [searching, setSearching] = useState(false);
   const [confirm, setConfirm] = useState<"reindex" | "repair" | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [checking, setChecking] = useState(false);
   const [overview, setOverview] = useState<Overview>({});
   const logRef = useRef<HTMLDivElement>(null);
   const followLog = useRef(true);
@@ -174,11 +187,20 @@ export default function DashboardPage() {
           setError(s.error || "Backend degraded");
           return;
         }
-        setStatus(s);
+        setStatus((previous) => ({ ...s, freshness: newerComparison(previous?.freshness, s.freshness) }));
         setError(null);
       })
       .catch((e) => setError(e.message));
   }, []);
+
+  const checkAgain = () => {
+    setChecking(true);
+    // Apply the new comparison directly: a status read now could join a poll that started before it.
+    refreshFreshness()
+      .then((freshness) => setStatus((s) => s && { ...s, freshness }))
+      .catch((e) => showToast(errMsg(e, "The check could not run.")))
+      .finally(() => setChecking(false));
+  };
 
   const loadOverview = useCallback(() => {
     Promise.allSettled([
@@ -197,8 +219,7 @@ export default function DashboardPage() {
   useEffect(() => {
     fetchStatus();
     loadOverview();
-    const i = setInterval(fetchStatus, 10000);
-    return () => clearInterval(i);
+    return pollWhileVisible(fetchStatus, 10000);
   }, [fetchStatus, loadOverview]);
 
   // Select the running task before rendering its controls.
@@ -227,23 +248,27 @@ export default function DashboardPage() {
   // Poll task progress
   useEffect(() => {
     if (!activeTaskId) return;
-    const interval = setInterval(async () => {
+    let latest = 0;
+    const stop = pollWhileVisible(async () => {
+      const mine = ++latest;
       try {
         const t = await getTask(activeTaskId);
+        if (mine !== latest) return; // a newer read started, for example on returning to the tab
         setTaskProgress(t as TaskProgress);
         if (t.status === "completed" || t.status === "failed" || t.status === "cancelled") {
-          clearInterval(interval);
+          stop();
           fetchStatus();
           setOverview({});
           loadOverview();
         }
       } catch {
-        clearInterval(interval);
+        if (mine !== latest) return;
+        stop();
         setActiveTaskId(null);
         setTaskProgress(null);
       }
     }, 2000);
-    return () => clearInterval(interval);
+    return stop;
   }, [activeTaskId, fetchStatus, loadOverview]);
 
   // Follow new log lines only while the log is scrolled to the bottom. Scroll the log itself, never the page.
@@ -380,6 +405,13 @@ export default function DashboardPage() {
       The archive holds {status.graph.documents.toLocaleString()} documents and {status.graph.entities.toLocaleString()} entities.{" "}
       {indexAge(status.last_sync)}
     </p>
+
+    {freshness?.refresh_due && (
+      <p className="label-13 flex flex-wrap items-center gap-x-3 gap-y-1 text-fg-muted">
+        Paperless was last compared with the index {checkedAgo(freshness.age_seconds ?? 0)}.
+        <Button size="sm" variant="outline" onClick={checkAgain} loading={checking}>Check again</Button>
+      </p>
+    )}
 
     {error && (
       <Alert variant="destructive">

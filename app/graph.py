@@ -575,8 +575,11 @@ class GraphStore:
                     await tx.run("MATCH ()-[r]->() WHERE elementId(r) = $id SET r = $props", id=row["id"], props=props)
                 else:
                     await tx.run("MATCH ()-[r]->() WHERE elementId(r) = $id DELETE r", id=row["id"])
-            await tx.run("""MATCH (n) WHERE $pid IN coalesce(n.source_doc_ids, []) AND NOT n:Document
-                             SET n.source_doc_ids = [id IN n.source_doc_ids WHERE id <> $pid]""", pid=paperless_id)
+            # Entities this document supported without finishing an edge are cleanup candidates too.
+            result = await tx.run("""MATCH (n) WHERE $pid IN coalesce(n.source_doc_ids, []) AND NOT n:Document
+                             SET n.source_doc_ids = [id IN n.source_doc_ids WHERE id <> $pid]
+                             RETURN n.uuid AS uuid""", pid=paperless_id)
+            affected.update([row["uuid"] async for row in result if row["uuid"]])
             await tx.run("MATCH (d:Document {paperless_id: $pid}) DETACH DELETE d", pid=paperless_id)
             # Promote legacy node-local negatives before UUID deletion. PG is
             # committed first; a failed graph transaction merely leaves a safe,
@@ -586,6 +589,7 @@ class GraphStore:
             await self._preserve_alias_revocations([{"properties": row["props"], "labels": row["labels"]} async for row in result])
             result = await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
                              AND NOT coalesce(n.review_anchor, false)
+                             AND size(coalesce(n.source_doc_ids, [])) = 0
                              AND NOT EXISTS { (n)--() }
                              WITH n, n.uuid AS uuid DELETE n RETURN uuid""", affected=list(affected))
             await self._delete_entity_embeddings([row["uuid"] async for row in result])

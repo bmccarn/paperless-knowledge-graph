@@ -16,6 +16,10 @@ export interface HealthyStatusResponse {
 
 export interface FreshnessStatus {
   stale: boolean;
+  /** When Paperless was last compared, how old that comparison is, and whether a refresh (`/freshness?force=true`) is due. */
+  checked_at?: string;
+  age_seconds?: number;
+  refresh_due?: boolean;
   paperless_documents: number;
   indexed_documents: number;
   docs_with_embeddings?: number;

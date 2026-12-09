@@ -199,6 +199,7 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_error_event_reaches_the_reader_while_a_cancelled_progress_write_still_holds_the_connection(self):
         pool, cleanup_done, recorded = asyncio.Semaphore(1), asyncio.Event(), []  # one connection, as in a busy pool
+        saving, save_release = asyncio.Event(), asyncio.Event()
 
         async def set_step(attempt_id, step):
             async with pool:
@@ -209,6 +210,8 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
         async def fail_attempt(attempt_id, error, state="failed"):
             async with pool:
+                saving.set()
+                await save_release.wait()
                 recorded.append((error, state))
 
         self.stack.enter_context(patch.object(conversations, "set_attempt_step", set_step))
@@ -229,8 +232,17 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(elapsed, BUDGET + 0.4)  # the cleanup is still blocked: the reader did not wait for it
             self.assertEqual(recorded, [])  # and the failure is not saved yet
             cleanup_done.set()
-            async for _ in events:  # the stream ends once the failure is saved
-                pass
+            await asyncio.wait_for(saving.wait(), 3)
+
+            async def rest_of_stream():
+                async for _ in events:
+                    pass
+
+            rest = asyncio.create_task(rest_of_stream())
+            await asyncio.sleep(0.2)
+            self.assertFalse(rest.done())  # the stream stays open while the failure is being saved
+            save_release.set()
+            await asyncio.wait_for(rest, 3)  # and ends once it is saved
             for worker in list(main._background_workers):
                 await asyncio.wait_for(worker, 5)
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # saved after the cleanup, as the Ask page expects

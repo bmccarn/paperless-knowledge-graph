@@ -74,7 +74,8 @@ def _is_transient(exc: Exception) -> bool:
     if is_transient_provider_error(exc):
         return True
     if isinstance(exc, APIStatusError):
-        return False  # a typed HTTP status decides; its message text must not
+        # A typed HTTP status decides, not its message text. 408, 409 and any 5xx are the statuses the SDK retried.
+        return exc.status_code in (408, 409) or exc.status_code >= 500
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return True
     # asyncpg / neo4j transient connection errors

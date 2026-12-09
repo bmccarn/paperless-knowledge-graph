@@ -30,7 +30,7 @@ class Calls(list):
 
 
 @asynccontextmanager
-async def endpoint(status=None, real_sleep=False, message="synthetic failure"):
+async def endpoint(status=None, real_sleep=False, message="synthetic failure", reply_delay=0):
     """A local endpoint. status=None accepts requests and never answers; "drip" answers one byte at a time
     for ever; a number replies with that status; a list replies with each status in turn, then repeats the
     last one. Status 200 returns a chat completion. real_sleep keeps the retry helper's backoff delay."""
@@ -53,6 +53,7 @@ async def endpoint(status=None, real_sleep=False, message="synthetic failure"):
             if status is None:
                 await reader.read()  # hold the connection open without answering
                 return
+            await asyncio.sleep(reply_delay)
             if status == "drip":
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n")
                 while True:
@@ -175,6 +176,32 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await engine.close()
         self.assertEqual(requests.models, ["synthetic-primary"] * 4 + ["synthetic-fallback"])
+
+    async def test_query_fallback_after_slow_retries_ends_at_the_original_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint([429, 429, 429, 429, None], reply_delay=0.2) as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 1.0):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(APITimeoutError):
+                        await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
+                finally:
+                    await engine.close()
+        self.assertEqual(len(requests), 5)  # four slow primary attempts, then a fallback that never answers
+        self.assertLess(time.monotonic() - started, 1.3)  # a fresh deadline for the fallback would end near 1.8
+
+    async def test_query_retries_a_408_then_succeeds(self):
+        from app.query import QueryEngine
+
+        async with endpoint([408, 200]) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 2)
 
     async def test_query_json_helper_retries_a_503_then_succeeds(self):
         from app.query import QueryEngine

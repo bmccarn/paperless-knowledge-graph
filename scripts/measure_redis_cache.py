@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Count Redis round trips and elapsed time for RedisCache reads and writes.
+
+Run against a disposable local Redis only:
+  python3 scripts/measure_redis_cache.py --redis-url redis://127.0.0.1:6379/15
+"""
+
+from __future__ import annotations
+
+import argparse
+import statistics
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests.runtime import configure_test_environment  # noqa: E402
+
+configure_test_environment()
+from app.cache import CorpusGeneration, RedisCache  # noqa: E402
+
+PREFIX = "measure-redis-cache"
+VALUE = {"answer": "x" * 2000, "sources": list(range(20))}
+
+
+class CountingRedis:
+    """Counts commands that reach Redis. Each command is one network round trip."""
+
+    def __init__(self, client):
+        self._client = client
+        self.commands = 0
+
+    def __getattr__(self, name):
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+
+        def counted(*args, **kwargs):
+            self.commands += 1
+            return attr(*args, **kwargs)
+        return counted
+
+
+def measure(label, redis, operation, iterations):
+    redis.commands = 0
+    durations = []
+    for index in range(iterations):
+        started = time.perf_counter()
+        operation(index)
+        durations.append((time.perf_counter() - started) * 1e6)
+    durations.sort()
+    print(f"{label:<22} round_trips/op={redis.commands / iterations:.2f}  "
+          f"mean={statistics.fmean(durations):7.1f}us  p50={durations[len(durations) // 2]:7.1f}us  "
+          f"p95={durations[int(len(durations) * .95)]:7.1f}us")
+    return redis.commands / iterations, statistics.fmean(durations)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--redis-url", required=True)
+    parser.add_argument("--iterations", type=int, default=2000)
+    args = parser.parse_args()
+    if urlparse(args.redis_url).hostname not in {"127.0.0.1", "localhost"}:
+        parser.error("measure against a disposable local Redis only")
+
+    import redis
+    raw = redis.Redis.from_url(args.redis_url)
+    counted = CountingRedis(raw)
+    cache, n = RedisCache(counted, PREFIX), args.iterations
+    try:
+        cache.clear()
+        cache.set("warm", VALUE)
+        print(f"redis {raw.info('server')['redis_version']}, {n} iterations per operation")
+        measure("PING (floor)", counted, lambda i: counted.ping(), n)
+        measure("get hit", counted, lambda i: cache.get("warm"), n)
+        measure("get miss", counted, lambda i: cache.get(f"absent-{i}"), n)
+        measure("set", counted, lambda i: cache.set(f"key-{i}", VALUE), n)
+        measure("set ttl=0 (evict)", counted, lambda i: cache.set(f"key-{i}", None, ttl=0), n)
+        measure("clear", counted, lambda i: cache.clear(), n)
+        generation = CorpusGeneration(counted)
+        measure("corpus generation get", counted, lambda i: generation.get(), n)
+    finally:
+        keys = list(raw.scan_iter(match=f"{PREFIX}:*"))
+        if keys:
+            raw.delete(*keys)
+        raw.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -388,6 +388,20 @@ test("a rejection without a detail shows the generic failure, not its status tex
   assert.equal(await page.getByText("Service Unavailable").count(), 0);
 });
 
+test("a rejected request shows its detail while the attempt status cannot be read", async t => {
+  const { context } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready, status } = await askPage(context);
+  await page.goto(`${base}/query`);
+  await ready();
+  await page.route("**/api/conversations/*/status*", route => route.fulfill({ status: 502, json: { detail: "Backend request failed" } }));
+  await page.route("**/api/query/stream", route => route.fulfill({ status: 404, json: { detail: "Conversation not found" } }));
+  await composer.fill("Rejected with status down");
+  await composer.press("Enter");
+  await page.getByText("Conversation not found", { exact: true }).waitFor();
+  assert.equal(await status.count(), 0, "No progress line beside a final rejection");
+});
+
 test("a proxy 502 after the server saved a failure shows the saved failure, not the proxy's detail", async t => {
   const { context } = await counted(t);
   await context.request.post(`${base}/api/_fixture/reset`);

@@ -656,8 +656,8 @@ function QueryContent() {
       if (!isCurrent()) return;
       if (e instanceof ApiError) reported = e.detail;
       // A terminal stream error shows its reason now, with no progress line; reading the saved attempt below adds Retry's settings and can take a while.
-      // A rejection waits for that read: a proxy 502 can follow a failure the server saved.
-      if (reported && !(e instanceof ApiError)) {
+      // A 4xx rejection is final, and shows now too. A 5xx waits for that read: a proxy 502 can follow a failure the server saved.
+      if (reported && (!(e instanceof ApiError) || e.status < 500)) {
         setMessages(withOutcome({ role: "assistant", content: "", failed: true, failure: reported, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
         setFailureShown(true);
       }

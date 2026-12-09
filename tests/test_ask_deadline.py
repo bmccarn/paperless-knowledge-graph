@@ -247,6 +247,94 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(worker, 5)
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # saved after the cleanup, as the Ask page expects
 
+    @contextlib.asynccontextmanager
+    async def lifespan_with_a_slow_paperless_read(self, events, reads, paperless):
+        """The app's real lifespan, with the shared Paperless client and a read that stays pending."""
+        real_aclose = paperless.aclose
+
+        async def aclose():
+            events.append(("close", all(read.done() for read in reads)))
+            await real_aclose()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(main, "_tasks", {}))
+            stack.enter_context(patch.object(main, "_auto_sync_loop", AsyncMock()))
+            stack.enter_context(patch.object(main, "_entity_steward_loop", AsyncMock()))
+            for dependency in (main.graph_store, main.embeddings_store, main.conversations):
+                stack.enter_context(patch.object(dependency, "init", AsyncMock()))
+                stack.enter_context(patch.object(dependency, "close", AsyncMock()))
+            for dependency in (main.extractor, main.classifier, main.strands_orchestrator):
+                stack.enter_context(patch.object(dependency, "close", AsyncMock()))
+            stack.enter_context(patch.object(main, "paperless_client", paperless))
+            stack.enter_context(patch.object(paperless, "aclose", aclose))
+            async with main.lifespan(main.app):
+                yield
+
+    def paperless_reading_engine(self, events, reads):
+        """A real QueryEngine whose question waits on a Paperless read and drains it slowly when it ends."""
+        from app.paperless import PaperlessClient
+
+        paperless = PaperlessClient()
+        paperless.RETRY_BACKOFF_SECONDS = 60  # the read sits in its retry wait until it is cancelled
+        paperless._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+        engine = query_module.QueryEngine()
+
+        async def read_and_wait(question, conversation_history, mode):
+            read = asyncio.create_task(paperless.get_document(7))
+            reads.append(read)
+            try:
+                await read
+            finally:
+                await asyncio.sleep(0.05)  # cleanup that takes a moment, as a real drain can
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+                events.append("stream drained")
+
+        self.stack.enter_context(patch.object(engine, "_query", read_and_wait))
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        return paperless
+
+    async def test_a_deadline_with_a_pending_paperless_read_ends_the_stream_before_the_shared_client_closes(self):
+        events, reads = [], []
+        paperless = self.paperless_reading_engine(events, reads)
+        request = main.QueryRequest(question="Synthetic question", conversation_id=uuid.uuid4(), mode="strict",
+                                    submission_id=uuid.uuid4())
+        async with self.lifespan_with_a_slow_paperless_read(events, reads, paperless):
+            response = await main.query_stream(request)
+            started, seen = time.monotonic(), []
+
+            async def until_error():
+                async for chunk in response.body_iterator:
+                    seen.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
+                    if '"type": "error"' in seen[-1]:
+                        return time.monotonic() - started
+
+            elapsed = await asyncio.wait_for(until_error(), 3)  # the step write never returns, and the error still arrives
+            self.assertLess(elapsed, BUDGET + 0.4)
+            async for _ in response.body_iterator:  # the worker has finished when its stream ends
+                pass
+        self.assertEqual(events, ["stream drained", ("close", True)])
+        self.assertEqual(sum('"type": "error"' in chunk for chunk in seen), 1)
+        self.assert_failed_attempt()  # exactly one failure saved
+        self.assertTrue(paperless._client is None)
+
+    async def test_shutdown_with_a_pending_paperless_read_and_a_blocked_progress_write_drains_before_the_client_closes(self):
+        events, reads = [], []
+        paperless = self.paperless_reading_engine(events, reads)
+        request = main.QueryRequest(question="Synthetic question", conversation_id=uuid.uuid4(), mode="strict",
+                                    submission_id=uuid.uuid4())
+        with patch.object(settings, "model_call_timeout_seconds", 120):  # no deadline: shutdown is what cancels
+            async with self.lifespan_with_a_slow_paperless_read(events, reads, paperless):
+                await main.query_stream(request)
+                async with asyncio.timeout(2):
+                    while not reads or not self.steps:
+                        await asyncio.sleep(0)
+                await asyncio.sleep(0.05)  # the progress write is blocked and the read is pending
+        self.assertEqual(events, ["stream drained", ("close", True)])
+        self.fail_attempt.assert_awaited_once()
+        self.assertEqual(self.fail_attempt.await_args.args[1:], (None, "interrupted"))
+        self.assertTrue(paperless._client is None)
+
     async def test_an_accepted_answer_returns_without_yielding_after_its_last_check(self):
         marks = []
 

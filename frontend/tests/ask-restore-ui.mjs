@@ -365,6 +365,10 @@ test("a reported failure shows its reason while the attempt status cannot be rea
   await control(context, { finish: "fail", message: "model route unavailable" });
   const failedTurn = page.getByRole("article", { name: "Answer" });
   await failedTurn.getByText("model route unavailable", { exact: true }).waitFor();
+  // Reads keep failing for a while: no progress line, and no Reconnecting notice beside the reason.
+  await delay(2500);
+  assert.equal(await status.count(), 0, "The progress line is hidden once the stream reported the failure");
+  assert.equal(await page.getByText("Reconnecting…").count(), 0);
   await page.unroute("**/api/conversations/*/status*");
   await failedTurn.getByRole("button", { name: "Retry" }).waitFor();
   await ready();
@@ -377,6 +381,11 @@ test("a proxy 502 after the server saved a failure shows the saved failure, not 
   const { page, composer, ready } = await askPage(context);
   await page.goto(`${base}/query`);
   await ready();
+  // The status read is held, so the proxy's detail has a chance to show before the saved failure arrives.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  await page.route("**/api/conversations/*/status*", async route => { await held; await route.fallback(); });
   // The server runs the question to a saved failure; the response then reaches the page as a 502.
   await page.route("**/api/query/stream", async route => {
     await context.request.post(route.request().url(), { data: route.request().postDataJSON() });
@@ -384,6 +393,10 @@ test("a proxy 502 after the server saved a failure shows the saved failure, not 
   });
   await composer.fill("Run stream-error synthetic scenario");
   await composer.press("Enter");
+  await page.getByRole("heading", { name: "Run stream-error synthetic scenario", exact: true }).waitFor();
+  await delay(1500);
+  assert.equal(await page.getByText("Backend request failed").count(), 0, "The proxy's detail waits for the saved attempt");
+  release();
   await page.getByRole("article", { name: "Answer" }).getByText(SAVED_FAILURE, { exact: true }).waitFor();
   await ready();
   assert.equal(await page.getByText("Backend request failed").count(), 0);

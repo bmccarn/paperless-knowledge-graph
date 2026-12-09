@@ -343,6 +343,8 @@ function QueryContent() {
   const [showHistory, setShowHistory] = useState(false);
   const [showHistoryDesktop, setShowHistoryDesktop] = useState(true);
   const [statusMessage, setStatusMessage] = useState("");
+  // A stream error's reason is on screen while the saved attempt is still being read: no progress line.
+  const [failureShown, setFailureShown] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [followUpSuggestions, setFollowUpSuggestions] = useState<string[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -369,6 +371,7 @@ function QueryContent() {
   };
   const clearStream = () => {
     setStatusMessage("");
+    setFailureShown(false);
     startTimer(0);
     setSubmitted(null);
   };
@@ -652,8 +655,12 @@ function QueryContent() {
     } catch (e) {
       if (!isCurrent()) return;
       if (e instanceof ApiError) reported = e.detail;
-      // Show a reported reason now; reading the saved attempt below adds Retry's settings and can take a while.
-      if (reported) setMessages(withOutcome({ role: "assistant", content: "", failed: true, failure: reported, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
+      // A terminal stream error shows its reason now, with no progress line; reading the saved attempt below adds Retry's settings and can take a while.
+      // A rejection waits for that read: a proxy 502 can follow a failure the server saved.
+      if (reported && !(e instanceof ApiError)) {
+        setMessages(withOutcome({ role: "assistant", content: "", failed: true, failure: reported, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
+        setFailureShown(true);
+      }
       // The server decides what happened: read the attempt instead of guessing from the broken stream.
       let attemptId: string | undefined = submissionId || undefined;
       if (e instanceof AttemptConflict) {
@@ -999,7 +1006,7 @@ function QueryContent() {
               );
             })}
 
-            {loading && <StreamStatus step={statusMessage || "Starting"} seconds={elapsed}
+            {loading && !failureShown && <StreamStatus step={statusMessage || "Starting"} seconds={elapsed}
               detail={submitted ? `${modeName(submitted.mode)} · ${models.find(m => m.id === submitted.model)?.name ?? submitted.model}` : undefined} />}
 
             {/* Follow-up suggestions */}

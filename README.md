@@ -138,7 +138,7 @@ To run only the databases and start the backend directly on your machine, use [`
 | `STRANDS_MODEL` | Optional model override for Strands calls | Same as `GEMINI_MODEL` |
 | `STRANDS_MAX_CONCURRENT_CALLS` | Maximum concurrent helper calls and audit workers per answer (1 to 16) | `4` |
 | `STRANDS_CALL_TIMEOUT_SECONDS` | Deadline for one helper call | `45` |
-| `MODEL_CALL_TIMEOUT_SECONDS` | Deadline for one query, classifier, summary or embedding request, with no SDK retry. The query engine makes one attempt per call. Classifier, summary and embedding requests make at most four attempts; a summary that comes back too short gets one more request with its own four. | `120` |
+| `MODEL_CALL_TIMEOUT_SECONDS` | Deadline for one classifier, summary or embedding request, and for each query model call. A query call shares this one deadline across its attempts, the waits between them and its rate-limit fallback. The SDK does not retry. Query, classifier, summary and embedding requests make at most four attempts on transient provider errors such as HTTP 503; a summary that comes back too short gets one more request with its own four. | `120` |
 | `ANSWER_AUDIT_TIMEOUT_SECONDS` | Time allowed per audit batch and per repair. The total audit deadline scales with the number of batches. | `60` |
 | `QUESTION_PIPELINE_ENABLED` | Enables the experimental original-source question pipeline | `false` |
 | `SOURCE_DATE_ORDER` | How to read numeric dates: `mdy`, `dmy` or `reject_ambiguous`. Two-digit years never supply a century. | `mdy` |

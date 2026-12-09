@@ -18,17 +18,24 @@ configure_test_environment()
 from app.config import settings
 
 
+COMPLETION = {"id": "synthetic", "object": "chat.completion", "created": 0, "model": "synthetic",
+              "choices": [{"index": 0, "finish_reason": "stop",
+                           "message": {"role": "assistant", "content": "synthetic answer"}}]}
+
+
 class Calls(list):
     """Request lines the endpoint received, and the backoff delays the retry helper asked for."""
     sleeps: list
 
 
 @asynccontextmanager
-async def endpoint(status=None):
+async def endpoint(status=None, real_sleep=False):
     """A local endpoint. status=None accepts requests and never answers; "drip" answers one byte at a time
-    for ever; otherwise it replies with that status."""
+    for ever; a number replies with that status; a list replies with each status in turn, then repeats the
+    last one. Status 200 returns a chat completion. real_sleep keeps the retry helper's backoff delay."""
     requests = Calls()
     requests.sleeps = []
+    statuses = list(status) if isinstance(status, list) else [status]
 
     async def no_delay(seconds):
         requests.sleeps.append(seconds)
@@ -40,6 +47,7 @@ async def endpoint(status=None):
                            if line.lower().startswith(b"content-length")), 0)
             await reader.readexactly(length)
             requests.append(head.split(b"\r\n")[0])
+            status = statuses[min(len(requests), len(statuses)) - 1]
             if status is None:
                 await reader.read()  # hold the connection open without answering
                 return
@@ -49,7 +57,7 @@ async def endpoint(status=None):
                     writer.write(b" ")
                     await writer.drain()
                     await asyncio.sleep(0.05)
-            body = json.dumps({"error": {"message": "synthetic failure"}}).encode()
+            body = json.dumps(COMPLETION if status == 200 else {"error": {"message": "synthetic failure"}}).encode()
             writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                          "Connection: close\r\n\r\n".encode() + body)
             await writer.drain()
@@ -62,7 +70,8 @@ async def endpoint(status=None):
     try:
         with patch.object(settings, "litellm_url", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"), \
              patch.object(settings, "litellm_api_key", "synthetic-test-only"), \
-             patch("app.retry.asyncio", SimpleNamespace(sleep=no_delay, timeout=asyncio.timeout)):  # no real backoff delay
+             patch("app.retry.asyncio", SimpleNamespace(sleep=asyncio.sleep if real_sleep else no_delay,
+                                                      timeout=asyncio.timeout)):
             yield requests
     finally:
         server.close()
@@ -84,6 +93,72 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                     await engine.close()
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual(len(requests), 1)
+
+    async def test_query_recovers_from_a_503_then_success(self):
+        from app.query import QueryEngine
+
+        async with endpoint([503, 200]) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 2)
+
+    async def test_query_stops_after_four_attempts_when_the_provider_keeps_failing(self):
+        from openai import InternalServerError
+        from app.query import QueryEngine
+
+        async with endpoint(503) as requests:
+            engine = QueryEngine()
+            try:
+                with self.assertRaises(InternalServerError):
+                    await engine._llm_generate("Synthetic question")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 4)
+
+    async def test_query_backoff_and_retries_share_the_one_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint(503, real_sleep=True) as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 0.3):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with patch("app.retry.random.uniform", return_value=5.0):  # every backoff outlasts the deadline
+                        with self.assertRaises(APITimeoutError):
+                            await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
+                finally:
+                    await engine.close()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(requests), 1)
+
+    async def test_query_rate_limit_fallback_runs_after_the_retries_inside_the_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint([429, 429, 429, 429, 200]) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 5)
+
+    async def test_query_json_helper_retries_a_503_then_succeeds(self):
+        from app.query import QueryEngine
+
+        body = json.dumps({"entities": []})
+        completion = {**COMPLETION, "choices": [{**COMPLETION["choices"][0],
+                                                 "message": {"role": "assistant", "content": body}}]}
+        async with endpoint([503, 200]) as requests:
+            with patch.dict(COMPLETION, completion):
+                engine = QueryEngine()
+                try:
+                    self.assertEqual(await engine._llm_json("Synthetic helper"), {"entities": []})
+                finally:
+                    await engine.close()
+        self.assertEqual(len(requests), 2)
 
     async def test_a_response_that_keeps_trickling_in_still_ends_at_the_deadline(self):
         from app.query import QueryEngine

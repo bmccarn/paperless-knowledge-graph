@@ -16,7 +16,7 @@ from typing import Any
 from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
 from app.config import settings
-from app.retry import model_client_options
+from app.retry import QUICK_BACKOFF, model_client_options, one_model_deadline, retry_with_backoff
 
 def _owner_name():
     return settings.owner_name or "the document owner"
@@ -136,9 +136,15 @@ class QueryEngine:
     def _active_model(self):
         return _REQUEST_MODEL.get() or self.model
 
+    async def _create(self, **request):
+        """One model request, retried on transient provider errors. Callers hold the deadline."""
+        return await retry_with_backoff(lambda: self.client.chat.completions.create(**request),
+                                        operation="query_model", **QUICK_BACKOFF)
+
+    @one_model_deadline
     async def _llm_generate(self, prompt: str) -> str:
         try:
-            response = await self.client.chat.completions.create(
+            response = await self._create(
                 model=self._active_model(),
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -146,20 +152,21 @@ class QueryEngine:
         except Exception as e:
             if _is_rate_limited(e):
                 logger.warning(f"Rate limited on {self._active_model()}, falling back to {settings.fallback_model}")
-                response = await self.client.chat.completions.create(
+                response = await self._create(
                     model=settings.fallback_model,
                     messages=[{"role": "user", "content": prompt}],
                 )
                 return response.choices[0].message.content
             raise
 
+    @one_model_deadline
     async def _llm_json(self, prompt: str) -> any:
         """Use the configured helper route, independent of the answer-model override."""
         models_to_try = [self.model, settings.fallback_model]
         last_error = None
         for model in models_to_try:
             try:
-                response = await self.client.chat.completions.create(
+                response = await self._create(
                     model=model,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},

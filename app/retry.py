@@ -1,6 +1,7 @@
 """Shared retry utilities with exponential backoff for transient errors."""
 
 import asyncio
+import functools
 import logging
 import random
 
@@ -36,6 +37,26 @@ def model_client_options() -> dict:
     """
     deadline = settings.model_call_timeout_seconds
     return {"timeout": Timeout(deadline, connect=5.0), "max_retries": 0, "http_client": _DeadlineClient(deadline)}
+
+
+# Short waits between attempts, for callers that a reader is waiting on.
+QUICK_BACKOFF = {"base_delay": 0.5, "max_delay": 4.0}
+
+
+def one_model_deadline(method):
+    """Give a model-call method one deadline for everything it does: each attempt, the waits between
+    attempts and any fallback call. Expiry raises APITimeoutError, as a single stalled request does."""
+    @functools.wraps(method)
+    async def wrapper(*args, **kwargs):
+        scope = asyncio.timeout(settings.model_call_timeout_seconds)
+        try:
+            async with scope:
+                return await method(*args, **kwargs)
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            raise APITimeoutError(request=httpx.Request("POST", settings.litellm_url)) from None
+    return wrapper
 
 # Transient HTTP status codes worth retrying
 _TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}

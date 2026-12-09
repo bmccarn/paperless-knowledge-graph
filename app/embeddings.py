@@ -12,7 +12,7 @@ import asyncpg
 from openai import AsyncOpenAI
 
 from app.config import settings
-from app.retry import model_client_options, retry_db, retry_with_backoff
+from app.retry import QUICK_BACKOFF, model_client_options, retry_db, retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -357,7 +357,7 @@ class EmbeddingsStore:
                 )
                 return resp.data[0].embedding
             # A strict (question-pipeline) search waits briefly between attempts and keeps provider text out of the log.
-            pacing = {"base_delay": 0.5, "max_delay": 4.0, "redact": True} if strict else {}
+            pacing = {**QUICK_BACKOFF, "redact": True} if strict else {}
             return await retry_with_backoff(_call, operation='generate_embedding', **pacing)
         except Exception as e:
             if strict:

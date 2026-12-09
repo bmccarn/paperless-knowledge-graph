@@ -114,17 +114,23 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000) {
+/** With `retrySignal`, retry failed status reads until the deadline or until the reader leaves. */
+export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retrySignal?: AbortSignal) {
   const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const task = await getTask(taskId);
-    if (task.status === "completed") return task;
-    if (task.status === "failed" || task.status === "cancelled") {
+  while (Date.now() - started < timeoutMs && !retrySignal?.aborted) {
+    let task;
+    try {
+      task = await getTask(taskId);
+    } catch (err) {
+      if (!retrySignal) throw err;
+    }
+    if (task?.status === "completed") return task;
+    if (task?.status === "failed" || task?.status === "cancelled") {
       throw new Error(task.error || `Task ${task.status}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
-  throw new Error("Timed out waiting for task to finish");
+  throw new Error(retrySignal?.aborted ? "Stopped waiting for the task" : "Timed out waiting for task to finish");
 }
 
 /** A rejected tracked submission: the server's 409 `detail` (see README, tracked Ask attempts). */

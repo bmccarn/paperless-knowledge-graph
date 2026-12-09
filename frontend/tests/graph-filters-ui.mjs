@@ -112,7 +112,9 @@ try {
     await sheet.getByRole('button', { name: /^Show \d+ links$/ }).click();
     await page.screenshot({ path: path.join(artifacts, `filtered-focus-${width}-${theme}.png`) });
     await page.keyboard.press('t');
-    await page.getByRole('table', { name: 'Links of Rowan Vale' }).waitFor();
+    // On phone the table key opens the Links tab, which lists the filtered links.
+    if (width === 390) await page.getByRole('tab', { name: /^Links/, selected: true }).waitFor();
+    else await page.getByRole('table', { name: 'Links of Rowan Vale' }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('from'), '2026-01');
     await page.screenshot({ path: path.join(artifacts, `filtered-table-${width}-${theme}.png`) });
   }

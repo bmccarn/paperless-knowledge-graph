@@ -33,6 +33,13 @@ test("no complete event (stream error, HTTP error or dropped stream) is Failed",
   }
 });
 
+test("a failure shows the server's public text as its only reason, and an interruption keeps its own", () => {
+  assert.deepEqual(answerView({ content: "", failed: true, failure: "model route unavailable" }),
+    { state: "failed", reason: "model route unavailable", level: undefined, prose: null });
+  assert.equal(answerView({ content: "", failed: true, interrupted: true, failure: "ignored" }).state, "interrupted");
+  assert.equal(answerView({ content: "", failed: true, failure: "" }).reason, "The answer failed. Your question was not answered.");
+});
+
 test("a complete event without a known disposition is never shown as checked", () => {
   for (const event of [{}, { finalization: {} }, complete("something_new")]) {
     assert.deepEqual(answerState(event), { state: "not_checked" });

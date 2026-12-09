@@ -825,7 +825,7 @@ function QueryContent() {
   const openSource = (source: Source, dates?: Record<string, string>) =>
     setSelectedSource({ ...source, date: dates?.[String(source.document_id)] });
 
-  const renderConversationList = () => <ConversationList conversations={conversations} unavailable={conversationsError} onRetry={() => void loadConversations()} activeId={activeConvId}
+  const renderConversationList = () => <ConversationList conversations={conversations} unavailable={conversationsError} onRetry={loadConversations} activeId={activeConvId}
     onNew={handleNewConversation} onOpen={loadConversation} onRename={handleRename} onDelete={handleDeleteConversation} />;
 
   return (
@@ -1027,7 +1027,7 @@ function QueryContent() {
           <div className="max-w-3xl min-[1180px]:max-w-[996px] mx-auto space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="question" className="label-14 shrink-0">Ask a question</label>
-              <QueryModel models={models} unavailable={modelsError} onRetry={() => void loadModels()} value={selectedModel || defaultModel} defaultModel={defaultModel} onChange={setSelectedModel} />
+              <QueryModel models={models} unavailable={modelsError} onRetry={loadModels} value={selectedModel || defaultModel} defaultModel={defaultModel} onChange={setSelectedModel} />
             </div>
             <form onSubmit={(e) => { e.preventDefault(); handleSubmit(); }} className="flex gap-2 items-end">
               <Textarea

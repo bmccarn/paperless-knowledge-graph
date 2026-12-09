@@ -95,7 +95,7 @@ export function GraphFiltersSheet({ legend, ...props }: Props & { legend?: Legen
       <div className="border-b px-5 pb-4 pt-5"><SheetTitle className="heading-16">Filters</SheetTitle><SheetDescription id="graph-filter-description" className="mt-1">{summary?.focus.name ?? "The archive"} · <span role="status" className="tabular-nums">{total} links match</span></SheetDescription></div>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <GraphFilterControls {...props} />
-        {legend && <section aria-labelledby="graph-filter-legend" className="mt-5 space-y-2 md:hidden">
+        {legend && <section aria-labelledby="graph-filter-legend" className="mt-5 space-y-2">
           <h3 id="graph-filter-legend" className="mb-3 label-13 font-semibold">Legend</h3>
           <LegendContent items={legend} />
         </section>}

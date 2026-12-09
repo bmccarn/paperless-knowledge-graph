@@ -57,7 +57,7 @@ try {
   // Switching tabs changes tab=, and a reload restores it.
   await tab(page, "Evidence").click();
   await page.waitForURL(url => url.searchParams.get("tab") === "evidence");
-  assert.ok(await panel.getByRole("link", { name: /\d{4}|20\d\d/ }).count() > 0 || await panel.getByRole("list").count() > 0, "Evidence lists documents");
+  assert.ok(await panel.getByRole("list").count() > 0, "Evidence lists documents");
   await page.reload();
   await tabs.waitFor();
   assert.equal(await tab(page, "Evidence").getAttribute("aria-selected"), "true");

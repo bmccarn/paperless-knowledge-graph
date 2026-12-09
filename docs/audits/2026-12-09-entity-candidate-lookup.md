@@ -6,7 +6,7 @@ Issue [#275](https://github.com/bmccarn/paperless-knowledge-graph/issues/275). M
 
 `EntityResolver.resolve` read every node of the label for each mention and ran its veto checks on every one of them. On a label with 5,000 Person nodes, a document of 24 mentions took about 26 s. Two changes cut that to about 1.3 s with identical results:
 
-1. The veto checks in `_match` run only for a node that already has a reason to match, and `alias_revocations` skips nodes that have no revoked alias. Both reorderings return the same values. `name_key` is a pure function, so it is now cached.
+1. The veto checks in `_match` run only for a node that already has a reason to match, and `alias_revocations` skips nodes that have no revoked alias. Both reorderings return the same values. Caching `name_key` was tried and gave no gain once the read was narrowed: 1.2 to 1.3 s without the cache against 1.3 to 1.4 s with it.
 2. `GraphStore.get_entity_candidates` reads only the nodes that can change the result. The resolver passes one word for each name key a match can have. The query leaves out a node only when its name is plain ASCII, none of the words appears in its name or alias records, it has no revoked alias, and it is not the isolated node for this source.
 
 The number of queries per document did not change. The number of rows iterated fell by 94%.

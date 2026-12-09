@@ -30,6 +30,18 @@ EXTRACTION_RETRY_DELAY = timedelta(hours=24)
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
+
+def deferred_extraction_ids(failures: dict[int, dict], docs: dict[int, dict]) -> set[int]:
+    """IDs of `docs` whose current fingerprint failed enough times to wait out the retry delay."""
+    now = _now()
+    return {
+        doc_id for doc_id, doc in docs.items()
+        if (failure := failures.get(doc_id))
+        and failure["fingerprint"] == PaperlessClient.ingestion_fingerprint(doc)
+        and failure["attempts"] >= EXTRACTION_FAILURE_LIMIT
+        and now < failure["last_failed_at"] + EXTRACTION_RETRY_DELAY
+    }
+
 # Type adjudication belongs to the extractor's source-aware verification pass.
 # Never run a name/title-only alternate-meaning classifier after acceptance.
 _document_bindings: ContextVar[DocumentBindings | None] = ContextVar("document_entity_bindings", default=None)
@@ -169,6 +181,8 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
         if coverage.get("status") != "complete":
             raise ValueError("Extraction coverage is incomplete; previous index retained")
         extracting = False
+        # Extraction succeeded; a later write failure must not keep the document deferred.
+        await embeddings_store.delete_extraction_failure(doc_id)
 
         bindings = DocumentBindings(doc_id, extracted, content, entity_resolver)
 
@@ -904,17 +918,10 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
     deferred_ids = set()
     if not force and selected_ids:
-        now = _now()
-        failures = await embeddings_store.get_extraction_failures()
-        deferred_ids = {
-            doc_id for doc_id in selected_ids
-            if (failure := failures.get(doc_id))
-            and failure["fingerprint"] == PaperlessClient.ingestion_fingerprint(current[doc_id])
-            and failure["attempts"] >= EXTRACTION_FAILURE_LIMIT
-            and now < failure["last_failed_at"] + EXTRACTION_RETRY_DELAY
-        }
+        deferred_ids = deferred_extraction_ids(
+            await embeddings_store.get_extraction_failures(), {i: current[i] for i in selected_ids})
         selected_ids -= deferred_ids
-    docs =[current[doc_id] for doc_id in sorted(selected_ids)]
+    docs = [current[doc_id] for doc_id in sorted(selected_ids)]
     force_ids = selected_ids if force else missing_ids
     deleted_ids = (graph_ids | embedding_ids | hash_ids) - set(current)
     held_ids = {int(doc["id"]) for doc in held}

@@ -329,6 +329,16 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
             await pipeline.sync_documents()
         self.assertEqual(self.embeddings.last_sync, previous)
 
+    async def test_successful_extraction_clears_failures_even_when_a_later_write_fails(self):
+        now = self.clock()
+        await self.fail_three_times(now)
+        self.extractor.fail = False
+        self.embeddings.fail_generate = True
+        self.assertEqual((await pipeline.reindex_document(1))['status'], 'error')
+        self.assertEqual(self.embeddings.failures, {})
+        self.embeddings.fail_generate = False
+        self.assertEqual((await pipeline.sync_documents())['processed'], 1)
+
     async def test_only_classification_and_extraction_failures_count(self):
         self.embeddings.fail_generate = True
         self.assertEqual((await pipeline.sync_documents())['status'], 'failed')
@@ -346,8 +356,14 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         now = self.clock()
         await self.fail_three_times(now)
         self.serve_status(main)
-        drift = (await main._freshness_snapshot(force=True))['drift']
-        self.assertEqual([ref['id'] for ref in drift['missing_hashes']], [1])
+        main._last_failed_extraction = None  # as after a restart: only the persisted rows remain
+        snapshot = await main._freshness_snapshot(force=True)
+        self.assertEqual([ref['id'] for ref in snapshot['drift']['missing_hashes']], [1])
+        self.assertEqual([ref['id'] for ref in snapshot['drift']['deferred_failures']], [1])
+        self.assertEqual(snapshot['deferred_failure_documents'], 1)
+        now[0] += timedelta(hours=25)
+        self.assertEqual((await main._freshness_snapshot(force=True))['deferred_failure_documents'], 0)
+        now[0] -= timedelta(hours=25)
         main._tasks.clear()
         main._cancel_events.clear()
         steward = AsyncMock(return_value='steward-task')

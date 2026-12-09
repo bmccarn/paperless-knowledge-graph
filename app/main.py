@@ -18,7 +18,8 @@ from typing import Literal, Optional
 from app.config import settings
 from app.embeddings import embeddings_store
 from app.graph import graph_store, _graph_node_id
-from app.pipeline import sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document
+from app.pipeline import (
+    deferred_extraction_ids, sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document)
 from app.paperless import paperless_client, PaperlessClient
 from app.relationship_support import support_records
 from app.query import query_engine
@@ -276,6 +277,7 @@ async def _scan_freshness() -> tuple[dict, float]:
     fingerprints = await embeddings_store.get_ingestion_fingerprints()
     changed_since_index = {doc_id for doc_id, doc in docs_by_id.items()
                            if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
+    deferred_failures = deferred_extraction_ids(await embeddings_store.get_extraction_failures(), docs_by_id)
     last_sync = await embeddings_store.get_last_sync()
     indexed_docs = counts.get("documents", 0)
     paperless_docs = len(paperless_ids)
@@ -321,6 +323,7 @@ async def _scan_freshness() -> tuple[dict, float]:
         "missing_embedding_documents": len(missing_embeddings),
         "extra_embedding_documents": len(extra_embeddings),
         "missing_hash_documents": len(missing_hashes),
+        "deferred_failure_documents": len(deferred_failures),
         "extra_hash_documents": len(extra_hashes),
         "modified_after_last_sync_documents": len(modified_after_last_sync),
         "changed_since_index_documents": len(changed_since_index),
@@ -336,6 +339,7 @@ async def _scan_freshness() -> tuple[dict, float]:
             "modified_after_last_sync": _sample_document_refs(modified_after_last_sync, docs_by_id),
             "changed_since_index": _sample_document_refs(changed_since_index, docs_by_id),
             "held_by_skip_tag": _sample_document_refs(held_ids, all_docs_by_id),
+            "deferred_failures": _sample_document_refs(deferred_failures, docs_by_id),
         },
         "last_sync": last_sync.isoformat() if last_sync else None,
         "latest_paperless_modified": latest_modified,

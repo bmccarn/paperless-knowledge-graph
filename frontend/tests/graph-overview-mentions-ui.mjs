@@ -155,6 +155,16 @@ try {
   }
   await document.getByRole('button', { name: 'Retry' }).waitFor();
 
+  // Paperless link: offered once the archive's Paperless address is known, hidden while the configuration fails; the in-app link stays.
+  await p.goto(`${base}/graph?view=overview&layer=mentions&sel=doc:7001`);
+  await document.getByRole('link', { name: 'Open in Paperless' }).waitFor();
+  await p.route('**/api/config', route => route.fulfill({ status: 500, json: { detail: 'Synthetic config failure' } }));
+  await p.goto(`${base}/graph?view=overview&layer=mentions&sel=doc:7001`);
+  await document.getByRole('link', { name: 'Open document' }).waitFor();
+  await p.waitForLoadState('networkidle');
+  assert.equal(await document.getByRole('link', { name: 'Open in Paperless' }).count(), 0);
+  await p.unroute('**/api/config');
+
   // 5. Hide and show at a fixed camera keep names, camera and the entity selection; a selected mention moves to its entity.
   await open(`&layer=mentions&sel=${A}`);
   await p.getByRole('status').filter({ hasText: 'All 7 drawn' }).waitFor();

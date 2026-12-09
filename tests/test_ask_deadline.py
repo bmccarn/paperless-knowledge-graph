@@ -521,6 +521,20 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
             loop.set_exception_handler(previous)
         self.assertEqual(reported, [])
 
+    async def test_an_answer_that_arrives_after_the_deadline_is_not_a_success_even_if_the_loop_was_too_busy_to_fire_the_timer(self):
+        from openai import APITimeoutError
+
+        async def blocked(question, conversation_history, mode):
+            time.sleep(BUDGET + 0.15)  # a stalled write blocks the loop; the timer cannot fire before this returns
+            return {"answer": "synthetic answer", "sources": []}
+
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "_query", blocked))
+        with self.assertRaises(APITimeoutError):
+            await engine.query("Synthetic question")
+        with self.assertRaises(APITimeoutError):  # and the stream reports no complete event
+            [event async for event in engine.query_stream("Synthetic question")]
+
     async def test_an_accepted_answer_returns_without_yielding_after_its_last_check(self):
         marks = []
 

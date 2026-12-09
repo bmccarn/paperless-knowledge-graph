@@ -48,17 +48,24 @@ QUICK_BACKOFF = {"base_delay": 0.5, "max_delay": 4.0}
 def one_model_deadline(method):
     """Give an async method one deadline for everything it does, so the stages inside it share one budget:
     each attempt, the waits between attempts and any fallback call. Expiry raises APITimeoutError, as a
-    single stalled request does. Each call starts its own budget; concurrent calls do not share one."""
+    single stalled request does, and so does a result that arrives after the deadline because a busy event
+    loop could not fire the timer first. Each call starts its own budget; concurrent calls do not share one."""
     @functools.wraps(method)
     async def wrapper(*args, **kwargs):
-        scope = asyncio.timeout(settings.model_call_timeout_seconds)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + settings.model_call_timeout_seconds
+        scope = asyncio.timeout_at(deadline)
+        expired = lambda: APITimeoutError(request=httpx.Request("POST", settings.litellm_url))
         try:
             async with scope:
-                return await method(*args, **kwargs)
+                result = await method(*args, **kwargs)
         except TimeoutError:
             if not scope.expired():
                 raise
-            raise APITimeoutError(request=httpx.Request("POST", settings.litellm_url)) from None
+            raise expired() from None
+        if loop.time() >= deadline:
+            raise expired()
+        return result
     return wrapper
 
 # Transient HTTP status codes worth retrying

@@ -74,8 +74,7 @@ async def endpoint(status=None, real_sleep=False, message="synthetic failure", r
     try:
         with patch.object(settings, "litellm_url", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"), \
              patch.object(settings, "litellm_api_key", "synthetic-test-only"), \
-             patch("app.retry.asyncio", SimpleNamespace(sleep=asyncio.sleep if real_sleep else no_delay,
-                                                      timeout=asyncio.timeout)):
+             patch("app.retry.asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": asyncio.sleep if real_sleep else no_delay})):
             yield requests
     finally:
         server.close()

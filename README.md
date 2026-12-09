@@ -221,7 +221,6 @@ After changing models, test extraction on one small and one large document befor
 | `/graph/node/{uuid}` | GET | Node details and relationships; `?summary=1` returns light focus, link and document rows with owner status |
 | `/graph/neighbors/{uuid}?depth=2` | GET | Multi-hop neighborhood |
 | `/graph/paths?a=...&b=...` | GET | Up to 5 paths between two entities over semantic links, ranked by their weakest link; the owner is left out unless `include_owner=1` |
-| `/graph/initial?limit=300` | GET | Initial graph for the explorer |
 | `/graph/mentions?owner=show\|hide&after=...` | GET | Read-only pages of document mentions, one per document and entity, with the filtered total; rows carry document ids, not titles |
 | `/graph/document-source/{doc_id}` | GET | A mentioned document's title and date when Paperless serves it; otherwise `state` is `missing` (404) or `denied` (401 or 403) |
 | `/conversations` | GET, POST | Lists or creates saved conversations |

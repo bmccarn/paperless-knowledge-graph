@@ -65,8 +65,8 @@ const rgb = (page, color) => page.evaluate(color => {
   return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).join(',');
 }, color);
 
-async function open(page, focus, ready) {
-  await page.goto(`${base}/graph?focus=${focus}`);
+async function open(page, focus, ready, query = '') {
+  await page.goto(`${base}/graph?focus=${focus}${query}`);
   await page.getByText(ready, { exact: false }).first().waitFor();
 }
 /** Wait until the first fit has run and the paint stays still. */
@@ -304,7 +304,9 @@ test('the fixture leaf shows its empty state and its documents', async t => {
 test('on a phone the leaf shows its inspector without a selection', async t => {
   const page = await newPage(t, { width: 390, height: 844 });
   await open(page, 'nb-leaf', 'No direct links extracted. This entity appears in 2 documents.');
-  await page.getByRole('complementary', { name: 'Evidence inspector' }).getByRole('link', { name: 'Ask about this' }).waitFor();
+  // The phone page opens on Links, whose facts carry Ask about this; no inspector sheet covers the empty list.
+  await page.getByRole('link', { name: 'Ask about this', exact: true }).waitFor();
+  assert.equal(await inspector(page).count(), 0);
 });
 
 test('the legend lists exactly the kinds and link styles in view, in token colors, and collapses', async t => {
@@ -349,13 +351,14 @@ test('the legend lists exactly the kinds and link styles in view, in token color
   }
 });
 
-test('on a phone the legend is a sheet and the inspector opens on selection', async t => {
+test('on a phone the legend is a section of Filters and the inspector opens on selection', async t => {
   const page = await newPage(t, { width: 390, height: 844 });
-  await open(page, 'nb-desk', deskReady);
+  await open(page, 'nb-desk', deskReady, '&tab=graph');
   assert.equal(await inspector(page).count(), 0, 'No inspector until something is selected');
-  await page.getByRole('button', { name: 'Legend', exact: true }).click();
-  const sheet = page.getByRole('dialog', { name: 'Legend' });
-  await sheet.waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Legend', exact: true }).count(), 0, 'The canvas has no Legend button on phone');
+  await page.getByRole('button', { name: /^Filters/ }).first().click();
+  const sheet = page.getByRole('dialog', { name: 'Filters' });
+  await sheet.getByRole('heading', { name: 'Legend', exact: true }).waitFor();
   assert.deepEqual(await sheet.getByRole('list', { name: 'Kinds' }).getByRole('listitem').allInnerTexts(), ['Organization', 'Other']);
   await page.keyboard.press('Escape');
   await settled(page);

@@ -375,6 +375,19 @@ test("a reported failure shows its reason while the attempt status cannot be rea
   assert.equal(await page.getByText("model route unavailable").count(), 1, "The reason shows once");
 });
 
+test("a rejection without a detail shows the generic failure, not its status text", async t => {
+  const { context } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready } = await askPage(context);
+  await page.goto(`${base}/query`);
+  await ready();
+  await page.route("**/api/query/stream", route => route.fulfill({ status: 503, json: {} }));
+  await composer.fill("Rejected without detail");
+  await composer.press("Enter");
+  await page.getByText(FAILED).waitFor();
+  assert.equal(await page.getByText("Service Unavailable").count(), 0);
+});
+
 test("a proxy 502 after the server saved a failure shows the saved failure, not the proxy's detail", async t => {
   const { context } = await counted(t);
   await context.request.post(`${base}/api/_fixture/reset`);

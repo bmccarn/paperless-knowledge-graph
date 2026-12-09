@@ -13,7 +13,7 @@ export class ApiError extends Error {
   }
 }
 
-/** The error response's text `detail`, or its status text. */
+/** The error response's text `detail`, or "" when it has none. */
 async function rejectionDetail(res: Response) {
   try {
     const body = await res.json();
@@ -21,7 +21,7 @@ async function rejectionDetail(res: Response) {
   } catch {
     // Non-JSON upstream failures still retain their HTTP status.
   }
-  return res.statusText;
+  return "";
 }
 
 export async function apiFetch(path: string, options?: RequestInit) {
@@ -32,7 +32,7 @@ export async function apiFetch(path: string, options?: RequestInit) {
       ...options?.headers,
     },
   });
-  if (!res.ok) throw new ApiError(res.status, await rejectionDetail(res));
+  if (!res.ok) throw new ApiError(res.status, (await rejectionDetail(res)) || res.statusText);
   return res.json();
 }
 

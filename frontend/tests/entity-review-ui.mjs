@@ -187,17 +187,18 @@ try {
   await page.route('**/api/task/steward-flaky', async route => {
     calls.push(Date.now());
     if (calls.length === 1) return route.fulfill({ status: 502, json: { detail: 'Synthetic gateway failure' } });
-    if (calls.length === 2) { enabledAfterFailedRead = await enabledControls(); return route.fulfill({ json: { status: 'running' } }); }
+    if (calls.length === 2) return route.fulfill({ status: 404, json: { detail: 'Task not found' } });
+    if (calls.length === 3) { enabledAfterFailedRead = await enabledControls(); return route.fulfill({ json: { status: 'running' } }); }
     return route.fulfill({ json: { status: 'completed', result: { reviewed_count: 1 } } });
   });
   mergesBeforeFlaky = merges.length;
   await candidate('Cedar Lab 2').getByRole('button', { name: 'Merge', exact: true }).click();
   await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
   await toasts.getByText('Merged Cedar Laboratory 2 into Cedar Lab 2.', { exact: true }).waitFor({ timeout: 15000 });
-  assert.equal(calls.length, 3, 'failed read, running, then completed');
+  assert.equal(calls.length, 4, '502, 404, running, then completed');
   assert.deepEqual(enabledAfterFailedRead, [], 'controls stay locked after the failed read');
   assert.equal(merges.length, mergesBeforeFlaky + 1, 'no second merge');
-  assert.equal(await page.getByText(/steward failed|502/).count(), 0, 'a failed read is not reported as a steward failure');
+  assert.equal(await page.getByText(/steward failed|502|404/).count(), 0, 'a failed read is not reported as a steward failure');
   assert.ok(await mergeButtons.first().isEnabled());
   await page.unroute('**/api/task/steward-flaky');
   await page.unroute('**/api/entity-review/merge');
@@ -239,20 +240,6 @@ try {
   await page.unroute('**/api/entity-review/merge');
   await page.goto(`${base}/entities/review`);
   record('entity_merge_status_retries_stop_when_the_reader_leaves_the_page');
-
-  // A task the backend no longer knows (404) is not retried: the wait ends and the controls unlock.
-  assert.equal((await context.request.post(`${base}/api/_fixture/reset`)).status(), 200);
-  await page.goto(`${base}/entities/review`);
-  await candidate('Cedar Lab 1').waitFor();
-  await withSteward('steward-gone');
-  await page.route('**/api/task/steward-gone', route => route.fulfill({ status: 404, json: { detail: 'Unknown task' } }));
-  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
-  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
-  await page.getByRole('alert').getByText('Merge saved, but the steward failed: API error: 404 Unknown task', { exact: true }).waitFor();
-  assert.ok(await runSteward.isEnabled(), 'controls unlock when the task is unknown');
-  await page.unroute('**/api/task/steward-gone');
-  await page.unroute('**/api/entity-review/merge');
-  record('entity_merge_unlocks_when_the_steward_task_is_unknown');
 
   // A merge whose undo hit a conflict shows that status instead of Undo.
   await page.route('**/api/entity-review/merges', route => route.fulfill({ json: { merges: [

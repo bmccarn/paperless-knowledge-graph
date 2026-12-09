@@ -114,7 +114,7 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-/** With `retrySignal`, a failed status request is retried until the timeout (pass `Infinity` for none) or until the signal aborts; only an unknown task (404) stops the wait. */
+/** With `retrySignal`, retry failed status reads until the deadline or until the reader leaves. */
 export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retrySignal?: AbortSignal) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs && !retrySignal?.aborted) {
@@ -122,7 +122,7 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
     try {
       task = await getTask(taskId);
     } catch (err) {
-      if (!retrySignal || (err instanceof ApiError && err.status === 404)) throw err;
+      if (!retrySignal) throw err;
     }
     if (task?.status === "completed") return task;
     if (task?.status === "failed" || task?.status === "cancelled") {

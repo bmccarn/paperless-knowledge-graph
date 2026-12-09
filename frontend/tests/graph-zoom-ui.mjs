@@ -83,7 +83,7 @@ try {
   assert.ok(Math.abs(await boundaryCanvas.evaluate(element => element.__zoom.k) - boundaryZoom) < 0.001,
             'Automatic fit must not continue animating over a boundary gesture');
   // A fresh untouched renderer still gets its automatic fit (checked below).
-  await page.goto(`${base}/graph?focus=nb-desk`);
+  await page.goto(`${base}/graph?focus=nb-desk&tab=graph`);
   const canvas = page.locator('canvas').first();
   await canvas.waitFor({ state: 'visible' });
   await page.waitForFunction(() => window.__graphPaint['Front desk']);
@@ -134,7 +134,8 @@ try {
   await page.getByRole('complementary', { name: 'Evidence inspector' }).waitFor({ state: 'visible' });
   await page.waitForTimeout(300);
   await page.screenshot({ path: path.join(artifacts, 'graph-inspector-closeup.png'), fullPage: true });
-  async function assertSelectedVisible(phase) {
+  // Crossing 768 px changes the page layout, so the canvas is drawn again: its zoom is the fitted zoom, not the user's.
+  async function assertSelectedVisible(phase, keepZoom = true) {
     const box = await canvas.boundingBox();
     const point = await page.evaluate(() => window.__graphPaint['Front desk']);
     assert.ok(point.x > 10 && point.x < box.width - 10 && point.y > 10 && point.y < box.height - 10,
@@ -143,7 +144,7 @@ try {
       const box = element.getBoundingClientRect();
       return document.elementFromPoint(box.x + point.x, box.y + point.y) === element;
     }, point), `${phase}: inspector must not cover the selected node`);
-    assert.ok(Math.abs(await canvas.evaluate(element => element.__zoom.k) - zoom) < 0.001,
+    if (keepZoom) assert.ok(Math.abs(await canvas.evaluate(element => element.__zoom.k) - zoom) < 0.001,
               `${phase}: keep the user's zoom`);
   }
   await assertSelectedVisible('Inspector open');
@@ -154,7 +155,7 @@ try {
   for (const width of [1000, 768, 640]) {
     await page.setViewportSize({ width, height: 850 });
     await page.waitForTimeout(300);
-    await assertSelectedVisible(`Viewport ${width}`);
+    await assertSelectedVisible(`Viewport ${width}`, width >= 768);
   }
   await page.screenshot({ path: path.join(artifacts, 'graph-tablet-closeup.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 850 });
@@ -163,7 +164,7 @@ try {
   await page.screenshot({ path: path.join(artifacts, 'graph-phone-inspector.png'), fullPage: true });
   await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
   await page.getByRole('complementary', { name: 'Evidence inspector' }).waitFor({ state: 'hidden' });
-  await assertSelectedVisible('Phone inspector closed');
+  await assertSelectedVisible('Phone inspector closed', false);
   await page.screenshot({ path: path.join(artifacts, 'graph-phone-restored.png'), fullPage: true });
   await page.setViewportSize({ width: 1200, height: 850 });
   await page.waitForTimeout(300);

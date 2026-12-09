@@ -1,4 +1,4 @@
-/** The focus canvas at 390 x 844 and its accessible alternative: name, keyboard zoom, bottom sheet, no overlaps. */
+/** The focus canvas in the phone Graph tab at 390 x 844 and its accessible alternative: name, keyboard zoom, bottom sheet, no overlaps. */
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -70,7 +70,7 @@ try {
   assert.equal((await marker.json()).fixture, 'paperless-accuracy-ui-v1');
 
   // The canvas is an image named by its summary.
-  const { frame, shapes } = await open(page, `${base}/graph?focus=nb-rowan`);
+  const { frame, shapes } = await open(page, `${base}/graph?focus=nb-rowan&tab=graph`);
   await page.screenshot({ path: path.join(artifacts, 'graph-phone-hub.png') });
   await page.getByRole('img', { name: 'Neighborhood of Rowan Vale: 105 links in 9 families, 1 inferred; 13 links between neighbors', exact: true }).waitFor();
 
@@ -103,8 +103,8 @@ try {
   };
   assert.ok(labelsClear(frame) >= 8, 'At least 8 labels at the fit zoom');
 
-  // No node, pill or label lies under the Legend button or the zoom buttons.
-  for (const control of [page.getByRole('button', { name: 'Legend', exact: true }), page.getByRole('group', { name: 'Zoom', exact: true })]) {
+  // No node, pill or label lies under the cross-link switch or the zoom buttons.
+  for (const control of [page.getByRole('button', { name: 'Links between neighbors', exact: true }), page.getByRole('group', { name: 'Zoom', exact: true })]) {
     const at = await control.boundingBox();
     const area = { left: at.x - canvas.x, right: at.x + at.width - canvas.x, top: at.y - canvas.y, bottom: at.y + at.height - canvas.y };
     const under = [...nodes.filter(node => hits(area, nodeBox(node))).map(node => `node at ${node.x},${node.y}`),

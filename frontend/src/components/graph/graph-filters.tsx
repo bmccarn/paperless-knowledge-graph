@@ -7,7 +7,9 @@ import { TypeDot } from "@/components/kind-shape";
 import { DOCUMENT_TYPE_KEYS, documentType } from "@/lib/categories";
 import { defaultFilters, filterLinks, ownerHidden, type GraphFilters } from "@/lib/graph-filters";
 import { drawableLinks, FAMILIES, type NodeSummary } from "@/lib/graph-layout";
+import type { LegendItems } from "@/lib/graph-inspector";
 import type { GraphView } from "@/lib/graph-url-state";
+import { LegendContent } from "./graph-legend";
 
 export function filterChips(filters: GraphFilters): { label: string; clear: Partial<GraphFilters> }[] {
   const chips: { label: string; clear: Partial<GraphFilters> }[] = [];
@@ -81,7 +83,8 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
   </div>;
 }
 
-export function GraphFiltersSheet(props: Props) {
+/** `legend` adds the canvas legend as a section on phone, where the canvas has no room for it. */
+export function GraphFiltersSheet({ legend, ...props }: Props & { legend?: LegendItems }) {
   const chips = filterChips(props.filters);
   const { summary } = props;
   const total = props.count ? props.count(props.filters)
@@ -90,7 +93,13 @@ export function GraphFiltersSheet(props: Props) {
     <SheetTrigger asChild><Button variant="outline" className="h-11 gap-2 md:h-9"><SlidersHorizontal className="size-4" />Filters{chips.length > 0 && <span className="tabular-nums">{chips.length}</span>}</Button></SheetTrigger>
     <SheetContent side="left" className="gap-0 max-md:max-w-none md:w-[380px]" aria-describedby="graph-filter-description">
       <div className="border-b px-5 pb-4 pt-5"><SheetTitle className="heading-16">Filters</SheetTitle><SheetDescription id="graph-filter-description" className="mt-1">{summary?.focus.name ?? "The archive"} · <span role="status" className="tabular-nums">{total} links match</span></SheetDescription></div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-5"><GraphFilterControls {...props} /></div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        <GraphFilterControls {...props} />
+        {legend && <section aria-labelledby="graph-filter-legend" className="mt-5 space-y-2 md:hidden">
+          <h3 id="graph-filter-legend" className="mb-3 label-13 font-semibold">Legend</h3>
+          <LegendContent items={legend} />
+        </section>}
+      </div>
       <div className="flex shrink-0 items-center justify-between gap-3 border-t p-4 pb-[calc(16px+env(safe-area-inset-bottom))]">
         <Button variant="ghost" className="h-11" onClick={() => props.onChange(defaultFilters())}>Reset filters</Button>
         <SheetClose asChild><Button className="h-11 tabular-nums">Show {total} links</Button></SheetClose>

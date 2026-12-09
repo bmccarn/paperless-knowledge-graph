@@ -3,15 +3,15 @@
 import { startTransition, useOptimistic, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Info, Loader2, Maximize, Minus, Plus, Search } from "lucide-react";
+import { Loader2, Maximize, Minus, Plus, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { defaultFilters, filterLayout, filterLinks, filterUrl, parseFilters, showMoreFiltered, type GraphFilters } from "@/lib/graph-filters";
 import { GraphFilterChips, GraphFiltersSheet, filterChips } from "./graph-filters";
 import { cn, errMsg } from "@/lib/utils";
 import { ApiError, getGraphSubgraph } from "@/lib/api";
-import { graphNavigation, listedViews, parseGraphState, parseLinkKey, shownView } from "@/lib/graph-url-state";
+import { graphNavigation, listedViews, parseGraphState, parseLinkKey, phoneTab, phoneTabChange, phoneViewChange, shownView, type GraphTab } from "@/lib/graph-url-state";
 import type { ExplorerGraph, ExplorerLink, ExplorerNode } from "@/lib/graph-data";
 import {
   crossCap,
@@ -31,13 +31,14 @@ import { canvasName, documentsByDate, entityName, legendItems, linksByFamily, li
 import type { Camera } from "./force-graph-client";
 import { EvidenceShelf } from "./evidence-shelf";
 import { ExploreView } from "./explore-view";
-import { FocusInspector, GroupInspector, LinkInspector, NeighborInspector, useReturnFocus } from "./entity-inspector";
-import { GraphLegend, LegendContent } from "./graph-legend";
+import { EntityFacts, FocusInspector, GroupInspector, LinkInspector, NeighborInspector, useReturnFocus } from "./entity-inspector";
+import { GraphLegend } from "./graph-legend";
+import { GraphBar, PhoneEvidence, PhoneLinks } from "./phone-entity";
 import { focusSummary, GraphHeader, rememberRecent } from "./graph-landing";
 import { LinkTable } from "./link-table";
 import { TimelineView } from "./timeline-view";
 import { PathView } from "./path-view";
-import { HeaderViewSwitcher } from "./view-switcher";
+import { HeaderViewSwitcher, ViewSheet } from "./view-switcher";
 
 const ForceGraphClient = dynamic(
   () => import("./force-graph-client").then((module) => module.ForceGraphClient),
@@ -66,8 +67,12 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   const [extra, setExtra] = useState<Record<string, number>>({});
   const [atLimit, setAtLimit] = useState(false);
   const view = shownView(urlState.view);
-  const isTable = view === "table";
+  const phone = useSyncExternalStore(subscribePhone, () => window.matchMedia(PHONE).matches, () => false);
   const isPath = view === "path";
+  // On phone every view but Paths is a tab of the entity page, and Table is its Links tab.
+  const phoneTabs = phone && !isPath;
+  const tab = phoneTabs ? phoneTab(urlState) : null;
+  const isTable = view === "table" && !phoneTabs;
   const isExplore = view === "explore";
   const isTimeline = view === "timeline";
   const selectedLinkId = urlState.selection && parseLinkKey(urlState.selection) ? urlState.selection : null;
@@ -75,7 +80,6 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   const [keyboardNodeId, setKeyboardNodeId] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<number | null>(null);
   const [markedDoc, setMarkedDoc] = useState<number | null>(null);
-  const phone = useSyncExternalStore(subscribePhone, () => window.matchMedia(PHONE).matches, () => false);
   const cameraRef = useRef<Camera | null>(null);
   const [expandedSheet, setExpandedSheet] = useState<string | null>(null);
   // The links between neighbors, for the drawn neighbor ids they were requested with.
@@ -121,7 +125,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     [summary, rawSummary, cap, extra, pillRadius]);
   // The route needs 2 to 150 ids; pills and their members are not sent. "+N more" requests again.
   const crossIds = useMemo(() => layout?.nodes.filter(node => node.kind === "neighbor").map(node => node.id).sort().join(",") ?? "", [layout]);
-  const wantCross = !isTable && !isPath && !isExplore && !isTimeline && urlState.cross && crossIds.includes(",");
+  const wantCross = !isTable && !isPath && !isExplore && !isTimeline && tab !== "links" && tab !== "evidence" && urlState.cross && crossIds.includes(",");
   useEffect(() => {
     if (!wantCross) return;
     let active = true;
@@ -244,7 +248,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     crossCaption = <>{crossCaption} Filters apply to the 600 strongest links between neighbors.</>;
     crossQuiet = false;
   }
-  const switcher = { views: VIEWS, current: shownView(urlState.view), focusName: summary ? entityName(summary.focus) : null, onSwitch: (view: typeof urlState.view) => navigate({ view }) };
+  const switcher = { views: VIEWS, current: shownView(urlState.view), focusName: summary ? entityName(summary.focus) : null, onSwitch: (view: typeof urlState.view) => navigate(phone ? phoneViewChange(view) : { view }) };
 
   useReturnFocus(selected);
   const sheetKey = selectedLinkId ?? selectedNodeId ?? "focus";
@@ -252,7 +256,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   // 300 px and expands over all but 120 px of the canvas, and the shelf hides behind it.
   const expanded = phone && !isTable && !isTimeline && expandedSheet === sheetKey;
   let inspector = null;
-  if (summary && layout && !isPath) {
+  if (summary && layout && !isPath && !isExplore) {
     if (selectedCross && selectedLink) inspector = (
       <LinkInspector summary={{ ...summary, documents: { ...cross?.data?.documents, ...summary.documents } }} link={selectedLink}
         end={summary.links.find(link => link.neighbor.id === selectedCross.source)!.neighbor} onClose={clearSelection} />);
@@ -266,8 +270,108 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     else if (selectedNodeId && selectedNodeId !== summary.focus.id && (((isTable || isTimeline) && summary.links.some(link => link.neighbor.id === selectedNodeId)) || (!isTable && positions.has(selectedNodeId))))
       inspector = <NeighborInspector summary={summary} neighborId={selectedNodeId} onClose={clearSelection} onFocusEntity={openFocus} {...rowEvents}
         crossLinks={shownCross?.links.filter(link => link.source === selectedNodeId || link.target === selectedNodeId).map(link => asLink(link.link, selectedNodeId))} />;
-    else if (!isTable && !isTimeline) inspector = <FocusInspector onOpenTable={() => navigate({ view: "table" })} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
+    else if (!isTable && !isTimeline && (!phoneTabs || (tab === "graph" && selected))) inspector = <FocusInspector onOpenTable={() => navigate({ view: "table" })} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
   }
+
+  const graphContent = (
+    isTimeline && summary ? (
+      <>
+        <TimelineView summary={summary} unfilteredTotal={rawTotal} filters={filters} phone={phone} selection={urlState.selection} onRange={(from, to) => changeFilters({ ...filters, from, to })} onSelect={(id, docId) => { navigate({ selection: id }); setSelectedDoc(docId ?? null); }} onMark={setMarkedDoc} onReset={() => changeFilters(defaultFilters())} />
+        <EvidenceShelf documents={documents} entityId={summary!.focus.id} selectedDocument={timelineDocument} marked={markedDocs} onMark={setMarkedDoc} className={selected ? "max-md:hidden" : undefined} />
+      </>
+    ) : isTable && summary && layout ? (
+      <LinkTable summary={summary} layout={layout} unfilteredTotal={rawTotal} onResetFilters={() => changeFilters(defaultFilters())} selection={urlState.selection} onSelectLink={selectLinkKey} />
+    ) : <>
+    <section className="relative min-h-0 flex-1" aria-label="Graph workspace">
+      {hiddenAll ? (
+        <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+          <p className="copy-14 text-fg-muted">Your filters hide all {rawTotal} links.</p>
+          <Button variant="outline" onClick={() => changeFilters(defaultFilters())}>Reset filters</Button>
+        </div>
+      ) : leaf ? (
+        <div className="flex h-full items-center justify-center p-8">
+          <p className="max-w-sm text-balance text-center copy-14 text-fg-muted">
+            No direct links extracted. This entity appears in {plural(documents.length, "document")}.
+          </p>
+        </div>
+      ) : layout ? (
+        <ForceGraphClient
+          graph={graph}
+          positions={positions}
+          focusId={focusId}
+          keyboardNodeId={keyboardNodeId}
+          markedLinkIds={markedLinkIds}
+          showLabels
+          selectedNodeId={selectedNodeId}
+          selectedLinkId={selectedLinkId}
+          onSelectNode={selectNode}
+          onSelectLink={selectLink}
+          onClear={clearSelection}
+          onReady={onReady}
+          name={canvasName(summary!, layout, crossCount)}
+          phone={phone}
+        />
+      ) : !error && (
+        <div role="status" className="flex h-full items-center justify-center gap-2 text-sm">
+          <Loader2 className="h-5 w-5 animate-spin" />
+          {isTimeline ? "Loading timeline…" : "Loading neighbors…"}
+        </div>
+      )}
+      {layout && !leaf && !expanded && (
+        <div role="group" aria-label="Zoom" className="absolute bottom-3 right-3 flex flex-col overflow-hidden rounded-(--r-ctl) border border-border-strong bg-surface md:bottom-4 md:right-4">
+          {([["Zoom in", Plus, 1.5], ["Zoom out", Minus, 1 / 1.5], ["Fit view", Maximize, 0]] as const).map(([label, Icon, factor]) => (
+            <Button key={label} variant="ghost" size="icon-lg" aria-label={label} title={label}
+              onClick={() => (factor ? cameraRef.current?.zoomBy(factor) : cameraRef.current?.fit())}
+              className="rounded-none text-fg not-first:border-t not-first:border-border md:size-8"><Icon /></Button>
+          ))}
+        </div>
+      )}
+      {legend && !leaf && !expanded && (
+        <div className="absolute right-3 top-3 flex gap-2 md:right-4">
+          {/* A switch: on phone only its track shows, at the 44 px touch size. The phone legend is a section of Filters. */}
+          <button type="button" aria-pressed={urlState.cross} onClick={() => { if (urlState.cross) setCross(null); navigate({ cross: !urlState.cross }); }}
+            className="inline-flex h-8 items-center gap-2 rounded-md border border-border-strong bg-surface pl-2.5 pr-3 label-12 font-medium text-fg hover:bg-raised max-md:size-11 max-md:justify-center max-md:p-0">
+            <span aria-hidden className={cn("relative h-[18px] w-8 shrink-0 rounded-full border", urlState.cross ? "border-fg bg-fg" : "border-border-strong")}>
+              <span className={cn("absolute top-[2px] size-3 rounded-full", urlState.cross ? "left-4 bg-bg" : "left-[2px] bg-fg-muted")} />
+            </span>
+            <span className="max-md:sr-only">Links between neighbors</span>
+          </button>
+            </div>
+      )}
+    </section>
+    {legend && !leaf && <GraphLegend items={legend} className="max-md:hidden" />}
+    {summary && (
+      <EvidenceShelf documents={documents} entityId={summary.focus.id} marked={markedDocs} onMark={setMarkedDoc}
+        className={selected || phoneTabs ? "max-md:hidden" : undefined} />
+    )}
+    </>
+  );
+
+  // The phone entity page: the facts and Ask about this above Links, Evidence and Graph. Only the Graph tab draws a canvas.
+  const tabbed = Boolean(phoneTabs && summary && layout);
+  const countOf = (count: number) => <span className="tabular-nums text-fg-muted">{count}</span>;
+  const tabs = summary && tab && (
+    <Tabs value={tab} onValueChange={value => navigate(phoneTabChange(urlState, value as GraphTab))}
+      className={cn("flex min-h-0 flex-1 flex-col gap-0", tab !== "graph" && "overflow-y-auto")}>
+      {tab !== "graph" && <div className="shrink-0 px-4 pb-3 pt-4"><EntityFacts summary={summary} detail="facts" /></div>}
+      <TabsList aria-label={`Sections of ${entityName(summary.focus)}`} className="sticky top-0 z-10 shrink-0 flex-nowrap bg-background">
+        <TabsTrigger value="links" className="flex-1">Links {countOf(drawableLinks(summary).length)}</TabsTrigger>
+        <TabsTrigger value="evidence" className="flex-1">Evidence {countOf(documents.length)}</TabsTrigger>
+        <TabsTrigger value="graph" className="flex-1">Graph</TabsTrigger>
+      </TabsList>
+      <TabsContent value="links" className="mt-0">
+        <PhoneLinks summary={summary} selection={selectedLinkId} onSelectLink={selectLinkKey} unfilteredTotal={rawTotal} onResetFilters={() => changeFilters(defaultFilters())} />
+      </TabsContent>
+      <TabsContent value="evidence" className="mt-0"><PhoneEvidence summary={summary} /></TabsContent>
+      <TabsContent value="graph" className="mt-0 flex min-h-0 flex-1 flex-col">
+        {/* An open inspector sheet takes this bar's height for the canvas. */}
+        {!selected && <GraphBar name={entityName(summary.focus)}><ViewSheet {...switcher} className="min-w-0 flex-1 justify-between" /></GraphBar>}
+        {isExplore && rawSummary ? (
+          <ExploreView root={rawSummary} filters={filters} url={urlState} phone={phone} navigate={navigate} onResetFilters={changeFilters} />
+        ) : graphContent}
+      </TabsContent>
+    </Tabs>
+  );
 
   if (missing) return (
     <div className="flex h-full flex-col bg-background px-4 py-6 md:px-12 md:py-10">
@@ -296,11 +400,12 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       <GraphHeader controls={<>
-        {VIEWS.length > 1 && <HeaderViewSwitcher {...switcher} />}
-        {summary && <GraphFiltersSheet summary={rawSummary!} filters={filters} view={view} onChange={changeFilters} />}
+        {VIEWS.length > 1 && !phoneTabs && <HeaderViewSwitcher {...switcher} />}
+        {summary && <GraphFiltersSheet summary={rawSummary!} filters={filters} view={phoneTabs && view === "table" ? "focus" : view} onChange={changeFilters}
+          legend={phoneTabs && tab === "graph" && view === "focus" && !leaf ? legend ?? undefined : undefined} />}
       </>}>
-        {!isTable && !isPath && !isExplore && !isTimeline && summary && layout && (
-          <p className="mt-1 text-sm text-muted-foreground">
+        {!isTable && !isPath && !isExplore && !isTimeline && tab !== "links" && tab !== "evidence" && summary && layout && (
+          <p className={cn("mt-1 text-sm text-muted-foreground", phoneTabs && "sr-only")}>
             <span>
               {entityName(summary.focus)}: {linkTotal} links in {layout.sectors.length} families.
               {summary.focus.is_hub && ` Large hub: the top ${cap} of each family are shown.`}
@@ -327,96 +432,17 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
         </p>
       )}
       {isPath && <PathView focus={summary?.focus ?? null} phone={phone} />}
-      {isExplore && rawSummary ? (
+      {isExplore && rawSummary && !tabbed ? (
         <ExploreView root={rawSummary} filters={filters} url={urlState} phone={phone} navigate={navigate} onResetFilters={changeFilters} />
       ) : !isPath && <div className="relative flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className={`flex min-h-0 min-w-0 flex-1 flex-col ${expanded ? "max-md:h-[120px] max-md:flex-none" : ""}`}>
-          {isTimeline && summary ? (
-            <>
-              <TimelineView summary={summary} unfilteredTotal={rawTotal} filters={filters} phone={phone} selection={urlState.selection} onRange={(from, to) => changeFilters({ ...filters, from, to })} onSelect={(id, docId) => { navigate({ selection: id }); setSelectedDoc(docId ?? null); }} onMark={setMarkedDoc} onReset={() => changeFilters(defaultFilters())} />
-              <EvidenceShelf documents={documents} entityId={summary!.focus.id} selectedDocument={timelineDocument} marked={markedDocs} onMark={setMarkedDoc} className={selected ? "max-md:hidden" : undefined} />
-            </>
-          ) : isTable && summary && layout ? (
-            <LinkTable summary={summary} layout={layout} unfilteredTotal={rawTotal} onResetFilters={() => changeFilters(defaultFilters())} selection={urlState.selection} onSelectLink={selectLinkKey} />
-          ) : <>
-          <section className="relative min-h-0 flex-1" aria-label="Graph workspace">
-            {hiddenAll ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-                <p className="copy-14 text-fg-muted">Your filters hide all {rawTotal} links.</p>
-                <Button variant="outline" onClick={() => changeFilters(defaultFilters())}>Reset filters</Button>
-              </div>
-            ) : leaf ? (
-              <div className="flex h-full items-center justify-center p-8">
-                <p className="max-w-sm text-balance text-center copy-14 text-fg-muted">
-                  No direct links extracted. This entity appears in {plural(documents.length, "document")}.
-                </p>
-              </div>
-            ) : layout ? (
-              <ForceGraphClient
-                graph={graph}
-                positions={positions}
-                focusId={focusId}
-                keyboardNodeId={keyboardNodeId}
-                markedLinkIds={markedLinkIds}
-                showLabels
-                selectedNodeId={selectedNodeId}
-                selectedLinkId={selectedLinkId}
-                onSelectNode={selectNode}
-                onSelectLink={selectLink}
-                onClear={clearSelection}
-                onReady={onReady}
-                name={canvasName(summary!, layout, crossCount)}
-                phone={phone}
-              />
-            ) : !error && (
-              <div role="status" className="flex h-full items-center justify-center gap-2 text-sm">
-                <Loader2 className="h-5 w-5 animate-spin" />
-                {isTimeline ? "Loading timeline…" : "Loading neighbors…"}
-              </div>
-            )}
-            {layout && !leaf && !expanded && (
-              <div role="group" aria-label="Zoom" className="absolute bottom-3 right-3 flex flex-col overflow-hidden rounded-(--r-ctl) border border-border-strong bg-surface md:bottom-4 md:right-4">
-                {([["Zoom in", Plus, 1.5], ["Zoom out", Minus, 1 / 1.5], ["Fit view", Maximize, 0]] as const).map(([label, Icon, factor]) => (
-                  <Button key={label} variant="ghost" size="icon-lg" aria-label={label} title={label}
-                    onClick={() => (factor ? cameraRef.current?.zoomBy(factor) : cameraRef.current?.fit())}
-                    className="rounded-none text-fg not-first:border-t not-first:border-border md:size-8"><Icon /></Button>
-                ))}
-              </div>
-            )}
-            {legend && !leaf && !expanded && (
-              <div className="absolute right-3 top-3 flex gap-2 md:right-4">
-                {/* A switch: on phone only its track shows, at the 44 px touch size. */}
-                <button type="button" aria-pressed={urlState.cross} onClick={() => { if (urlState.cross) setCross(null); navigate({ cross: !urlState.cross }); }}
-                  className="inline-flex h-8 items-center gap-2 rounded-md border border-border-strong bg-surface pl-2.5 pr-3 label-12 font-medium text-fg hover:bg-raised max-md:size-11 max-md:justify-center max-md:p-0">
-                  <span aria-hidden className={cn("relative h-[18px] w-8 shrink-0 rounded-full border", urlState.cross ? "border-fg bg-fg" : "border-border-strong")}>
-                    <span className={cn("absolute top-[2px] size-3 rounded-full", urlState.cross ? "left-4 bg-bg" : "left-[2px] bg-fg-muted")} />
-                  </span>
-                  <span className="max-md:sr-only">Links between neighbors</span>
-                </button>
-                <Sheet>
-                  <SheetTrigger asChild>
-                    <Button variant="outline" size="icon-lg" aria-label="Legend" className="md:hidden"><Info /></Button>
-                  </SheetTrigger>
-                  <SheetContent side="bottom" className="rounded-t-xl px-4 pb-[calc(16px+env(safe-area-inset-bottom))] pt-4">
-                    <SheetTitle className="heading-16">Legend</SheetTitle>
-                    <div><LegendContent items={legend} /></div>
-                  </SheetContent>
-                </Sheet>
-              </div>
-            )}
-          </section>
-          {legend && !leaf && <GraphLegend items={legend} className="max-md:hidden" />}
-          {summary && (
-            <EvidenceShelf documents={documents} entityId={summary.focus.id} marked={markedDocs} onMark={setMarkedDoc}
-              className={selected ? "max-md:hidden" : undefined} />
-          )}
-          </>}
+          {tabbed ? tabs : graphContent}
         </div>
         {inspector && (
           <aside
             key={sheetKey}
             aria-label="Evidence inspector"
-            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[min(300px,40dvh)]"} ${selected || leaf ? "" : "max-lg:hidden"}`}
+            className={`shrink-0 overflow-y-auto border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0 ${expanded ? "max-md:min-h-0 max-md:flex-1" : "h-[min(300px,40dvh)]"} ${selected || (leaf && !phoneTabs) ? "" : "max-lg:hidden"}`}
           >
             {phone && selected && !isTable && !isTimeline && (
               <button type="button" aria-expanded={expanded} onClick={() => setExpandedSheet(expanded ? null : sheetKey)}

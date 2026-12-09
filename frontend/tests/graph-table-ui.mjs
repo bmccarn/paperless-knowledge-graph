@@ -118,37 +118,36 @@ try {
   for (const width of [1440, 390]) for (const theme of ['dark', 'light']) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
-    await page.goto(`${base}/graph?focus=nb-rowan`);
+    await page.goto(`${base}/graph?focus=nb-rowan&tab=graph`);
     await page.locator('canvas').first().waitFor();
     await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
     if (width === 390) {
+      // On phone Table is the Links tab: its rows are the entity's links by family.
       await page.getByRole('button', { name: 'View: Focus', exact: true }).click();
       const sheet = page.getByRole('dialog', { name: 'View', exact: true });
       await sheet.waitFor();
       for (const row of await sheet.getByRole('listitem').all()) assert.ok((await row.boundingBox()).height >= 56);
       await page.screenshot({ path: path.join(artifacts, `view-sheet-${width}-${theme}.png`) });
       await sheet.getByRole('button', { name: /^Table/ }).click();
-      await table.waitFor();
-      await page.getByRole('button', { name: 'View: Table', exact: true }).waitFor();
+      await page.waitForURL(url => url.searchParams.get('tab') === 'links' && !url.searchParams.has('view'));
+      await page.getByRole('tab', { name: /^Links/, selected: true }).waitFor();
+      assert.equal(await page.getByRole('table').count(), 0);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.screenshot({ path: path.join(artifacts, `links-${width}-${theme}.png`) });
+      // The table keys still open Links, and Focus's key opens the Graph tab's Focus view.
+      await page.keyboard.press('t');
+      await page.waitForURL(url => url.searchParams.get('view') === 'table');
+      await page.getByRole('tab', { name: /^Links/, selected: true }).waitFor();
     } else {
       await page.screenshot({ path: path.join(artifacts, `focus-switcher-${width}-${theme}.png`) });
       await toolbar.getByRole('button', { name: 'Table', exact: true }).click();
       await table.waitFor();
-    }
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await page.evaluate(() => document.fonts.ready);
-    await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
-    await page.screenshot({ path: path.join(artifacts, `table-${width}-${theme}.png`) });
-    if (width === 390) {
-      await table.locator('tbody tr').first().focus();
-      await page.keyboard.press('n');
-      await page.waitForURL(url => !url.searchParams.has('view'));
-      assert.equal(await page.locator(':focus').getAttribute('data-graph-view'), 'sheet');
-      await page.keyboard.press('t');
-      await table.waitFor();
-      assert.equal(await page.locator(':focus').getAttribute('data-graph-view'), 'sheet');
+      await page.evaluate(() => document.fonts.ready);
+      await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
+      await page.screenshot({ path: path.join(artifacts, `table-${width}-${theme}.png`) });
     }
   }
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   // Invalid URL selections do not leave an empty inspector. A restored row is visible and the table's Tab stop.
   for (const selection of ['pill:parties', 'missing-entity']) {
@@ -163,17 +162,7 @@ try {
   assert.equal(await restored.getAttribute('tabindex'), '0');
   assert.equal(await restored.getAttribute('data-link-key'), restoredRow.link.key);
   const bounds = await restored.boundingBox();
-  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 788, 'Restored selected row is above the phone tab bar');
-
-  // An expanded Focus inspector must leave usable rows when the phone switches to Table.
-  await page.keyboard.press('n');
-  await page.getByRole('button', { name: 'Expand inspector', exact: true }).click();
-  await page.getByRole('button', { name: 'Collapse inspector', exact: true }).waitFor();
-  await page.keyboard.press('t');
-  await table.waitFor();
-  assert.ok(await table.evaluate(element => element.parentElement.parentElement.clientHeight) >= 48,
-    'Switching from an expanded Focus inspector leaves room for Table rows');
-  assert.equal(await page.getByRole('button', { name: /^(Expand|Collapse) inspector$/ }).count(), 0);
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 900, 'Restored selected row is in the viewport');
 
   // Selecting the focus entity does not select one of its self-link rows.
   const self = structuredClone(hub);

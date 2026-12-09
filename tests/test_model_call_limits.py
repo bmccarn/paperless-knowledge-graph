@@ -304,6 +304,19 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 await engine.close()
         self.assertEqual(requests.sleeps, [4.0])
 
+    async def test_a_retry_after_http_date_sets_the_wait_before_the_next_attempt(self):
+        from email.utils import formatdate
+        from app.query import QueryEngine
+
+        async with endpoint([503, 200], retry_after=formatdate(time.time() + 30, usegmt=True)) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests.sleeps), 1)
+        self.assertTrue(25 < requests.sleeps[0] <= 30, requests.sleeps)
+
     async def test_health_check_retries_a_503_then_reports_litellm_healthy(self):
         from app import main
 

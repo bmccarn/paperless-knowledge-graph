@@ -178,6 +178,64 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 evicted.set()
                 await self.finish_background_cache_work()
 
+    async def test_a_stalled_progress_write_cannot_hold_the_connection_the_failure_update_needs(self):
+        pool, recorded = asyncio.Semaphore(1), []  # one connection, as in a busy pool
+
+        async def set_step(attempt_id, step):
+            async with pool:
+                await asyncio.Event().wait()
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            async with pool:
+                recorded.append((error, state))
+
+        self.stack.enter_context(patch.object(conversations, "set_attempt_step", set_step))
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        async with endpoint() as requests:
+            response, elapsed = await self.entry("/query/stream", self.engine_with_model_stages(generate))
+        self.assertIn('"type": "error"', response.text)
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])
+
+    async def test_an_accepted_answer_returns_without_yielding_after_its_last_check(self):
+        marks = []
+
+        async def check(result):
+            asyncio.get_running_loop().call_soon(marks.append, "yielded")  # runs at the next loop iteration
+            return True
+
+        engine = self.engine_with_cache(valid=True, cache_set=AsyncMock())
+        with patch.object(engine, "_check_delivery_snapshot", check):
+            await engine.query("Synthetic question")
+        self.assertEqual(marks, [])
+
+    async def test_shutdown_waits_for_cache_cleanup_left_by_cancelled_questions(self):
+        from contextlib import ExitStack
+
+        done = []
+
+        async def cleanup():
+            await asyncio.sleep(0.05)
+            done.append("cleaned")
+
+        async def close():
+            self.assertEqual(done, ["cleaned"], "Dependencies closed before the cache cleanup finished")
+
+        work = asyncio.create_task(cleanup())
+        query_module._cache_work.add(work)
+        work.add_done_callback(query_module._cache_work.discard)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(main, "_auto_sync_loop", AsyncMock()))
+            stack.enter_context(patch.object(main, "_entity_steward_loop", AsyncMock()))
+            for dependency in (main.graph_store, main.embeddings_store, main.conversations):
+                stack.enter_context(patch.object(dependency, "init", AsyncMock()))
+            for dependency in (main.query_engine, main.extractor, main.classifier, main.strands_orchestrator,
+                               main.graph_store, main.embeddings_store, main.conversations):
+                stack.enter_context(patch.object(dependency, "close", close))
+            async with main.lifespan(main.app):
+                pass
+        self.assertEqual(done, ["cleaned"])
+
     async def test_a_candidate_is_written_and_kept_when_nothing_expires(self):
         calls = []
 

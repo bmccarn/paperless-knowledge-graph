@@ -4,6 +4,8 @@ import asyncio
 import functools
 import logging
 import random
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 from openai import (APIConnectionError, APITimeoutError, DefaultAsyncHttpxClient, RateLimitError,
@@ -116,7 +118,11 @@ async def retry_with_backoff(
             delay = min(base_delay * (2 ** attempt) + random.uniform(0, 1), max_delay)
             # The provider's own wait, as the SDK honored it (up to 60 s); a caller's deadline still bounds it.
             try:
-                asked = float(e.response.headers["retry-after"])
+                header = e.response.headers["retry-after"]
+                try:
+                    asked = float(header)
+                except ValueError:  # an HTTP date
+                    asked = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
             except (AttributeError, KeyError, TypeError, ValueError):
                 asked = 0
             if 0 < asked <= 60:

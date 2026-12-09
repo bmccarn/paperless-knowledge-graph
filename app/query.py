@@ -654,13 +654,14 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
             raise
         finally:
             evict = (wrote_candidate and valid is not True) or (from_cache and valid is False)
-            cache_work = asyncio.create_task(_finish_cache_work(write_task, cache_key, evict))
-            _cache_work.add(cache_work)
-            cache_work.add_done_callback(_cache_work.discard)
-            if not cancelled:
-                # The write lands first and the eviction follows it, so a rejected candidate never stays cached.
-                # A cancel while waiting here ends the question at once; the task above still finishes.
-                await asyncio.shield(cache_work)
+            if evict or (write_task is not None and not write_task.done()):  # nothing to finish: do not yield
+                cache_work = asyncio.create_task(_finish_cache_work(write_task, cache_key, evict))
+                _cache_work.add(cache_work)
+                cache_work.add_done_callback(_cache_work.discard)
+                if not cancelled:
+                    # The write lands first and the eviction follows it, so a rejected candidate never stays cached.
+                    # A cancel while waiting here ends the question at once; the task above still finishes.
+                    await asyncio.shield(cache_work)
 
     async def _fresh_query(self, question, conversation_history, mode, evaluated_at, cache_key):
         is_broad = mode != "quick" and self._is_broad_query(question)

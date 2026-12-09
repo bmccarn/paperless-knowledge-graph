@@ -22,7 +22,7 @@ from app.graph import graph_store, _graph_node_id
 from app.pipeline import sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document
 from app.paperless import paperless_client, PaperlessClient
 from app.relationship_support import support_records
-from app.query import query_engine
+from app.query import _cache_work, query_engine
 from app.classifier import classifier
 from app.extractor import extractor
 from app.entity_resolver import entity_resolver
@@ -573,6 +573,8 @@ async def lifespan(app: FastAPI):
             worker.cancel()
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
+        if _cache_work:  # cache cleanups that outlived their cancelled questions
+            await asyncio.gather(*_cache_work, return_exceptions=True)
         await query_engine.close()
         await extractor.close()
         await classifier.close()
@@ -1234,6 +1236,11 @@ async def query_stream(req: QueryRequest):
         except Exception:
             logger.exception("Could not record the Ask attempt step")
 
+    def drop_pending_steps():
+        """Before any terminal write: a stalled progress write must not hold the connection that write needs."""
+        for step in steps:
+            step.cancel()
+
     async def _run_query():
         """Background task: runs query to completion, saves result regardless of client."""
         try:
@@ -1263,6 +1270,7 @@ async def query_stream(req: QueryRequest):
 
                 # Save before queueing "complete": a failed save must not follow a delivered answer.
                 if event.get("type") == "complete" and conv_id:
+                    drop_pending_steps()
                     full_answer = event.get("answer")
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
@@ -1275,15 +1283,16 @@ async def query_stream(req: QueryRequest):
 
                 await queue.put(event)
         except asyncio.CancelledError:
+            drop_pending_steps()
             await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
             raise
         except Exception:
             logger.exception("Streaming query failed")
+            drop_pending_steps()
             await _fail_attempt(attempt_id)
             await queue.put({"type": "error", "message": QUERY_FAILED})
         finally:
-            for step in steps:
-                step.cancel()  # a progress write still pending when the question ends is dropped
+            drop_pending_steps()
             await queue.put(None)  # sentinel
 
     # Start query as background task — runs to completion even if client disconnects

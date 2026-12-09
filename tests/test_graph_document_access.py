@@ -218,9 +218,13 @@ class RawGraphAccessTests(unittest.IsolatedAsyncioTestCase):
             ('/graph/node/org-a', 'get_node', lambda: raw_node('org-a')),
             ('/graph/node/doc-12', 'get_node', lambda: raw_node('doc-12')),
             ('/graph/neighbors/org-a', 'get_neighbors', raw_graph),
-            ('/graph/initial', 'get_initial_graph', raw_graph),
             ('/graph/search?q=synthetic', 'search_nodes', search_page),
         ]
+
+    async def test_the_retired_sample_graph_route_is_gone(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+            response = await client.get('/graph/initial')
+        self.assertEqual(response.status_code, 404)
 
     async def test_unlisted_documents_keep_their_ids_and_listed_ones_keep_everything(self):
         for path, method, payload in self.routes():

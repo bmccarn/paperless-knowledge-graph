@@ -147,7 +147,8 @@ export default function EntityReviewPage() {
       if (showSpinner) {
         setError(message);
       } else {
-        setNotice({ kind: "error", text: `Action succeeded, but refresh failed: ${message}` });
+        // Keep an error already shown, such as a failed steward, and add the refresh error to it.
+        setNotice((prev) => ({ kind: "error", text: prev?.kind === "error" ? `${prev.text} The refresh also failed: ${message}` : `Action succeeded, but refresh failed: ${message}` }));
       }
     }).finally(() => {
       if (showSpinner) setLoading(false);
@@ -182,6 +183,14 @@ export default function EntityReviewPage() {
 
   useEffect(() => { load(); loadMerges(); }, []);
 
+  // Stops the steward status retries when the reader leaves this page.
+  const leftPage = useRef<AbortController>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    leftPage.current = controller;
+    return () => controller.abort();
+  }, []);
+
   const act = async <T,>(key: string, action: string, fn: () => Promise<T>, done: (result: T) => void) => {
     setBusyKey(key);
     setBusyAction(action);
@@ -190,6 +199,19 @@ export default function EntityReviewPage() {
     try {
       const result = await fn();
       setCandidates((prev) => prev.filter((candidate) => pairKey(candidate) !== key));
+      // The backend refuses every graph mutation (409) until the post-merge steward task ends, so stay locked.
+      const stewardTaskId = (result as { steward_task_id?: string } | null)?.steward_task_id;
+      if (stewardTaskId) {
+        setNotice({ kind: "info", text: "Steward reviewing the merge. Actions unlock when it finishes." });
+        try {
+          await waitForTask(stewardTaskId, undefined, Infinity, leftPage.current?.signal);
+          setNotice(null);
+        } catch (err) {
+          if (leftPage.current?.signal.aborted) return;
+          setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });
+        }
+      }
+      // After the wait, so the toast's Undo is usable while its timer runs.
       done(result);
       void load(false);
       void loadMerges();
@@ -254,7 +276,7 @@ export default function EntityReviewPage() {
             </p>
           </div>
           <div className="flex gap-2">
-            <Button onClick={runSteward} disabled={loading || stewardRunning} loading={stewardRunning} variant="secondary" size="sm">
+            <Button onClick={runSteward} disabled={loading || stewardRunning || locked} loading={stewardRunning} variant="secondary" size="sm">
               <GitMerge />
               Run steward
             </Button>

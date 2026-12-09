@@ -135,6 +135,112 @@ try {
   assert.equal(await recent.getByText('Undone', { exact: true }).count(), 2);
   record('entity_recent_merge_undo_sends_once_and_marks_the_merge_undone');
 
+  // The backend refuses graph mutations until the post-merge steward task ends, so the page waits for it.
+  assert.equal((await context.request.post(`${base}/api/_fixture/reset`)).status(), 200);
+  await page.reload();
+  await candidate('Cedar Lab 1').waitFor();
+  const withSteward = async id => page.route('**/api/entity-review/merge', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), steward_task_id: id } });
+  });
+  const runSteward = page.getByRole('button', { name: 'Run steward', exact: true });
+  const enabledControls = async () => [
+    ...await queue.getByRole('button').evaluateAll(buttons => buttons.filter(button => !button.disabled).map(button => button.textContent)),
+    // The merge toast appears only after the steward settles; an earlier toast's Undo stays disabled meanwhile.
+    ...(await toasts.getByRole('button', { name: 'Undo', exact: true }).evaluateAll(buttons => buttons.filter(button => !button.disabled).map(() => 'toast Undo'))),
+    ...(await runSteward.isEnabled() ? ['Run steward'] : []),
+  ];
+  const candidateLoads = [];
+  page.on('request', request => { if (new URL(request.url()).pathname === '/api/entity-review/candidates') candidateLoads.push(request.url()); });
+
+  // The task runs for two polls, then completes: every control stays locked until then.
+  await withSteward('steward-running');
+  let polls = 0, enabledWhileRunning, loadsAtLastPoll;
+  const loadsBefore = candidateLoads.length;
+  await page.route('**/api/task/steward-running', async route => {
+    polls += 1;
+    if (polls < 3) return route.fulfill({ json: { status: 'running' } });
+    enabledWhileRunning = await enabledControls();
+    loadsAtLastPoll = candidateLoads.length;
+    return route.fulfill({ json: { status: 'completed', result: { reviewed_count: 1 } } });
+  });
+  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  await page.getByRole('status').getByText('Steward reviewing the merge. Actions unlock when it finishes.', { exact: true }).waitFor();
+  assert.deepEqual(await enabledControls(), []);
+  await page.getByRole('status').getByText('Steward reviewing', { exact: false }).waitFor({ state: 'detached', timeout: 15000 });
+  assert.equal(polls, 3);
+  assert.deepEqual(enabledWhileRunning, []);
+  assert.ok(await mergeButtons.first().isEnabled());
+  assert.ok(await runSteward.isEnabled());
+  assert.equal(loadsAtLastPoll, loadsBefore, 'no candidate reload while the steward runs');
+  await toasts.getByText('Merged Cedar Laboratory 1 into Cedar Lab 1.', { exact: true }).waitFor();
+  assert.equal(candidateLoads.length, loadsBefore + 1, 'one candidate reload after the steward settles');
+  await page.unroute('**/api/task/steward-running');
+  await page.unroute('**/api/entity-review/merge');
+  record('entity_merge_keeps_actions_locked_until_the_steward_task_completes');
+
+  // A failed status read leaves the controls locked; the page retries until the steward completes.
+  await withSteward('steward-flaky');
+  const calls = [];
+  let enabledAfterFailedRead, mergesBeforeFlaky;
+  await page.route('**/api/task/steward-flaky', async route => {
+    calls.push(Date.now());
+    if (calls.length === 1) return route.fulfill({ status: 502, json: { detail: 'Synthetic gateway failure' } });
+    if (calls.length === 2) return route.fulfill({ status: 404, json: { detail: 'Task not found' } });
+    if (calls.length === 3) { enabledAfterFailedRead = await enabledControls(); return route.fulfill({ json: { status: 'running' } }); }
+    return route.fulfill({ json: { status: 'completed', result: { reviewed_count: 1 } } });
+  });
+  mergesBeforeFlaky = merges.length;
+  await candidate('Cedar Lab 2').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  await toasts.getByText('Merged Cedar Laboratory 2 into Cedar Lab 2.', { exact: true }).waitFor({ timeout: 15000 });
+  assert.equal(calls.length, 4, '502, 404, running, then completed');
+  assert.deepEqual(enabledAfterFailedRead, [], 'controls stay locked after the failed read');
+  assert.equal(merges.length, mergesBeforeFlaky + 1, 'no second merge');
+  assert.equal(await page.getByText(/steward failed|502|404/).count(), 0, 'a failed read is not reported as a steward failure');
+  assert.ok(await mergeButtons.first().isEnabled());
+  await page.unroute('**/api/task/steward-flaky');
+  await page.unroute('**/api/entity-review/merge');
+  record('entity_merge_stays_locked_and_retries_after_a_failed_status_read');
+
+  // A failed steward reports its error; the merge itself is already committed.
+  await withSteward('steward-failed');
+  await page.route('**/api/task/steward-failed', route => route.fulfill({ json: { status: 'failed', error: 'Synthetic steward failure' } }));
+  await page.route('**/api/entity-review/candidates?*', route => route.fulfill({ status: 503, json: { detail: 'Synthetic candidate failure' } }));
+  await candidate('Cedar Lab 3').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  // A failed refresh adds to the steward failure instead of replacing it.
+  await page.getByRole('alert').getByText('Merge saved, but the steward failed: Synthetic steward failure The refresh also failed: API error: 503 Synthetic candidate failure', { exact: true }).waitFor();
+  await page.unroute('**/api/entity-review/candidates?*');
+  await candidate('Cedar Lab 3').waitFor({ state: 'detached' });
+  await recent.getByText('Cedar Laboratory 3', { exact: false }).waitFor();
+  assert.ok(await runSteward.isEnabled(), 'controls unlock after the steward failed');
+  await page.unroute('**/api/task/steward-failed');
+  await page.unroute('**/api/entity-review/merge');
+  record('entity_merge_reports_a_failed_steward_and_keeps_the_committed_merge');
+
+  // Leaving the page ends the status retries.
+  assert.equal((await context.request.post(`${base}/api/_fixture/reset`)).status(), 200);
+  await page.reload();
+  await candidate('Cedar Lab 1').waitFor();
+  await withSteward('steward-away');
+  let awayCalls = 0;
+  await page.route('**/api/task/steward-away', route => { awayCalls += 1; return route.fulfill({ status: 502, json: { detail: 'Synthetic gateway failure' } }); });
+  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  for (let wait = 0; awayCalls < 2 && wait < 150; wait += 1) await page.waitForTimeout(100);
+  assert.ok(awayCalls >= 2, 'the page retried the failed status read');
+  await page.getByRole('navigation').getByRole('link', { name: 'Documents', exact: true }).click();
+  await page.waitForURL('**/documents');
+  const callsOnLeaving = awayCalls;
+  await page.waitForTimeout(5000);
+  assert.ok(awayCalls <= callsOnLeaving + 1, 'status retries stop after the reader leaves the page');
+  await page.unroute('**/api/task/steward-away');
+  await page.unroute('**/api/entity-review/merge');
+  await page.goto(`${base}/entities/review`);
+  record('entity_merge_status_retries_stop_when_the_reader_leaves_the_page');
+
   // A merge whose undo hit a conflict shows that status instead of Undo.
   await page.route('**/api/entity-review/merges', route => route.fulfill({ json: { merges: [
     { merge_id: 'synthetic-conflict', primary_uuid: 'synthetic-review-9-left', duplicate_uuid: 'synthetic-review-9-right',

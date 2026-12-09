@@ -81,8 +81,27 @@ async def endpoint(status=None, real_sleep=False, message="synthetic failure", r
         await server.wait_closed()
 
 
+async def ask(engine, *stages):
+    """Run an Ask question through the real QueryEngine.query, with each stage a model call made in turn."""
+    async def stages_in_turn(question, conversation_history, mode):
+        for stage in stages:
+            result = await stage(engine)
+        return result
+
+    with patch.object(engine, "_query", stages_in_turn):
+        return await engine.query("Synthetic question")
+
+
+def generate(engine):
+    return engine._llm_generate("Synthetic stage")
+
+
+def helper_json(engine):
+    return engine._llm_json("Synthetic stage")
+
+
 class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
-    async def test_query_call_to_a_silent_endpoint_times_out_at_the_configured_bound(self):
+    async def test_ask_to_a_silent_endpoint_times_out_at_the_configured_bound(self):
         from app.query import QueryEngine
 
         async with endpoint() as requests:
@@ -91,11 +110,107 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 started = time.monotonic()
                 try:
                     with self.assertRaises(APITimeoutError):
-                        await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
+                        await asyncio.wait_for(ask(engine, generate), 5)
                 finally:
                     await engine.close()
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual(len(requests), 1)
+
+    async def test_ask_recovers_from_a_503_then_success_in_a_later_stage(self):
+        from app.query import QueryEngine
+
+        async with endpoint([200, 503, 200]) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await ask(engine, generate, generate), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 3)
+
+    async def test_an_earlier_stage_uses_part_of_the_budget_and_a_later_stalled_stage_gets_the_rest(self):
+        from app.query import QueryEngine
+
+        async with endpoint([200, None], reply_delay=0.3) as requests:  # stage 1 answers after 0.3 s; stage 2 never does
+            with patch.object(settings, "model_call_timeout_seconds", 0.6):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(APITimeoutError):
+                        await asyncio.wait_for(ask(engine, generate, generate), 5)
+                finally:
+                    await engine.close()
+        self.assertLess(time.monotonic() - started, 0.8)  # a fresh budget for stage 2 would end near 0.9
+        self.assertEqual(len(requests), 2)
+
+    async def test_ask_backoff_and_retries_share_the_one_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint(503, real_sleep=True) as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 0.3):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with patch("app.retry.random.uniform", return_value=5.0):  # every backoff outlasts the deadline
+                        with self.assertRaises(APITimeoutError):
+                            await asyncio.wait_for(ask(engine, generate), 5)
+                finally:
+                    await engine.close()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(requests), 1)
+
+    async def test_ask_fallback_after_slow_retries_ends_at_the_original_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint([429, 429, 429, 429, None], reply_delay=0.2) as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 1.0):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(APITimeoutError):
+                        await asyncio.wait_for(ask(engine, generate), 5)
+                finally:
+                    await engine.close()
+        self.assertEqual(len(requests), 5)  # four slow primary attempts, then a fallback that never answers
+        self.assertLess(time.monotonic() - started, 1.3)  # a fresh deadline for the fallback would end near 1.8
+
+    async def test_a_response_that_keeps_trickling_in_still_ends_the_ask_at_the_deadline(self):
+        from app.query import QueryEngine
+
+        async with endpoint("drip") as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 0.5):
+                engine = QueryEngine()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(APITimeoutError):
+                        await asyncio.wait_for(ask(engine, generate), 5)
+                finally:
+                    await engine.close()
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(requests), 1)
+
+    async def test_concurrent_asks_have_independent_deadlines(self):
+        from app.query import QueryEngine
+
+        async with endpoint() as requests:
+            with patch.object(settings, "model_call_timeout_seconds", 0.5):
+                engine = QueryEngine()
+
+                async def timed_ask(delay):
+                    await asyncio.sleep(delay)
+                    started = time.monotonic()
+                    with self.assertRaises(APITimeoutError):
+                        await ask(engine, generate)
+                    return time.monotonic() - started
+
+                try:
+                    first, second = await asyncio.wait_for(asyncio.gather(timed_ask(0), timed_ask(0.3)), 5)
+                finally:
+                    await engine.close()
+        # The second question starts 0.3 s after the first, which ends at 0.5 s. It still gets its whole budget.
+        self.assertGreater(second, 0.45)
+        self.assertLess(second, 0.9)
+        self.assertLess(first, 0.9)
+        self.assertEqual(len(requests), 2)
 
     async def test_query_recovers_from_a_503_then_success(self):
         from app.query import QueryEngine
@@ -148,22 +263,6 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 await engine.close()
         self.assertEqual(len(requests), 1)
 
-    async def test_query_backoff_and_retries_share_the_one_deadline(self):
-        from app.query import QueryEngine
-
-        async with endpoint(503, real_sleep=True) as requests:
-            with patch.object(settings, "model_call_timeout_seconds", 0.3):
-                engine = QueryEngine()
-                started = time.monotonic()
-                try:
-                    with patch("app.retry.random.uniform", return_value=5.0):  # every backoff outlasts the deadline
-                        with self.assertRaises(APITimeoutError):
-                            await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
-                finally:
-                    await engine.close()
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertEqual(len(requests), 1)
-
     async def test_query_rate_limit_fallback_runs_after_the_retries_inside_the_deadline(self):
         from app.query import QueryEngine
 
@@ -176,21 +275,6 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await engine.close()
         self.assertEqual(requests.models, ["synthetic-primary"] * 4 + ["synthetic-fallback"])
-
-    async def test_query_fallback_after_slow_retries_ends_at_the_original_deadline(self):
-        from app.query import QueryEngine
-
-        async with endpoint([429, 429, 429, 429, None], reply_delay=0.2) as requests:
-            with patch.object(settings, "model_call_timeout_seconds", 1.0):
-                engine = QueryEngine()
-                started = time.monotonic()
-                try:
-                    with self.assertRaises(APITimeoutError):
-                        await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
-                finally:
-                    await engine.close()
-        self.assertEqual(len(requests), 5)  # four slow primary attempts, then a fallback that never answers
-        self.assertLess(time.monotonic() - started, 1.3)  # a fresh deadline for the fallback would end near 1.8
 
     async def test_query_retries_a_408_then_succeeds(self):
         from app.query import QueryEngine
@@ -217,21 +301,6 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await engine.close()
         self.assertEqual(len(requests), 2)
-
-    async def test_a_response_that_keeps_trickling_in_still_ends_at_the_deadline(self):
-        from app.query import QueryEngine
-
-        async with endpoint("drip") as requests:
-            with patch.object(settings, "model_call_timeout_seconds", 0.5):
-                engine = QueryEngine()
-                started = time.monotonic()
-                try:
-                    with self.assertRaises(APITimeoutError):
-                        await asyncio.wait_for(engine._llm_generate("Synthetic question"), 5)
-                finally:
-                    await engine.close()
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertEqual(len(requests), 1)
 
     async def test_embedding_endpoint_that_always_fails_receives_four_attempts(self):
         from app.embeddings import EmbeddingsStore

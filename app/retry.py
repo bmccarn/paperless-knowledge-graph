@@ -44,8 +44,9 @@ QUICK_BACKOFF = {"base_delay": 0.5, "max_delay": 4.0}
 
 
 def one_model_deadline(method):
-    """Give a model-call method one deadline for everything it does: each attempt, the waits between
-    attempts and any fallback call. Expiry raises APITimeoutError, as a single stalled request does."""
+    """Give an async method one deadline for everything it does, so the stages inside it share one budget:
+    each attempt, the waits between attempts and any fallback call. Expiry raises APITimeoutError, as a
+    single stalled request does. Each call starts its own budget; concurrent calls do not share one."""
     @functools.wraps(method)
     async def wrapper(*args, **kwargs):
         scope = asyncio.timeout(settings.model_call_timeout_seconds)

@@ -141,7 +141,6 @@ class QueryEngine:
         return await retry_with_backoff(lambda: self.client.chat.completions.create(**request),
                                         operation="query_model", redact=True, **QUICK_BACKOFF)
 
-    @one_model_deadline
     async def _llm_generate(self, prompt: str) -> str:
         try:
             response = await self._create(
@@ -159,7 +158,6 @@ class QueryEngine:
                 return response.choices[0].message.content
             raise
 
-    @one_model_deadline
     async def _llm_json(self, prompt: str) -> any:
         """Use the configured helper route, independent of the answer-model override."""
         models_to_try = [self.model, settings.fallback_model]
@@ -580,6 +578,7 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                 raise
         return []
 
+    @one_model_deadline  # one budget for the whole question: every stage, retry, backoff and fallback shares it
     async def query(self, question: str, conversation_history: list = None, model_override: str = None, mode: str = "strict") -> dict:
         token = _REQUEST_MODEL.set(model_override or self.model)
         generation = await get_corpus_generation_async()

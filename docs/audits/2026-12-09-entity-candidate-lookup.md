@@ -4,16 +4,16 @@ Issue [#275](https://github.com/bmccarn/paperless-knowledge-graph/issues/275). M
 
 ## Result
 
-`EntityResolver.resolve` read every node of the label for each mention and ran its veto checks on every one of them. On a label with 5,000 Person nodes, a document of 24 mentions took 26.5 s. Two changes cut that to 1.3 s with identical results:
+`EntityResolver.resolve` read every node of the label for each mention and ran its veto checks on every one of them. On a label with 5,000 Person nodes, a document of 24 mentions took about 26 s. Two changes cut that to about 1.3 s with identical results:
 
 1. The veto checks in `_match` run only for a node that already has a reason to match, and `alias_revocations` skips nodes that have no revoked alias. Both reorderings return the same values. `name_key` is a pure function, so it is now cached.
 2. `GraphStore.get_entity_candidates` reads only the nodes that can change the result. The resolver passes one word for each name key a match can have. The query leaves out a node only when its name is plain ASCII, none of the words appears in its name or alias records, it has no revoked alias, and it is not the isolated node for this source.
 
-The number of queries per document did not change. The number of rows read fell by 94%.
+The number of queries per document did not change. The number of rows iterated fell by 94%.
 
 ## Method
 
-`scripts/measure_entity_resolution.py` seeds the Person nodes in a disposable local Neo4j, calls the real `resolve` for each mention, and counts every Neo4j `run`, every Neo4j row read and every PostgreSQL command. It refuses non-local hosts. It writes under a random uuid prefix and a random PostgreSQL schema, and removes only those on exit. It also writes the result of each mention, so two runs can be compared byte for byte.
+`scripts/measure_entity_resolution.py` seeds the Person nodes in a disposable local Neo4j, calls the real `resolve` for each mention, and counts every Neo4j `run`, every Neo4j row it iterates and every PostgreSQL `fetch`, `fetchrow`, `fetchval` and `execute`. It does not count `BEGIN` or `COMMIT`, or a row taken with `single()`. It reads the result of each mention after the timer and the counters stop. It refuses non-local hosts. It writes under a random uuid prefix and a random PostgreSQL schema, and removes only those on exit. It also writes the result of each mention, so two runs can be compared byte for byte.
 
 ```
 python3 -m scripts.measure_entity_resolution --neo4j-bolt bolt://127.0.0.1:7687 \
@@ -28,18 +28,18 @@ The fixture has 5,000 Person nodes. With `--special 10`, 60 of them are review f
 
 Per document, mean of three documents.
 
-| Fixture | Run | Wall time before | Wall time after | Neo4j queries | Neo4j rows read before | Neo4j rows read after | PostgreSQL queries |
+| Fixture | Run | Wall time before | Wall time after | Neo4j queries | Neo4j rows iterated before | Neo4j rows iterated after | PostgreSQL statements |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10 splits, 10 revoked aliases | 1 | 26.6 s | 1.31 s | 70 | 120,293 | 7,186 | 311.7 |
-| 10 splits, 10 revoked aliases | 2 | 26.4 s | 1.23 s | 70 | 120,293 | 7,186 | 311.7 |
-| No review rows | 1 | 5.33 s | 0.62 s | 32 | 80,070 | 4,800 | 47.7 |
-| No review rows | 2 | 5.17 s | 0.74 s | 32 | 80,070 | 4,800 | 47.7 |
+| 10 splits, 10 revoked aliases | 1 | 26.8 s | 1.39 s | 70 | 120,293 | 7,186 | 311.7 |
+| 10 splits, 10 revoked aliases | 2 | 25.2 s | 1.30 s | 70 | 120,293 | 7,186 | 311.7 |
+| No review rows | 1 | 5.70 s | 0.67 s | 32 | 80,070 | 4,800 | 47.7 |
+| No review rows | 2 | 6.19 s | 0.61 s | 32 | 80,070 | 4,800 | 47.7 |
 
 The result of every mention is identical before and after, in both fixtures and both runs.
 
-Reordering the checks alone, with the full-label read, gave 7.2 s and 3.9 s in a single run. A profile of that state showed the remaining time was the driver unpacking 5,000 rows for each mention. That measurement justified narrowing the read.
+Reordering the checks alone, with the full-label read, gave 7.2 s and 3.9 s in a single run, measured with an earlier version of the script that also timed its result lookups. A profile of that state showed the remaining time was the driver unpacking 5,000 rows for each mention. That measurement justified narrowing the read.
 
-The query count stays at 70 and 32 because each mention still runs the same queries: one candidate read, one source binding or node creation, and the embedding checks. PostgreSQL commands are 13 per mention with ten revoked aliases and 2 to 3 without. The extra ten are `preserve_alias_revocations` writing the same ten ledger rows again on every mention. The rows are idempotent, so this costs time but changes no result. This change does not remove them.
+The query count stays at 70 and 32 because each mention still runs the same queries: one candidate read, one source binding or node creation, and the embedding checks. PostgreSQL statements are 13 per mention with ten revoked aliases and 2 to 3 without. The extra ten are `preserve_alias_revocations` writing the same ten ledger rows again on every mention. The rows are idempotent, so this costs time but changes no result. This change does not remove them.
 
 ## Why the narrowed read keeps every match
 
@@ -55,7 +55,7 @@ The query count stays at 70 and 32 because each mention still runs the same quer
 
 The other reads that the resolver makes of the whole label stay exact. A node with a revoked, quarantined or untrusted alias record is always returned, because `resolve` turns those records into ledger rows that veto matches for other nodes. The node whose `isolated_source_key` equals the key for this source is always returned.
 
-`test_narrowed_candidate_read_keeps_every_node_that_can_match` runs against real Neo4j. It seeds adversarial spellings of Person and Organization names, node names and alias records of other types, and compares the nodes that `_match` accepts with the nodes that the narrowed read returns. It fails when any of these is removed: the character guard, the space and punctuation removal, the revoked alias clause, the isolated clause or the alias record search. Each removal was tried and failed the test.
+`test_narrowed_candidate_read_keeps_every_node_that_can_match` runs against real Neo4j. It seeds adversarial spellings of Person and Organization names, node names and alias records of other types, and compares the nodes that `_match` accepts with the nodes that the narrowed read returns. It fails when any of these is removed: the character guard, the space and punctuation removal, the revoked alias clause, the isolated clause, the JSON escape check or the alias record search. Each removal was tried and failed the test.
 
 ## Behavior that stays covered
 

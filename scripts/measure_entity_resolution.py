@@ -50,7 +50,7 @@ def person_name(index: int) -> str:
 
 class Counter:
     def __init__(self):
-        self.neo4j_queries = self.neo4j_rows = self.postgres_queries = 0
+        self.neo4j_queries = self.neo4j_rows = self.postgres_queries = 0  # rows: those read by iterating a result; postgres: fetch, fetchrow, fetchval and execute, not BEGIN or COMMIT
 
 
 class CountedRows:
@@ -244,13 +244,14 @@ async def main_async(args) -> int:
                 doc_id, mentions = document_inputs(index, plain, args.special, alias_nodes, revoked_nodes, twins, vetoed)
                 counter.neo4j_queries = counter.neo4j_rows = counter.postgres_queries = 0
                 started = time.perf_counter()
-                for name in mentions:
-                    resolved = await resolver.resolve(name, "Person", doc_id)
-                    outcomes.append([name, await describe(raw_driver, prefix, resolved, seeded)])
+                resolved = [await resolver.resolve(name, "Person", doc_id) for name in mentions]
                 durations.append(time.perf_counter() - started)
                 queries.append(counter.neo4j_queries)
                 rows.append(counter.neo4j_rows)
                 pg.append(counter.postgres_queries)
+                # Read after the timer and the counters stop, so these queries are in neither.
+                for name, found in zip(mentions, resolved):
+                    outcomes.append([name, await describe(raw_driver, prefix, found, seeded)])
             store.pool = store.pool._pool
         signature = hashlib.sha256(json.dumps(outcomes).encode()).hexdigest()[:16]
         created = sum(1 for _, found in outcomes if found.startswith("new"))
@@ -259,8 +260,8 @@ async def main_async(args) -> int:
               f"{created} mentions created a node, result signature {signature}")
         print(f"per document: wall mean={statistics.fmean(durations) * 1000:8.1f} ms  p50={statistics.median(durations) * 1000:8.1f} ms  "
               f"max={max(durations) * 1000:8.1f} ms")
-        print(f"per document: neo4j queries={statistics.fmean(queries):6.1f}  neo4j rows read={statistics.fmean(rows):9.1f}  "
-              f"postgres queries={statistics.fmean(pg):6.1f}")
+        print(f"per document: neo4j queries={statistics.fmean(queries):6.1f}  neo4j rows iterated={statistics.fmean(rows):9.1f}  "
+              f"postgres statements={statistics.fmean(pg):6.1f}")
         if args.outcomes:
             with open(args.outcomes, "w") as handle:
                 json.dump(outcomes, handle)

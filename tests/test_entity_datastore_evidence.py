@@ -194,9 +194,10 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         for kind, names in spellings.items():
             for index, name in enumerate(names):
                 await self.seed(f"{kind}-{index}", name, kind, [index])
-        for suffix, alias in (("roe", "Bob Roe"), ("roe-accent", "Böb Roe")):  # a record holds a non-ASCII alias as an escape
-            record = human_alias_record("Robert Roe", alias, "Person", "review-roe", review_method="entity_review_api")
-            await self.seed(suffix, "Robert Roe", "Person", [1], alias_records=[json.dumps(record, sort_keys=True)], aliases=[alias])
+        # A record holds a non-ASCII alias as a JSON escape, and the node name shares no word with the alias.
+        for suffix, canonical, alias in (("roe", "Robert Roe", "Bob Roe"), ("accent", "Ada Gray", "Straße")):
+            record = human_alias_record(canonical, alias, "Person", "review-alias", review_method="entity_review_api")
+            await self.seed(suffix, canonical, "Person", [1], alias_records=[json.dumps(record, sort_keys=True)], aliases=[alias])
         await self.seed("revoked", "Crystal Research", "Person", [1], alias_records=[json.dumps(
             {"alias": "Quartz Labs", "canonical_name": "Crystal Research", "type": "Person", "status": "revoked"})])
         await self.seed("isolated", "Unrelated Name", "Person", [7], resolution_status="isolated", isolated_source_key="key-1")
@@ -211,7 +212,7 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         for kind, names in spellings.items():
             full = [c for c in await self.graph.get_entities_by_type(kind) if c["uuid"].startswith(self.prefix)]
             self.assertTrue(full)
-            for name in names + ["Unrelated Name", "Quartz Labs"]:
+            for name in names + ["Unrelated Name", "Quartz Labs", "Strasse"]:
                 expansions = ["Network Entity Systems"] if name == "NES" else []
                 tokens = resolver._candidate_tokens(name, kind, expansions, None, decisions)
                 found = {c["uuid"] for c in await self.graph.get_entity_candidates(kind, tokens, "key-1")

@@ -4,6 +4,7 @@ import type { NodeSummary, Subgraph } from "@/lib/graph-layout";
 import type { PathsResponse } from "@/lib/graph-paths";
 import type { OverviewResponse } from "@/lib/graph-overview";
 import { parseDocumentDate } from "@/lib/answer-state";
+import { rejectionDetail } from "@/lib/api-detail";
 import { taskFailureMessage } from "@/lib/task-failure";
 
 export const API_URL = "/api";
@@ -12,17 +13,6 @@ export class ApiError extends Error {
   constructor(public status: number, public detail: string) {
     super(`API error: ${status} ${detail}`);
   }
-}
-
-/** The error response's text `detail`, or "" when it has none. */
-async function rejectionDetail(res: Response) {
-  try {
-    const body = await res.json();
-    if (typeof body?.detail === "string") return body.detail.slice(0, 1200);
-  } catch {
-    // Non-JSON upstream failures still retain their HTTP status.
-  }
-  return "";
 }
 
 export async function apiFetch(path: string, options?: RequestInit) {

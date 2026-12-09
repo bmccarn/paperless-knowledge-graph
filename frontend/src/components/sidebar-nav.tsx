@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetTrigger, SheetContent, SheetTitle, SheetHeader, SheetClose } from "@/components/ui/sheet";
 import { useEffect, useRef, useState } from "react";
 import { CommandPalette, PaletteSearchButton } from "@/components/command-palette";
-import { getStatus, onStatusHealth } from "@/lib/api";
+import { getStatus, onStatusHealth, pollWhileVisible } from "@/lib/api";
 
 const primaryItems = [
   { href: "/query", label: "Ask", icon: MessageSquare },
@@ -108,8 +108,8 @@ export function SidebarNav() {
     const unsubscribe = onStatusHealth(setHealthy);
     const check = () => getStatus().catch(() => {});
     check();
-    const i = setInterval(check, 30000);
-    return () => { unsubscribe(); clearInterval(i); };
+    const stopPolling = pollWhileVisible(check, 30000);
+    return () => { unsubscribe(); stopPolling(); };
   }, []);
 
   if (pathname === "/gallery") return null;

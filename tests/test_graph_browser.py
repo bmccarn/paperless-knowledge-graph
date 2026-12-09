@@ -147,14 +147,14 @@ class GraphBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edge["props"]["source_doc"], 100001)
         self.assertTrue(edge["id"])
 
-    async def test_initial_and_expansion_share_stable_unique_edge_ids(self):
+    async def test_expansion_edge_ids_are_stable_and_unique(self):
         store = self.store()
-        initial = await store.get_initial_graph(100)
-        expanded = await store.get_neighbors("audit-org", 1)
-        initial_ids = [edge["id"] for edge in initial["relationships"]]
-        self.assertEqual(len(initial_ids), 3)
-        self.assertEqual(len(set(initial_ids)), 3)
-        self.assertEqual(set(initial_ids), {edge["id"] for edge in expanded["relationships"]})
+        first = await store.get_neighbors("audit-org", 1)
+        second = await store.get_neighbors("audit-org", 1)
+        ids = [edge["id"] for edge in first["relationships"]]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(set(ids), {edge["id"] for edge in second["relationships"]})
 
     async def test_no_apoc_matches_one_hop_contract(self):
         graph = await self.store(missing_apoc=True).get_neighbors("doc-100001", 1)

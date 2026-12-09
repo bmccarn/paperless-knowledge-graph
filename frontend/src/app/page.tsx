@@ -86,6 +86,7 @@ const DRIFT_ROWS: [string, keyof FreshnessStatus, Exclude<keyof NonNullable<Fres
   ["Extra hashes", "extra_hash_documents", "extra_hashes"],
   ["Modified after sync", "modified_after_last_sync_documents", "modified_after_last_sync"],
   ["Changed since indexing", "changed_since_index_documents", "changed_since_index"],
+  ["Waiting to retry after repeated failures", "deferred_failure_documents", "deferred_failures"],
 ];
 
 const TASK_LABELS: Record<string, string> = {

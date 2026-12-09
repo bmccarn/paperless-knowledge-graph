@@ -134,9 +134,9 @@ try {
       assert.equal(await page.getByRole('table').count(), 0);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       await page.screenshot({ path: path.join(artifacts, `links-${width}-${theme}.png`) });
-      // The table keys still open Links, and Focus's key opens the Graph tab's Focus view.
+      // The table key still opens Links.
       await page.keyboard.press('t');
-      await page.waitForURL(url => url.searchParams.get('view') === 'table');
+      await page.waitForURL(url => url.searchParams.get('tab') === 'links' && !url.searchParams.has('view'));
       await page.getByRole('tab', { name: /^Links/, selected: true }).waitFor();
     } else {
       await page.screenshot({ path: path.join(artifacts, `focus-switcher-${width}-${theme}.png`) });

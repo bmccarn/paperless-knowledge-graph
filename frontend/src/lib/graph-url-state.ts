@@ -122,10 +122,10 @@ export function phoneTabChange({ view }: Pick<GraphUrlState, "view">, tab: Graph
   return { tab, view: tab === "graph" && (view === "explore" || view === "timeline") ? view : "focus", selection: null };
 }
 
-/** A choice in the phone View sheet: Table opens Links, Paths and Overview leave the tabs, and the rest open the Graph tab. */
+/** A choice in the phone View sheet or a view key: Table opens Links, Paths and Overview leave the tabs, and the rest open the Graph tab. A selection belongs to one tab. */
 export function phoneViewChange(view: GraphView): Partial<GraphUrlState> {
-  if (view === "table") return { view: "focus", tab: "links" };
-  return view === "path" || view === "overview" ? { view } : { view, tab: "graph" };
+  if (view === "table") return { view: "focus", tab: "links", selection: null };
+  return view === "path" || view === "overview" ? { view, selection: null } : { view, tab: "graph", selection: null };
 }
 
 /** Focus, view and Explore's expansions are history steps; selection and tab edit the current step. A new focus clears `x`. */

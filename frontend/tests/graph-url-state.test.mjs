@@ -203,9 +203,9 @@ test("a phone tab or view choice sets view and tab together and clears the selec
   assert.deepEqual(phoneTabChange({ view: "explore" }, "graph"), { tab: "graph", view: "explore", selection: null });
   assert.deepEqual(phoneTabChange({ view: "timeline" }, "links"), { tab: "links", view: "focus", selection: null });
   assert.deepEqual(phoneTabChange({ view: "table" }, "graph"), { tab: "graph", view: "focus", selection: null });
-  assert.deepEqual(phoneViewChange("table"), { view: "focus", tab: "links" });
-  assert.deepEqual(phoneViewChange("focus"), { view: "focus", tab: "graph" });
-  assert.deepEqual(phoneViewChange("explore"), { view: "explore", tab: "graph" });
-  assert.deepEqual(phoneViewChange("timeline"), { view: "timeline", tab: "graph" });
-  assert.deepEqual(phoneViewChange("path"), { view: "path" });
+  assert.deepEqual(phoneViewChange("table"), { view: "focus", tab: "links", selection: null });
+  assert.deepEqual(phoneViewChange("focus"), { view: "focus", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("explore"), { view: "explore", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("timeline"), { view: "timeline", tab: "graph", selection: null });
+  assert.deepEqual(phoneViewChange("path"), { view: "path", selection: null });
 });

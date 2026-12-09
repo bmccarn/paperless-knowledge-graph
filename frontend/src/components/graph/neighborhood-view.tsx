@@ -198,6 +198,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     if (link.props.aggregate === true) navigate({ selection: link.target });
     else selectLinkKey(link.id);
   }, [navigate, selectLinkKey]);
+  const openTable = useCallback(() => navigate(phone ? phoneViewChange("table") : { view: "table" }), [navigate, phone]);
   const openFocus = useCallback((id: string) => navigate({ focus: id }), [navigate]);
   const clearSelection = useCallback(() => {
     navigate({ selection: null });
@@ -254,7 +255,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   const sheetKey = selectedLinkId ?? selectedNodeId ?? "focus";
   // Below 1024 px the inspector is a bottom sheet under the evidence shelf, shown with a selection. On phone it peeks
   // 300 px and expands over all but 120 px of the canvas, and the shelf hides behind it.
-  const expanded = phone && !isTable && !isTimeline && expandedSheet === sheetKey;
+  const expandedOpen = phone && !isTable && !isTimeline && expandedSheet === sheetKey;
   let inspector = null;
   if (summary && layout && !isPath && !isExplore) {
     if (selectedCross && selectedLink) inspector = (
@@ -264,14 +265,16 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     else if (pill) {
       const drawn = new Set(layout.links.map(link => link.key));
       inspector = (
-        <GroupInspector sector={pill} adds={adds} onAdd={() => addMore(pill.family)} onClose={clearSelection} atLimit={!adds && pill.hidden > 0} onOpenTable={() => navigate({ view: "table" })} {...rowEvents}
+        <GroupInspector sector={pill} adds={adds} onAdd={() => addMore(pill.family)} onClose={clearSelection} atLimit={!adds && pill.hidden > 0} onOpenTable={openTable} {...rowEvents}
           links={linksByFamily(summary).find(group => group.family === pill.family)!.links.filter(link => !drawn.has(link.key))} />);
     }
     else if (selectedNodeId && selectedNodeId !== summary.focus.id && (((isTable || isTimeline) && summary.links.some(link => link.neighbor.id === selectedNodeId)) || (!isTable && positions.has(selectedNodeId))))
       inspector = <NeighborInspector summary={summary} neighborId={selectedNodeId} onClose={clearSelection} onFocusEntity={openFocus} {...rowEvents}
         crossLinks={shownCross?.links.filter(link => link.source === selectedNodeId || link.target === selectedNodeId).map(link => asLink(link.link, selectedNodeId))} />;
-    else if (!isTable && !isTimeline && (!phoneTabs || (tab === "graph" && selected))) inspector = <FocusInspector onOpenTable={() => navigate({ view: "table" })} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
+    else if (!isTable && !isTimeline && (!phoneTabs || (tab === "graph" && selected))) inspector = <FocusInspector onOpenTable={openTable} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
   }
+  // A selection that the tab has no inspector for must not keep the canvas at its expanded height.
+  const expanded = expandedOpen && inspector !== null;
 
   const graphContent = (
     isTimeline && summary ? (
@@ -405,8 +408,9 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
           legend={phoneTabs && tab === "graph" && view === "focus" && !leaf ? legend ?? undefined : undefined} />}
       </>}>
         {!isTable && !isPath && !isExplore && !isTimeline && tab !== "links" && tab !== "evidence" && summary && layout && (
-          <p className={cn("mt-1 text-sm text-muted-foreground", phoneTabs && "sr-only")}>
-            <span>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {/* The phone Graph tab gives its height to the canvas; the error and Retry below stay visible. */}
+            <span className={phoneTabs ? "sr-only" : undefined}>
               {entityName(summary.focus)}: {linkTotal} links in {layout.sectors.length} families.
               {summary.focus.is_hub && ` Large hub: the top ${cap} of each family are shown.`}
             </span>

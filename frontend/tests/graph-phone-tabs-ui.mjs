@@ -110,6 +110,29 @@ try {
   await desktop.locator("canvas").first().waitFor({ state: "visible" });
   assert.equal(await desktop.getByRole("tablist").count(), 0, "Desktop has no entity tabs");
 
+  // Open in table from an expanded inspector leaves the Links list its full height, and view keys set tab= like the View sheet.
+  const expanded = await open("/graph?focus=nb-rowan&tab=graph&sel=nb-rowan");
+  await expanded.getByRole("button", { name: "Expand inspector", exact: true }).click();
+  await expanded.getByRole("button", { name: "Collapse inspector", exact: true }).waitFor();
+  await expanded.getByRole("button", { name: "Open in table", exact: true }).click();
+  await expanded.waitForURL(url => url.searchParams.get("tab") === "links" && !url.searchParams.has("sel"));
+  await tab(expanded, "Links").waitFor();
+  assert.ok((await expanded.getByRole("tabpanel").boundingBox()).height > 300, "Links is not squeezed to the expanded sheet's canvas height");
+  assert.equal(await expanded.getByRole("complementary", { name: "Evidence inspector" }).count(), 0);
+  await tab(expanded, "Graph").click();
+  await expanded.locator("canvas").first().waitFor({ state: "visible" });
+  await expanded.keyboard.press("t");
+  await expanded.waitForURL(url => url.searchParams.get("tab") === "links");
+  assert.equal(await tab(expanded, "Links").getAttribute("aria-selected"), "true");
+  assert.equal(new URL(expanded.url()).searchParams.has("view"), false, "Table is the Links tab, not a view, on phone");
+
+  // The Graph tab keeps the cross-link error and its Retry visible.
+  const failing = await open("/graph?focus=nb-rowan&tab=graph");
+  await failing.context().route("**/api/graph/subgraph?**", route => route.fulfill({ status: 503, json: { detail: "Synthetic outage" } }));
+  await failing.reload();
+  await failing.getByRole("button", { name: "Retry", exact: true }).waitFor({ state: "visible" });
+  assert.ok((await failing.getByRole("button", { name: "Retry", exact: true }).boundingBox()).width > 1, "Retry is not clipped");
+
   // Both themes, for the phase screenshot review.
   for (const theme of ["light", "dark"]) {
     for (const name of ["links", "evidence", "graph"]) {

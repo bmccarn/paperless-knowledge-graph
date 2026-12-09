@@ -134,9 +134,12 @@ class RedisStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([run.returncode for run in runs], [0, 0])
             for output in outputs:
                 self.assertIn("get hit                round_trips/op=2.00", output)
+            prefixes = [output.split("key prefix ")[1].split()[0] for output in outputs]
+            self.assertEqual(len(set(prefixes)), 2)
             self.assertEqual([await asyncio.to_thread(self.client.get, key) for key in old], [b"keep"] * 2)
-            self.assertEqual(await asyncio.to_thread(
-                lambda: list(self.client.scan_iter(match="measure-redis-cache-*"))), [])
+            for prefix in prefixes:
+                self.assertEqual(await asyncio.to_thread(
+                    lambda: list(self.client.scan_iter(match=f"{prefix}:*"))), [])
         finally:
             await asyncio.to_thread(self.client.delete, *old)
 

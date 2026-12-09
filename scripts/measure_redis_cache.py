@@ -79,7 +79,7 @@ def main() -> int:
         cache.set("warm", VALUE)
         if cache.get("warm") != VALUE:
             raise SystemExit("fixture write failed; check the Redis server")
-        print(f"redis {raw.info('server')['redis_version']}, {n} iterations per operation")
+        print(f"redis {raw.info('server')['redis_version']}, {n} iterations per operation, key prefix {prefix}")
         measure("PING (floor)", counted, lambda i: counted.ping(), n)
         measure("get hit", counted, lambda i: cache.get("warm"), n)
         measure("get miss", counted, lambda i: cache.get(f"absent-{i}"), n)

@@ -35,7 +35,7 @@ class PaperlessClient:
             await client.aclose()
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
-        """GET one Paperless page, retrying a transport error or a transient status within RETRY_ATTEMPTS."""
+        """GET one Paperless page, retrying a connection error or a transient status within RETRY_ATTEMPTS."""
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=30.0)
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
@@ -48,7 +48,10 @@ class PaperlessClient:
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                transient = isinstance(exc, httpx.TransportError) or exc.response.status_code in self.RETRY_STATUSES
+                if isinstance(exc, httpx.HTTPStatusError):
+                    transient = exc.response.status_code in self.RETRY_STATUSES
+                else:  # A timeout is not retried: the read already waited its full timeout.
+                    transient = not isinstance(exc, httpx.TimeoutException)
                 if not transient or attempt == self.RETRY_ATTEMPTS:
                     raise
                 logger.warning("Paperless GET %s failed (%s); retry %d of %d", path, exc.__class__.__name__,

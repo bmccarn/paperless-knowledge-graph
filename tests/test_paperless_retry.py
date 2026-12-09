@@ -46,6 +46,17 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await paperless(handle).get_document(7), {'id': 7})
         self.assertEqual(len(calls), 2)
 
+    async def test_a_timeout_is_not_retried(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            raise httpx.ReadTimeout('slow', request=request)
+
+        with self.assertRaises(httpx.ReadTimeout):
+            await paperless(handle).get_document(7)
+        self.assertEqual(len(calls), 1)
+
     async def test_a_permanent_404_is_not_retried(self):
         calls = []
 

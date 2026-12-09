@@ -30,7 +30,7 @@ class Calls(list):
 
 
 @asynccontextmanager
-async def endpoint(status=None, real_sleep=False, message="synthetic failure", reply_delay=0):
+async def endpoint(status=None, real_sleep=False, message="synthetic failure", reply_delay=0, retry_after=None):
     """A local endpoint. status=None accepts requests and never answers; "drip" answers one byte at a time
     for ever; a number replies with that status; a list replies with each status in turn, then repeats the
     last one. Status 200 returns a chat completion. real_sleep keeps the retry helper's backoff delay."""
@@ -61,8 +61,9 @@ async def endpoint(status=None, real_sleep=False, message="synthetic failure", r
                     await writer.drain()
                     await asyncio.sleep(0.05)
             body = json.dumps(COMPLETION if status == 200 else {"error": {"message": message}}).encode()
+            extra = f"Retry-After: {retry_after}\r\n" if retry_after is not None and status != 200 else ""
             writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
-                         "Connection: close\r\n\r\n".encode() + body)
+                         f"{extra}Connection: close\r\n\r\n".encode() + body)
             await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
@@ -291,6 +292,25 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await engine.close()
         self.assertEqual(requests.models, ["synthetic-primary"] * 4 + ["synthetic-fallback"])
+
+    async def test_a_retry_after_header_sets_the_wait_before_the_next_attempt(self):
+        from app.query import QueryEngine
+
+        async with endpoint([503, 200], retry_after=4) as requests:
+            engine = QueryEngine()
+            try:
+                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+            finally:
+                await engine.close()
+        self.assertEqual(requests.sleeps, [4.0])
+
+    async def test_health_check_retries_a_503_then_reports_litellm_healthy(self):
+        from app import main
+
+        async with endpoint([503, 200]) as requests:
+            health = await asyncio.wait_for(main.health(), 30)
+        self.assertEqual(health["components"]["litellm"], {"status": "healthy"})
+        self.assertEqual(len(requests), 2)
 
     async def test_query_retries_a_408_then_succeeds(self):
         from app.query import QueryEngine

@@ -114,6 +114,13 @@ async def retry_with_backoff(
             if attempt == max_retries:
                 raise
             delay = min(base_delay * (2 ** attempt) + random.uniform(0, 1), max_delay)
+            # The provider's own wait, as the SDK honored it (up to 60 s); a caller's deadline still bounds it.
+            try:
+                asked = float(e.response.headers["retry-after"])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                asked = 0
+            if 0 < asked <= 60:
+                delay = asked
             op_str = f" [{operation}]" if operation else ""
             reason = f"{type(e).__name__} {getattr(e, 'status_code', '')}".strip() if redact else e
             logger.warning(

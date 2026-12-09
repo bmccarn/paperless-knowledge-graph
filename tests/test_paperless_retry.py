@@ -121,7 +121,7 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(read, 2)
         self.assertEqual(len(calls), 1)
 
-    async def test_a_cancel_that_is_already_set_stops_after_the_first_failure(self):
+    async def test_a_cancel_that_is_already_set_starts_no_request(self):
         calls = []
 
         def handle(request):
@@ -134,13 +134,42 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
         cancel.set()
         with self.assertRaises(ListingCancelled):
             await client.get_documents(cancel_event=cancel)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [])
 
-    async def test_a_permanent_error_is_raised_even_when_cancel_is_set(self):
+    async def test_a_cancel_during_the_last_request_replaces_its_failure_and_blocks_the_next_page(self):
         cancel = asyncio.Event()
-        cancel.set()
-        with self.assertRaises(httpx.HTTPStatusError):
-            await paperless(lambda request: httpx.Response(404)).get_documents(cancel_event=cancel)
+        calls = []
+
+        def handle(request):
+            calls.append(int(request.url.params['page']))
+            if len(calls) == PaperlessClient.RETRY_ATTEMPTS:
+                cancel.set()  # Cancel arrives while the last allowed attempt is in flight
+            return httpx.Response(503)
+
+        with self.assertRaises(ListingCancelled):
+            await paperless(handle).get_all_documents(cancel_event=cancel)
+        self.assertEqual(len(calls), PaperlessClient.RETRY_ATTEMPTS)
+
+        cancel, calls = asyncio.Event(), []
+
+        def pages(request):
+            calls.append(int(request.url.params['page']))
+            cancel.set()
+            return httpx.Response(200, json={'results': [{'id': 1}], 'next': 'more'})
+
+        with self.assertRaises(ListingCancelled):
+            await paperless(pages).get_all_documents(cancel_event=cancel)
+        self.assertEqual(calls, [1])
+
+    async def test_a_cancel_replaces_a_permanent_error_too(self):
+        cancel = asyncio.Event()
+
+        def handle(request):
+            cancel.set()
+            return httpx.Response(404)
+
+        with self.assertRaises(ListingCancelled):
+            await paperless(handle).get_documents(cancel_event=cancel)
 
     async def test_reads_reuse_one_client_and_aclose_closes_it(self):
         client = PaperlessClient()

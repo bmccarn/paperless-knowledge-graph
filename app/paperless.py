@@ -41,11 +41,14 @@ class PaperlessClient:
     async def _get(self, path: str, params: dict | None = None, cancel_event: asyncio.Event | None = None) -> dict:
         """GET one Paperless page, retrying a connection error or a transient status within RETRY_ATTEMPTS.
 
-        A set `cancel_event` stops the retries and raises ListingCancelled; it does not interrupt a request in flight.
+        A set `cancel_event` raises ListingCancelled before a request starts, in place of a retry and in place of a
+        failure. It does not interrupt a request in flight.
         """
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=30.0)
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ListingCancelled
             try:
                 resp = await self._client.get(
                     f"{self.base_url}{path}",
@@ -55,6 +58,8 @@ class PaperlessClient:
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ListingCancelled from exc
                 if isinstance(exc, httpx.HTTPStatusError):
                     transient = exc.response.status_code in self.RETRY_STATUSES
                 else:  # A timeout is not retried: the read already waited its full timeout.

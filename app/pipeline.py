@@ -31,6 +31,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _modified_after(doc: dict, checkpoint: datetime | None) -> bool:
+    """Whether Paperless changed `doc` after `checkpoint`; a missing or unreadable time counts as changed."""
+    if checkpoint is None:
+        return True
+    try:
+        modified = datetime.fromisoformat(doc["modified"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    return modified.astimezone(timezone.utc) > checkpoint.astimezone(timezone.utc)
+
+
 def deferred_extraction_ids(failures: dict[int, dict], docs: dict[int, dict]) -> set[int]:
     """IDs of `docs` whose current fingerprint failed enough times to wait out the retry delay."""
     now = _now()
@@ -902,10 +913,8 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     last_sync = await embeddings_store.get_last_sync()
     try:
         skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True, cancel_event=cancel_event)
-        changed = [] if force else await paperless_client.get_all_documents(
-            modified_after=last_sync, cancel_event=cancel_event)
-        # This reconciliation was already required for deletion detection. Use the
-        # same complete snapshot to discover interrupted replacements across stores.
+        # One complete snapshot serves deletion detection, interrupted replacements across stores
+        # and the documents modified since the checkpoint.
         all_docs = await paperless_client.get_all_documents(cancel_event=cancel_event)
     except ListingCancelled:
         # Cancel ended the listing, so nothing is selected: the usual cancelled result follows.
@@ -921,7 +930,7 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
         fingerprints = await embeddings_store.get_ingestion_fingerprints()
         changed_index_ids = {doc_id for doc_id, doc in current.items()
                              if fingerprints.get(doc_id) != PaperlessClient.ingestion_fingerprint(doc)}
-        changed_ids = {int(doc["id"]) for doc in changed}
+        changed_ids = {doc_id for doc_id, doc in current.items() if _modified_after(doc, last_sync)}
         selected_ids = set(current) if force else (changed_ids | missing_ids | changed_index_ids) & set(current)
         deferred_ids = set()
         if not force and selected_ids:

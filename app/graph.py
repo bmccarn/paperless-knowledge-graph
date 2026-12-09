@@ -894,7 +894,8 @@ class GraphStore:
         without writing, when the survivor is gone or the duplicate exists again.
         """
         primary_uuid, duplicate_uuid = journal["primary_uuid"], journal["duplicate_uuid"]
-        before = next(n["props"] for n in journal["before_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
+        survivor = next(n for n in journal["before_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
+        before = survivor["props"]
         after = next(n["props"] for n in journal["after_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
 
         async def write(tx):
@@ -904,7 +905,8 @@ class GraphStore:
             if duplicate_uuid in current or primary_uuid not in current:
                 return False
             await tx.run("MATCH (n) WHERE n.uuid = $uuid SET n = $props", uuid=primary_uuid,
-                         props=_three_way_fields(before, after, current[primary_uuid]))
+                         props=_restored_props({"labels": survivor["labels"],
+                                                "props": _three_way_fields(before, after, current[primary_uuid])}))
             return True
 
         async with self.driver.session() as session:

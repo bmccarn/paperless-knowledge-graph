@@ -178,6 +178,16 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.graph.get_node(lab))
         self.assertIsNone(await self.vector(lab))
 
+    async def test_drift_fallback_after_a_merge_keeps_the_survivor_named(self):
+        survivor = await self.graph.create_node("Address", {"full_address": "5 Dock Rd, Calder Bay 01234"})
+        copy = await self.graph.create_node("Address", {"full_address": "5 DOCK RD CALDER BAY 01234"})
+        await self.graph.merge_entities(survivor, copy, merge_id=self.prefix + "m3")  # the merge adds the survivor's display name
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n {uuid: $uuid}) SET n.note = 'edited later'", uuid=survivor)
+        self.assertTrue(await self.graph.reset_unmerged_fields(await self.store.get_merge_journal(self.prefix + "m3")))
+        props = (await self.graph.get_node(survivor))["properties"]
+        self.assertEqual((props["display_name"], props["note"]), ("5 Dock Rd, Calder Bay 01234", "edited later"))
+
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)
         lab = await self.graph.create_node("MedicalResult", LAB)

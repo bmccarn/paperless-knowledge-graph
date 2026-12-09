@@ -2,6 +2,7 @@
 import asyncio
 import time
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -113,6 +114,21 @@ class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
         await client.aclose()
         self.assertTrue(shared.is_closed)
         self.assertIsNone(client._client)
+
+    async def test_the_first_read_opens_one_client_that_later_reads_reuse(self):
+        real = httpx.AsyncClient
+        opened = []
+
+        def open_client(**kwargs):
+            opened.append(kwargs)
+            return real(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
+
+        client = PaperlessClient()
+        with patch('app.paperless.httpx.AsyncClient', side_effect=open_client):
+            await asyncio.gather(client.get_document(1), client.get_document(2))
+            await client.get_document(3)
+        self.assertEqual(len(opened), 1)
+        await client.aclose()
 
     async def test_the_visibility_deadline_still_ends_a_lookup_that_keeps_failing(self):
         client = paperless(lambda request: httpx.Response(503))

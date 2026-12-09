@@ -121,8 +121,9 @@ async def retry_with_backoff(
                 header = e.response.headers["retry-after"]
                 try:
                     asked = float(header)
-                except ValueError:  # an HTTP date
-                    asked = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+                except ValueError:  # an HTTP date; the asctime form carries no zone and means UTC
+                    when = parsedate_to_datetime(header)
+                    asked = (when.replace(tzinfo=when.tzinfo or timezone.utc) - datetime.now(timezone.utc)).total_seconds()
             except (AttributeError, KeyError, TypeError, ValueError):
                 asked = 0
             if 0 < asked <= 60:

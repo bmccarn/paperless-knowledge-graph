@@ -308,14 +308,18 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
         from email.utils import formatdate
         from app.query import QueryEngine
 
-        async with endpoint([503, 200], retry_after=formatdate(time.time() + 30, usegmt=True)) as requests:
-            engine = QueryEngine()
-            try:
-                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
-            finally:
-                await engine.close()
-        self.assertEqual(len(requests.sleeps), 1)
-        self.assertTrue(25 < requests.sleeps[0] <= 30, requests.sleeps)
+        later = time.time() + 30
+        for label, header in (("imf-fixdate", formatdate(later, usegmt=True)),
+                              ("asctime", time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(later)))):
+            with self.subTest(form=label):
+                async with endpoint([503, 200], retry_after=header) as requests:
+                    engine = QueryEngine()
+                    try:
+                        self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+                    finally:
+                        await engine.close()
+                self.assertEqual(len(requests.sleeps), 1)
+                self.assertTrue(25 < requests.sleeps[0] <= 30, requests.sleeps)
 
     async def test_health_check_retries_a_503_then_reports_litellm_healthy(self):
         from app import main

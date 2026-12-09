@@ -99,12 +99,18 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000) {
+/** With `retryReads`, a failed status request is retried until the timeout; only an unknown task (404) stops the wait. */
+export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retryReads = false) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const task = await getTask(taskId);
-    if (task.status === "completed") return task;
-    if (task.status === "failed" || task.status === "cancelled") {
+    let task;
+    try {
+      task = await getTask(taskId);
+    } catch (err) {
+      if (!retryReads || (err instanceof ApiError && err.status === 404)) throw err;
+    }
+    if (task?.status === "completed") return task;
+    if (task?.status === "failed" || task?.status === "cancelled") {
       throw new Error(task.error || `Task ${task.status}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));

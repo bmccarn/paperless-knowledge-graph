@@ -195,7 +195,7 @@ export default function EntityReviewPage() {
       if (stewardTaskId) {
         setNotice({ kind: "info", text: "Steward reviewing the merge. Actions unlock when it finishes." });
         try {
-          await waitForTask(stewardTaskId);
+          await waitForTask(stewardTaskId, undefined, undefined, true);
           setNotice(null);
         } catch (err) {
           setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });

@@ -160,6 +160,7 @@ class PipelineContractTests(unittest.IsolatedAsyncioTestCase):
              patch.object(pipeline.embeddings_store, "get_doc_hash", AsyncMock(return_value=None)), \
              patch.object(pipeline.embeddings_store, "get_ingestion_fingerprints", AsyncMock(return_value={})), \
              patch.object(pipeline.embeddings_store, "generate_embedding", AsyncMock(return_value=[1.0, 0.0])), \
+             patch.object(pipeline.embeddings_store, "generate_embeddings", AsyncMock(side_effect=lambda texts: [[1.0, 0.0] for _ in texts])), \
              patch.object(pipeline.embeddings_store, "delete_doc_hash", AsyncMock()), \
              patch.object(pipeline.embeddings_store, "delete_extraction_failure", AsyncMock()), \
              patch.object(pipeline.embeddings_store, "delete_document_embeddings", AsyncMock()), \
@@ -305,6 +306,7 @@ class PipelineContractTests(unittest.IsolatedAsyncioTestCase):
              patch.object(pipeline.embeddings_store, "get_doc_hash", AsyncMock(return_value=None)), \
              patch.object(pipeline.embeddings_store, "get_ingestion_fingerprints", AsyncMock(return_value={})), \
              patch.object(pipeline.embeddings_store, "generate_embedding", AsyncMock(return_value=[1.0, 0.0])), \
+             patch.object(pipeline.embeddings_store, "generate_embeddings", AsyncMock(side_effect=lambda texts: [[1.0, 0.0] for _ in texts])), \
              patch.object(pipeline.embeddings_store, "delete_doc_hash", AsyncMock()), \
              patch.object(pipeline.embeddings_store, "delete_extraction_failure", AsyncMock()), \
              patch.object(pipeline.embeddings_store, "delete_document_embeddings", AsyncMock()), \

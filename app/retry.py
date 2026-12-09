@@ -73,6 +73,8 @@ def _is_transient(exc: Exception) -> bool:
     """Check if an exception is transient and worth retrying."""
     if is_transient_provider_error(exc):
         return True
+    if isinstance(exc, APIStatusError):
+        return False  # a typed HTTP status decides; its message text must not
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return True
     # asyncpg / neo4j transient connection errors

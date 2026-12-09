@@ -139,7 +139,7 @@ class QueryEngine:
     async def _create(self, **request):
         """One model request, retried on transient provider errors. Callers hold the deadline."""
         return await retry_with_backoff(lambda: self.client.chat.completions.create(**request),
-                                        operation="query_model", **QUICK_BACKOFF)
+                                        operation="query_model", redact=True, **QUICK_BACKOFF)
 
     @one_model_deadline
     async def _llm_generate(self, prompt: str) -> str:

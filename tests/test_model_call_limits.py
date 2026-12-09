@@ -26,15 +26,17 @@ COMPLETION = {"id": "synthetic", "object": "chat.completion", "created": 0, "mod
 class Calls(list):
     """Request lines the endpoint received, and the backoff delays the retry helper asked for."""
     sleeps: list
+    models: list
 
 
 @asynccontextmanager
-async def endpoint(status=None, real_sleep=False):
+async def endpoint(status=None, real_sleep=False, message="synthetic failure"):
     """A local endpoint. status=None accepts requests and never answers; "drip" answers one byte at a time
     for ever; a number replies with that status; a list replies with each status in turn, then repeats the
     last one. Status 200 returns a chat completion. real_sleep keeps the retry helper's backoff delay."""
     requests = Calls()
     requests.sleeps = []
+    requests.models = []
     statuses = list(status) if isinstance(status, list) else [status]
 
     async def no_delay(seconds):
@@ -45,7 +47,7 @@ async def endpoint(status=None, real_sleep=False):
             head = await reader.readuntil(b"\r\n\r\n")
             length = next((int(line.split(b":")[1]) for line in head.split(b"\r\n")
                            if line.lower().startswith(b"content-length")), 0)
-            await reader.readexactly(length)
+            requests.models.append(json.loads(await reader.readexactly(length) or b"{}").get("model"))
             requests.append(head.split(b"\r\n")[0])
             status = statuses[min(len(requests), len(statuses)) - 1]
             if status is None:
@@ -57,7 +59,7 @@ async def endpoint(status=None, real_sleep=False):
                     writer.write(b" ")
                     await writer.drain()
                     await asyncio.sleep(0.05)
-            body = json.dumps(COMPLETION if status == 200 else {"error": {"message": "synthetic failure"}}).encode()
+            body = json.dumps(COMPLETION if status == 200 else {"error": {"message": message}}).encode()
             writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                          "Connection: close\r\n\r\n".encode() + body)
             await writer.drain()
@@ -118,6 +120,33 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
                 await engine.close()
         self.assertEqual(len(requests), 4)
 
+    async def test_query_retry_log_keeps_provider_text_out(self):
+        from openai import InternalServerError
+        from app.query import QueryEngine
+
+        async with endpoint(503) as requests:
+            engine = QueryEngine()
+            try:
+                with self.assertLogs("app.retry", "WARNING") as logged, self.assertRaises(InternalServerError):
+                    await engine._llm_generate("Synthetic question")
+            finally:
+                await engine.close()
+        self.assertEqual(len(logged.records), 3)
+        self.assertNotIn("synthetic failure", "\n".join(logged.output))
+
+    async def test_a_permanent_error_is_not_retried_even_if_its_text_mentions_a_timeout(self):
+        from openai import BadRequestError
+        from app.query import QueryEngine
+
+        async with endpoint(400, message="Unsupported timeout parameter") as requests:
+            engine = QueryEngine()
+            try:
+                with self.assertRaises(BadRequestError):
+                    await engine._llm_generate("Synthetic question")
+            finally:
+                await engine.close()
+        self.assertEqual(len(requests), 1)
+
     async def test_query_backoff_and_retries_share_the_one_deadline(self):
         from app.query import QueryEngine
 
@@ -138,12 +167,14 @@ class ModelCallLimitTests(unittest.IsolatedAsyncioTestCase):
         from app.query import QueryEngine
 
         async with endpoint([429, 429, 429, 429, 200]) as requests:
-            engine = QueryEngine()
-            try:
-                self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
-            finally:
-                await engine.close()
-        self.assertEqual(len(requests), 5)
+            with patch.object(settings, "gemini_model", "synthetic-primary"), \
+                 patch.object(settings, "fallback_model", "synthetic-fallback"):
+                engine = QueryEngine()
+                try:
+                    self.assertEqual(await engine._llm_generate("Synthetic question"), "synthetic answer")
+                finally:
+                    await engine.close()
+        self.assertEqual(requests.models, ["synthetic-primary"] * 4 + ["synthetic-fallback"])
 
     async def test_query_json_helper_retries_a_503_then_succeeds(self):
         from app.query import QueryEngine

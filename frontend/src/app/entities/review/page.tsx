@@ -207,6 +207,7 @@ export default function EntityReviewPage() {
           await waitForTask(stewardTaskId, undefined, Infinity, leftPage.current?.signal);
           setNotice(null);
         } catch (err) {
+          if (leftPage.current?.signal.aborted) return;
           setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });
         }
       }

@@ -402,7 +402,11 @@ class EmbeddingsStore:
                 if any(len(row.embedding) != EMBEDDING_DIMENSIONS for row in rows):
                     raise ValueError(f"Embedding reply has a vector that is not {EMBEDDING_DIMENSIONS} values long")
                 return [row.embedding for row in rows]
-            vectors.extend(await retry_with_backoff(_call, operation='generate_embeddings'))
+            try:
+                vectors.extend(await retry_with_backoff(_call, operation='generate_embeddings'))
+            except Exception as e:
+                logger.error(f"Embedding generation failed: {e}")
+                raise RuntimeError("Embedding generation failed") from e  # no provider text in task results
         return vectors
 
     async def generate_rich_embedding(self, name: str, entity_type: str = "",

@@ -89,7 +89,6 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.purge = AsyncMock()
         self.extracted = {"parties": [], "all_entities": [], "confidence": .9,
                           "extraction_coverage": {"status": "complete"}}
-        self.entity_text = None
 
     def run_document(self, provider, content, *, entities=()):
         async def resolve(doc_id, node, doc_type, extracted, *, bindings):
@@ -187,7 +186,7 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
                 self.set_hash.reset_mock()
                 self.purge.reset_mock()
                 result = await self.run_document(ProviderFixture(corrupt), long_document())
-                self.assertEqual(result["status"], "error", result)
+                self.assertEqual(result, {"doc_id": 7, "status": "error", "error": "Embedding generation failed"})
                 self.assertEqual(self.pool.writes, [])
                 self.purge.assert_not_awaited()  # the previous index stays usable
                 self.set_hash.assert_not_awaited()

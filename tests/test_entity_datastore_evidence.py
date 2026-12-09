@@ -45,6 +45,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.graph.driver = AsyncGraphDatabase.driver(local_url("NEO4J_TEST_BOLT"), auth=None)
         self.resolver = module.EntityResolver()
         self.patches = [patch.object(self.store, "generate_embedding", AsyncMock(return_value=[.01] + [0.] * 3071)),
+                        patch.object(self.store, "generate_embeddings",
+                                     AsyncMock(side_effect=lambda texts: [[.01] + [0.] * 3071 for _ in texts])),
                         patch.object(module, "graph_store", self.graph),
                         patch.object(module, "embeddings_store", self.store)]
         for item in self.patches:

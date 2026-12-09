@@ -7,7 +7,7 @@ import time
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from openai import APITimeoutError
 

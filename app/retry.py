@@ -76,7 +76,7 @@ async def retry_with_backoff(
     redact: bool = False,
 ):
     """Retry an async callable with exponential backoff + jitter.
-
+    
     Only retries transient errors; non-transient errors are raised immediately.
     `redact` keeps the error text out of the log: only the exception type and HTTP status.
     """

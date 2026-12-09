@@ -174,7 +174,7 @@ export default function GalleryPage() {
           <ClaimTable id="gallery-claim-table" defaultOpen claims={claims}
             omitted={[{ id: "u3", claim: "The deductible is $500.", omission_reason: "source_rejection" }]}
             sourceDates={{ "1": "2026-01-28" }} active={claim} onSelect={setClaim} />
-          <SourceList id="gallery-sources" claims={claims} sourceDates={{ "1": "2026-01-28" }} active={claim} paperlessBaseUrl="" onOpen={() => {}}
+          <SourceList id="gallery-sources" claims={claims} sourceDates={{ "1": "2026-01-28" }} active={claim} paperlessBaseUrl="https://paperless.example" onOpen={() => {}}
             sources={[{ document_id: 1, title: "Renewal declarations 2026–2027", doc_type: "insurance" }, { document_id: 2, title: "Homeowners policy booklet", doc_type: "insurance" }]} />
         </Section>
 

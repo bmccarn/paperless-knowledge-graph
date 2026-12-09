@@ -404,6 +404,4 @@ export function usePaperlessUrl(): string {
   return url;
 }
 
-export function getPaperlessDocUrl(docId: number, paperlessUrl: string): string {
-  return `${paperlessUrl.replace(/\/$/, "")}/documents/${docId}/`;
-}
+export { getPaperlessDocUrl } from "./paperless-url";

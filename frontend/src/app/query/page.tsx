@@ -652,6 +652,8 @@ function QueryContent() {
     } catch (e) {
       if (!isCurrent()) return;
       if (e instanceof ApiError) reported = e.detail;
+      // Show a reported reason now; reading the saved attempt below adds Retry's settings and can take a while.
+      if (reported) setMessages(withOutcome({ role: "assistant", content: "", failed: true, failure: reported, attempt: retry, timestamp: Date.now(), queryTime: Date.now() - startTime }));
       // The server decides what happened: read the attempt instead of guessing from the broken stream.
       let attemptId: string | undefined = submissionId || undefined;
       if (e instanceof AttemptConflict) {

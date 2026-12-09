@@ -352,6 +352,25 @@ test("a stream error shows its reason once, and a second reader sees only the sa
   assert.equal(await second.page.getByText("model route unavailable").count(), 0, "A second reader sees only the saved failure");
 });
 
+test("a reported failure shows its reason while the attempt status cannot be read", async t => {
+  const { context } = await counted(t);
+  await context.request.post(`${base}/api/_fixture/reset`);
+  const { page, composer, ready, status } = await askPage(context);
+  await page.goto(`${base}/query`);
+  await ready();
+  await page.route("**/api/conversations/*/status*", route => route.fulfill({ status: 502, json: { detail: "Backend request failed" } }));
+  await composer.fill("Status down hold");
+  await composer.press("Enter");
+  await status.getByText(STEP).waitFor();
+  await control(context, { finish: "fail", message: "model route unavailable" });
+  const failedTurn = page.getByRole("article", { name: "Answer" });
+  await failedTurn.getByText("model route unavailable", { exact: true }).waitFor();
+  await page.unroute("**/api/conversations/*/status*");
+  await failedTurn.getByRole("button", { name: "Retry" }).waitFor();
+  await ready();
+  assert.equal(await page.getByText("model route unavailable").count(), 1, "The reason shows once");
+});
+
 test("a proxy 502 after the server saved a failure shows the saved failure, not the proxy's detail", async t => {
   const { context } = await counted(t);
   await context.request.post(`${base}/api/_fixture/reset`);

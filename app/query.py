@@ -850,10 +850,10 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         """Progress may stream; factual prose is delivered only at the acceptance boundary."""
         yield {"type": "status", "message": "Retrieving source evidence and auditing the complete answer…"}
         task = asyncio.create_task(self.query(question, conversation_history, model_override, mode))
-        await asyncio.sleep(0)  # the question starts its own clock first, so this one ends after it
-        loop = asyncio.get_running_loop()
-        expires = loop.time() + settings.model_call_timeout_seconds
         try:
+            await asyncio.sleep(0)  # the question starts its own clock first, so this one ends after it
+            loop = asyncio.get_running_loop()
+            expires = loop.time() + settings.model_call_timeout_seconds
             while not task.done():
                 remaining = expires - loop.time()
                 if remaining <= 0:
@@ -872,6 +872,8 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                     task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):  # the consumer has the failure already
                     await task
+            elif not task.cancelled():
+                task.exception()  # retrieved: the consumer has the failure already
 
     # ── Retrieval (TUNED: wider net) ────────────────────────────────
 

@@ -4,6 +4,8 @@ Each test drives the real endpoints and the real QueryEngine.query against a loc
 The conversation store is replaced by recording stand-ins, so no datastore is needed."""
 import asyncio
 import contextlib
+import gc
+import json
 import time
 import unittest
 import uuid
@@ -369,7 +371,12 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 asyncio.get_running_loop().call_later(0.2, cleanup_gate.set)
             # Leaving the lifespan now cancels the worker, which is still joining the held cleanup.
         self.assertEqual(events, ["stream drained", ("close", True)])
-        self.assertEqual(sum('"type": "error"' in chunk for chunk in seen), 1)
+        async for chunk in response.body_iterator:  # the rest of the stream, up to its end
+            seen.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
+        types = [json.loads(chunk[len("data: "):])["type"] for chunk in seen if chunk.startswith("data: ")]
+        self.assertEqual(types[-1], "error")
+        self.assertEqual(types.count("error"), 1)  # no second error, and no later complete event
+        self.assertNotIn("complete", types)
         self.assert_failed_attempt()  # exactly one failure saved
         self.assertTrue(paperless._client is None)
 
@@ -467,6 +474,52 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
             save_gate.set()
             await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 3)
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])
+
+    async def test_a_stream_closed_before_its_question_has_started_ends_the_question(self):
+        state = {"running": False}
+
+        async def question(*args, **kwargs):
+            state["running"] = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                state["running"] = False
+
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "query", question))
+        events = engine.query_stream("Synthetic question")
+        await events.__anext__()  # the first status
+        step = asyncio.create_task(events.__anext__())
+        await asyncio.sleep(0)  # the stream has started the question and waits one loop turn
+        step.cancel()  # shutdown cancels it there
+        with contextlib.suppress(asyncio.CancelledError):
+            await step
+        await asyncio.sleep(0.05)
+        self.assertFalse(state["running"])  # the question did not outlive its stream
+
+    async def test_a_question_that_fails_after_the_expired_event_leaves_no_unretrieved_error(self):
+        async def question(*args, **kwargs):
+            await asyncio.sleep(BUDGET + 0.2)
+            raise RuntimeError("Synthetic failure after the budget")
+
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "query", question))
+        reported = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context.get("message")))
+        try:
+            events = engine.query_stream("Synthetic question")
+            self.assertEqual((await events.__anext__())["type"], "status")
+            self.assertEqual((await events.__anext__())["type"], "expired")
+            await asyncio.sleep(0.5)  # the question has failed by now, before the consumer closes the stream
+            await events.aclose()
+            del events
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+        self.assertEqual(reported, [])
 
     async def test_an_accepted_answer_returns_without_yielding_after_its_last_check(self):
         marks = []

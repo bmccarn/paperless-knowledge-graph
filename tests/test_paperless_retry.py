@@ -1,0 +1,117 @@
+"""Paperless reads share one HTTP client and retry transient failures a bounded number of times."""
+import asyncio
+import time
+import unittest
+
+import httpx
+
+from tests.runtime import configure_test_environment
+configure_test_environment()
+from app.paperless import PaperlessClient
+
+
+def paperless(handle):
+    client = PaperlessClient()
+    client.RETRY_BACKOFF_SECONDS = 0
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return client
+
+
+class PaperlessRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_transient_503_on_page_three_is_retried_and_every_page_is_returned_once(self):
+        calls = []
+
+        def handle(request):
+            page = int(request.url.params['page'])
+            calls.append(page)
+            if page == 3 and calls.count(3) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={
+                'results': [{'id': page}], 'next': 'more' if page < 4 else None})
+
+        client = paperless(handle)
+        docs = await client.get_all_documents()
+        self.assertEqual([doc['id'] for doc in docs], [1, 2, 3, 4])
+        self.assertEqual(calls, [1, 2, 3, 3, 4])
+
+    async def test_a_transport_error_is_retried(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            if len(calls) == 1:
+                raise httpx.ConnectError('down', request=request)
+            return httpx.Response(200, json={'id': 7})
+
+        self.assertEqual(await paperless(handle).get_document(7), {'id': 7})
+        self.assertEqual(len(calls), 2)
+
+    async def test_a_permanent_404_is_not_retried(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(404)
+
+        with self.assertRaises(httpx.HTTPStatusError) as caught:
+            await paperless(handle).get_document(7)
+        self.assertEqual(caught.exception.response.status_code, 404)
+        self.assertEqual(len(calls), 1)
+
+    async def test_a_repeated_transient_failure_stops_at_the_attempt_limit(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        with self.assertRaises(httpx.HTTPStatusError) as caught:
+            await paperless(handle).get_document(7)
+        self.assertEqual(caught.exception.response.status_code, 503)
+        self.assertEqual(len(calls), PaperlessClient.RETRY_ATTEMPTS)
+
+    async def test_cancelling_a_read_during_the_backoff_stops_it(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(503)
+
+        client = paperless(handle)
+        client.RETRY_BACKOFF_SECONDS = 60
+        read = asyncio.create_task(client.get_document(7))
+        async with asyncio.timeout(2):
+            while not calls:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        read.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await read
+        self.assertEqual(len(calls), 1)
+
+    async def test_reads_reuse_one_client_and_aclose_closes_it(self):
+        client = PaperlessClient()
+        client.base_url = 'http://paperless.test'
+        self.assertIsNone(client._client)
+        await client.aclose()  # closing a client that never opened is harmless
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
+        shared = client._client
+        await client.get_document(1)
+        await client.get_document(2)
+        self.assertIs(client._client, shared)
+        await client.aclose()
+        self.assertTrue(shared.is_closed)
+        self.assertIsNone(client._client)
+
+    async def test_the_visibility_deadline_still_ends_a_lookup_that_keeps_failing(self):
+        client = paperless(lambda request: httpx.Response(503))
+        client.RETRY_BACKOFF_SECONDS = 60
+        client.VISIBILITY_SECONDS = 0.05
+        started = time.monotonic()
+        found = await asyncio.wait_for(client.visible_document_ids([1, 2]), 2)
+        self.assertEqual(found, set())
+        self.assertLess(time.monotonic() - started, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -20,16 +20,40 @@ class PaperlessClient:
         self.headers = {"Authorization": f"Token {settings.paperless_token}"}
         self._skip_tag_ids: set[int] | None = None
         self._skip_tag_ids_at = 0.0
+        self._client: httpx.AsyncClient | None = None
+
+    # A read makes at most this many requests. The wait before request n+1 is RETRY_BACKOFF_SECONDS * 2**(n-1).
+    RETRY_ATTEMPTS = 3
+    RETRY_BACKOFF_SECONDS = 0.5
+    # Overload and gateway statuses that a later request can clear. Other statuses, such as 404, are permanent.
+    RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client; the next read opens a new one."""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(
-                f"{self.base_url}{path}",
-                headers=self.headers,
-                params=params,
-            )
-            resp.raise_for_status()
-            return resp.json()
+        """GET one Paperless page, retrying a transport error or a transient status within RETRY_ATTEMPTS."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=30.0)
+        for attempt in range(1, self.RETRY_ATTEMPTS + 1):
+            try:
+                resp = await self._client.get(
+                    f"{self.base_url}{path}",
+                    headers=self.headers,
+                    params=params,
+                )
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                transient = isinstance(exc, httpx.TransportError) or exc.response.status_code in self.RETRY_STATUSES
+                if not transient or attempt == self.RETRY_ATTEMPTS:
+                    raise
+                logger.warning("Paperless GET %s failed (%s); retry %d of %d", path, exc.__class__.__name__,
+                               attempt, self.RETRY_ATTEMPTS - 1)
+                await asyncio.sleep(self.RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
 
     @staticmethod
     def _configured_skip_tag_names() -> set[str]:

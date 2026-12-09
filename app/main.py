@@ -527,6 +527,7 @@ async def lifespan(app: FastAPI):
         await query_engine.close()
         await extractor.close()
         await classifier.close()
+        await paperless_client.aclose()
         await strands_orchestrator.close()
         await graph_store.close()
         await embeddings_store.close()

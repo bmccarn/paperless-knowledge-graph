@@ -14,22 +14,71 @@ logger = logging.getLogger(__name__)
 SKIP_TAG_CACHE_TTL_SECONDS = 60
 
 
+class ListingCancelled(Exception):
+    """The caller's cancel event ended a listing read between a failed attempt and its retry."""
+
+
 class PaperlessClient:
     def __init__(self):
         self.base_url = settings.paperless_url.rstrip("/")
         self.headers = {"Authorization": f"Token {settings.paperless_token}"}
         self._skip_tag_ids: set[int] | None = None
         self._skip_tag_ids_at = 0.0
+        self._client: httpx.AsyncClient | None = None
 
-    async def _get(self, path: str, params: dict | None = None) -> dict:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(
-                f"{self.base_url}{path}",
-                headers=self.headers,
-                params=params,
-            )
-            resp.raise_for_status()
-            return resp.json()
+    # A read makes at most this many requests. The wait before request n+1 is RETRY_BACKOFF_SECONDS * 2**(n-1).
+    RETRY_ATTEMPTS = 3
+    RETRY_BACKOFF_SECONDS = 0.5
+    # Overload and gateway statuses that a later request can clear. Other statuses, such as 404, are permanent.
+    RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client; the next read opens a new one."""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+    async def _get(self, path: str, params: dict | None = None, cancel_event: asyncio.Event | None = None) -> dict:
+        """GET one Paperless page, retrying a connection error or a transient status within RETRY_ATTEMPTS.
+
+        A set `cancel_event` raises ListingCancelled before a request starts, in place of a retry and in place of a
+        failure. It does not interrupt a request in flight.
+        """
+        # One client for every attempt: a retry after aclose() fails on the closed client and never opens a replacement.
+        client = self._client
+        if client is None:
+            client = self._client = httpx.AsyncClient(timeout=30.0)
+        for attempt in range(1, self.RETRY_ATTEMPTS + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ListingCancelled
+            try:
+                resp = await client.get(
+                    f"{self.base_url}{path}",
+                    headers=self.headers,
+                    params=params,
+                )
+                # Checked before the reply is parsed, so a cancelled sync never fails on that reply's content.
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ListingCancelled
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ListingCancelled from exc
+                # Only a dropped connection or an overload reply is transient. A timeout is not: the read already waited
+                # its full timeout. Other transport errors, such as an unsupported URL scheme, are permanent.
+                transient = (exc.response.status_code in self.RETRY_STATUSES if isinstance(exc, httpx.HTTPStatusError)
+                             else isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)))
+                if not transient or attempt == self.RETRY_ATTEMPTS:
+                    raise
+                logger.warning("Paperless GET %s failed (%s); retry %d of %d", path, exc.__class__.__name__,
+                               attempt, self.RETRY_ATTEMPTS - 1)
+                try:
+                    await asyncio.wait_for((cancel_event or asyncio.Event()).wait(),
+                                           self.RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+                except asyncio.TimeoutError:
+                    continue
+                raise ListingCancelled from exc
 
     @staticmethod
     def _configured_skip_tag_names() -> set[str]:
@@ -40,13 +89,14 @@ class PaperlessClient:
         }
 
     async def get_documents(
-        self, modified_after: datetime | None = None, page: int = 1, page_size: int = 50
+        self, modified_after: datetime | None = None, page: int = 1, page_size: int = 50,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict:
         """Fetch documents from Paperless-ngx, ordered by most recently modified."""
         params = {"ordering": "-modified", "page": page, "page_size": page_size}
         if modified_after:
             params["modified__gt"] = modified_after.isoformat()
-        return await self._get("/api/documents/", params=params)
+        return await self._get("/api/documents/", params=params, cancel_event=cancel_event)
 
     async def get_document_summary(self) -> dict:
         """Return Paperless document count and most recent document metadata."""
@@ -109,16 +159,16 @@ class PaperlessClient:
             skip_tag_ids = await self.get_skip_tag_ids()
         return self.has_any_tag(doc, skip_tag_ids)
 
-    async def get_tags(self, page: int = 1, page_size: int = 100) -> dict:
+    async def get_tags(self, page: int = 1, page_size: int = 100, cancel_event: asyncio.Event | None = None) -> dict:
         """Fetch Paperless tags."""
-        return await self._get("/api/tags/", params={"page": page, "page_size": page_size})
+        return await self._get("/api/tags/", params={"page": page, "page_size": page_size}, cancel_event=cancel_event)
 
-    async def get_all_tags(self, page_size: int = 100) -> list[dict]:
+    async def get_all_tags(self, page_size: int = 100, cancel_event: asyncio.Event | None = None) -> list[dict]:
         """Fetch all Paperless tags, paginating automatically."""
         all_tags = []
         page = 1
         while True:
-            data = await self.get_tags(page=page, page_size=page_size)
+            data = await self.get_tags(page=page, page_size=page_size, cancel_event=cancel_event)
             results = data.get("results", [])
             all_tags.extend(results)
             if not data.get("next"):
@@ -126,7 +176,7 @@ class PaperlessClient:
             page += 1
         return all_tags
 
-    async def get_skip_tag_ids(self, *, refresh: bool = False) -> set[int]:
+    async def get_skip_tag_ids(self, *, refresh: bool = False, cancel_event: asyncio.Event | None = None) -> set[int]:
         """Resolve skip tags, caching successful lookups for at most 60 seconds."""
         now = time.monotonic()
         if not refresh and self._skip_tag_ids is not None and now - self._skip_tag_ids_at < SKIP_TAG_CACHE_TTL_SECONDS:
@@ -138,7 +188,7 @@ class PaperlessClient:
             self._skip_tag_ids_at = now
             return set()
 
-        tags = await self.get_all_tags()
+        tags = await self.get_all_tags(cancel_event=cancel_event)
         resolved = set()
         for tag in tags:
             tag_name = str(tag.get("name") or "").strip().lower()
@@ -187,7 +237,8 @@ class PaperlessClient:
         return indexable, held
 
     async def get_all_documents(
-        self, modified_after: datetime | None = None, page_size: int = 50
+        self, modified_after: datetime | None = None, page_size: int = 50,
+        cancel_event: asyncio.Event | None = None,
     ) -> list[dict]:
         """Fetch all documents, paginating automatically."""
         all_docs = []
@@ -197,6 +248,7 @@ class PaperlessClient:
                 modified_after=modified_after,
                 page=page,
                 page_size=page_size,
+                cancel_event=cancel_event,
             )
             results = data.get("results", [])
             all_docs.extend(results)

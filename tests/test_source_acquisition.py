@@ -64,7 +64,7 @@ class AcquisitionTests(unittest.IsolatedAsyncioTestCase):
         client = PaperlessClient()
         client.get_document = AsyncMock(side_effect=lambda i: copy.deepcopy(originals[i]))
         tags = []
-        client.get_all_tags = AsyncMock(side_effect=lambda: list(tags))
+        client.get_all_tags = AsyncMock(side_effect=lambda **_: list(tags))
         collector = SourceAcquisition(Index(originals), client, lambda: asyncio.sleep(0, result='g1'))
         discovery = [{'id': 'planned:0', 'query': 'station pressure', 'status': 'complete',
                       'sampling': 'sampled', 'document_ids': []}]

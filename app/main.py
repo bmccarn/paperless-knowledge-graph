@@ -570,6 +570,10 @@ async def lifespan(app: FastAPI):
         background_tasks = [task for task in (_auto_sync_task, _entity_steward_task) if task]
         if background_tasks:
             await asyncio.gather(*background_tasks, return_exceptions=True)
+        # A freshness scan outlives its callers and reads Paperless, so it stops before the client closes.
+        if _freshness_scan:
+            _freshness_scan.cancel()
+            await asyncio.gather(_freshness_scan, return_exceptions=True)
         # Schedulers are stopped first, so no new graph workers can be admitted.
         workers = list(_background_workers)
         for worker in workers:
@@ -579,6 +583,7 @@ async def lifespan(app: FastAPI):
         await query_engine.close()
         await extractor.close()
         await classifier.close()
+        await paperless_client.aclose()
         await strands_orchestrator.close()
         await graph_store.close()
         await embeddings_store.close()
@@ -1228,6 +1233,7 @@ async def query_stream(req: QueryRequest):
 
     async def _run_query():
         """Background task: runs query to completion, saves result regardless of client."""
+        events = query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
         try:
             paperless_base = settings.effective_paperless_external_url
             final_sources = None
@@ -1236,7 +1242,7 @@ async def query_stream(req: QueryRequest):
             final_follow_ups = None
             final_metadata = None
 
-            async for event in query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode):
+            async for event in events:
                 if event.get("type") == "status" and attempt_id:
                     try:
                         await conversations.set_attempt_step(attempt_id, event.get("message", ""))
@@ -1274,7 +1280,11 @@ async def query_stream(req: QueryRequest):
             await _fail_attempt(attempt_id)
             await queue.put({"type": "error", "message": QUERY_FAILED})
         finally:
-            await queue.put(None)  # sentinel
+            # A cancelled worker finishes the stream's cleanup, and its Paperless read, before shutdown closes the client.
+            try:
+                await events.aclose()
+            finally:
+                await queue.put(None)  # sentinel
 
     # Start query as background task — runs to completion even if client disconnects
     _start_background_worker(_run_query(), eager=attempt_id is not None)

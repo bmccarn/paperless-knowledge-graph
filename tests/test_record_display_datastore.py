@@ -11,8 +11,10 @@ from tests.runtime import configure_test_environment
 configure_test_environment()
 from tests.test_storage_integrity import local_url
 from app import entity_resolver as resolver_module, pipeline
-from app.embeddings import EmbeddingsStore, INIT_SQL
+from app.embeddings import EmbeddingsStore, INIT_SQL, entity_embedding_text
+from app.entity_bindings import DocumentBindings, ResolvedEntity
 from app.graph import GraphStore
+from tests.test_embedding_batching import ProviderFixture, vector_for
 from scripts.backfill_entity_embeddings import backfill_entity_embeddings
 from scripts.backfill_record_display_names import backfill_record_display_names
 
@@ -187,6 +189,37 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.graph.reset_unmerged_fields(await self.store.get_merge_journal(self.prefix + "m3")))
         props = (await self.graph.get_node(survivor))["properties"]
         self.assertEqual((props["display_name"], props["note"]), ("5 Dock Rd, Calder Bay 01234", "edited later"))
+
+    async def test_ingestion_writes_entity_and_record_vectors_from_one_batched_request(self):
+        """Real pgvector rows, a provider that answers in reverse order: each vector lands on its own node."""
+        provider = ProviderFixture()
+        bindings = DocumentBindings(DOC, {}, "", None)
+        entity = self.prefix + "org"
+        bindings.resolved["a"] = ResolvedEntity(entity, "Organization", "Synthetic Org", "A supplier")
+        bindings.resolved["b"] = bindings.resolved["a"]  # one node bound under two names: one row
+        token = pipeline._document_bindings.set(bindings)
+        try:
+            policy = await self.attach("InsurancePolicy", POLICY)
+            twin = await self.attach("InsurancePolicy", POLICY)  # same display name, its own node
+            lab = await self.attach("MedicalResult", LAB)
+        finally:
+            pipeline._document_bindings.reset(token)
+        with patch.object(self.store.openai, "embeddings", provider):
+            await pipeline._store_entity_embeddings(DOC, bindings)
+        self.assertEqual([len(r) for r in provider.requests], [4])
+        async with self.store.pool.acquire() as conn:
+            rows = {r["entity_uuid"]: r for r in await conn.fetch(
+                "SELECT entity_uuid, entity_name, entity_type, content, embedding::text AS vector FROM entity_embeddings "
+                "WHERE starts_with(entity_uuid, $1)", self.prefix)}
+        self.assertEqual(set(rows), {entity, policy, twin, lab})
+        self.assertEqual({u: rows[u]["entity_name"] for u in (policy, twin, lab)},
+                         {policy: "Policy KT-9030 · Auto", twin: "Policy KT-9030 · Auto", lab: "LDL cholesterol 131 mg/dL"})
+        for uuid in (entity, policy, lab):
+            row = rows[uuid]
+            expected = vector_for(entity_embedding_text(row["entity_name"], row["entity_type"], row["content"]))
+            stored = [float(x) for x in row["vector"].strip("[]").split(",")]
+            self.assertAlmostEqual(stored[0], expected[0], places=5)
+            self.assertAlmostEqual(stored[1], expected[1], places=3)
 
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)

@@ -1,0 +1,204 @@
+"""An Ask question ends at its budget through both entry points, whatever its progress and cache writes do.
+
+Each test drives the real endpoints and the real QueryEngine.query against a local model endpoint.
+The conversation store is replaced by recording stand-ins, so no datastore is needed."""
+import asyncio
+import contextlib
+import time
+import unittest
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from tests.runtime import configure_test_environment
+
+configure_test_environment()
+
+from app import conversations, main, query as query_module
+from app.config import settings
+from tests.test_model_call_limits import endpoint, generate
+
+BUDGET = 0.4
+FIRST_STEP = "Retrieving source evidence and auditing the complete answer…"
+
+
+class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.steps = []
+        self.step_release = asyncio.Event()
+        self.step_delay = 0
+
+        async def set_step(attempt_id, step):
+            self.steps.append(step)
+            await asyncio.sleep(self.step_delay)
+            await self.step_release.wait()
+
+        self.fail_attempt = AsyncMock()
+        for name, value in dict(
+                conversation_exists=AsyncMock(return_value=True), start_attempt=AsyncMock(return_value={"history": []}),
+                get_conversation_history=AsyncMock(return_value=[]), set_attempt_step=set_step,
+                fail_attempt=self.fail_attempt, complete_attempt=AsyncMock(), add_message=AsyncMock()).items():
+            self.stack.enter_context(patch.object(conversations, name, value))
+        self.stack.enter_context(patch.object(settings, "model_call_timeout_seconds", BUDGET))
+
+    async def entry(self, path, engine):
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        conv_id = str(uuid.uuid4())
+        body = {"question": "Synthetic question", "conversation_id": conv_id, "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://synthetic.local",
+                                     timeout=10) as client:
+            started = time.monotonic()
+            response = await asyncio.wait_for(client.post(path, json=body), 8)  # a regression fails here, not by hanging
+            elapsed = time.monotonic() - started
+        for worker in list(main._background_workers):
+            await asyncio.wait_for(worker, 5)
+        return response, elapsed
+
+    def engine_with_model_stages(self, *stages):
+        engine = query_module.QueryEngine()
+
+        async def stages_in_turn(question, conversation_history, mode):
+            for stage in stages:
+                await stage(engine)
+            return {"answer": "synthetic answer", "sources": []}
+
+        self.stack.enter_context(patch.object(engine, "_query", stages_in_turn))
+        return engine
+
+    def engine_with_cache(self, *, valid, cache_set):
+        """The real _query tail: a fresh candidate is written to the cache, checked, and evicted if rejected."""
+        engine = query_module.QueryEngine()
+
+        @contextlib.asynccontextmanager
+        async def no_scope():
+            yield
+
+        for target, value in {
+                "cache_get": AsyncMock(return_value=None), "cache_set": cache_set, "source_dates": AsyncMock(return_value={}),
+                "query_embedding_scope": no_scope}.items():
+            self.stack.enter_context(patch.object(query_module, target, value))
+        self.stack.enter_context(patch.object(engine, "_cacheable_answer", lambda answer, *args, **kwargs: answer is not None))
+        self.stack.enter_context(patch.object(engine, "_fresh_query", AsyncMock(
+            return_value={"answer": "synthetic answer", "sources": []})))
+        self.stack.enter_context(patch.object(engine, "_check_delivery_snapshot", AsyncMock(return_value=valid)))
+        return engine
+
+    async def finish_background_cache_work(self):
+        await asyncio.wait_for(asyncio.gather(*query_module._cache_work), 5)
+
+    def assert_failed_attempt(self):
+        self.fail_attempt.assert_awaited_once()
+        self.assertEqual(self.fail_attempt.await_args.args[1], main.QUERY_FAILED)
+
+    async def test_query_endpoint_ends_a_silent_provider_at_the_budget_and_fails_the_attempt(self):
+        async with endpoint() as requests:
+            response, elapsed = await self.entry("/query", self.engine_with_model_stages(generate))
+        self.assertEqual(response.status_code, 500)
+        self.assertLess(elapsed, 1.5)
+        self.assert_failed_attempt()
+
+    async def test_stream_endpoint_ends_a_silent_provider_at_the_budget_even_when_the_progress_write_never_returns(self):
+        async with endpoint() as requests:
+            response, elapsed = await self.entry("/query/stream", self.engine_with_model_stages(generate))
+        self.assertIn('"type": "error"', response.text)
+        self.assertNotIn('"type": "complete"', response.text)
+        self.assertLess(elapsed, 1.5)  # the first progress write is still pending; the failure report did not wait for it
+        self.assertEqual(self.steps[:1], [FIRST_STEP])
+        self.assert_failed_attempt()
+
+    async def test_a_slow_progress_write_does_not_turn_an_expired_question_into_success(self):
+        self.step_delay = 2
+        async with endpoint(200, reply_delay=BUDGET + 0.3) as requests:  # the model answers after the budget
+            response, elapsed = await self.entry("/query/stream", self.engine_with_model_stages(generate))
+        self.assertIn('"type": "error"', response.text)
+        self.assertNotIn("synthetic answer", response.text)
+        self.assertLess(elapsed, 1.5)
+        self.assert_failed_attempt()
+
+    async def test_a_slow_progress_write_does_not_delay_a_question_that_finishes_in_time(self):
+        self.step_delay = 2
+        async with endpoint(200) as requests:
+            engine = self.engine_with_model_stages(generate)
+            with patch.object(engine, "_query", AsyncMock(return_value={
+                    "answer": "synthetic answer", "sources": [], "finalization": {"state": "complete"}})):
+                response, elapsed = await self.entry("/query/stream", engine)
+        self.assertIn('"type": "complete"', response.text)
+        self.assertLess(elapsed, 1.5)
+        self.fail_attempt.assert_not_awaited()
+
+    async def test_a_pending_cache_write_does_not_postpone_the_timeout_and_the_candidate_is_evicted_after_it_lands(self):
+        for path in ("/query", "/query/stream"):
+            with self.subTest(path=path):
+                self.fail_attempt.reset_mock()
+                landed, calls = asyncio.Event(), []
+
+                async def cache_set(cache, key, value, ttl=None):
+                    calls.append("evict" if value is None else "write")
+                    if value is not None:
+                        await landed.wait()
+
+                with contextlib.ExitStack() as local:
+                    engine = self.engine_with_cache(valid=True, cache_set=cache_set)
+                    response, elapsed = await self.entry(path, engine)
+                    self.assertGreaterEqual(response.status_code if path == "/query" else 500, 500)
+                    if path == "/query/stream":
+                        self.assertIn('"type": "error"', response.text)
+                    self.assertLess(elapsed, 1.5)
+                    self.assertEqual(calls, ["write"])  # the write has not landed and the question already failed
+                    self.assert_failed_attempt()
+                    landed.set()
+                    await self.finish_background_cache_work()
+                    self.assertEqual(calls, ["write", "evict"])  # the unvalidated candidate does not stay cached
+
+    async def test_a_pending_cache_eviction_does_not_turn_an_expired_question_into_success(self):
+        for path in ("/query", "/query/stream"):
+            with self.subTest(path=path):
+                self.fail_attempt.reset_mock()
+                evicted, calls = asyncio.Event(), []
+
+                async def cache_set(cache, key, value, ttl=None):
+                    calls.append("evict" if value is None else "write")
+                    if value is None:
+                        await evicted.wait()
+
+                engine = self.engine_with_cache(valid=False, cache_set=cache_set)  # the snapshot check rejects the answer
+                response, elapsed = await self.entry(path, engine)
+                if path == "/query":
+                    self.assertEqual(response.status_code, 500)
+                else:
+                    self.assertIn('"type": "error"', response.text)
+                    self.assertNotIn('"type": "complete"', response.text)
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual(calls, ["write", "evict"])
+                self.assert_failed_attempt()
+                evicted.set()
+                await self.finish_background_cache_work()
+
+    async def test_a_candidate_is_written_and_kept_when_nothing_expires(self):
+        calls = []
+
+        async def cache_set(cache, key, value, ttl=None):
+            calls.append("evict" if value is None else "write")
+
+        engine = self.engine_with_cache(valid=True, cache_set=cache_set)
+        result = await engine.query("Synthetic question")
+        self.assertEqual(result["answer"], "synthetic answer")
+        self.assertEqual(calls, ["write"])
+
+    async def test_a_rejected_candidate_is_evicted_before_the_question_returns(self):
+        calls = []
+
+        async def cache_set(cache, key, value, ttl=None):
+            calls.append("evict" if value is None else "write")
+
+        engine = self.engine_with_cache(valid=False, cache_set=cache_set)
+        await engine.query("Synthetic question")
+        self.assertEqual(calls, ["write", "evict"])
+
+
+if __name__ == "__main__":
+    unittest.main()

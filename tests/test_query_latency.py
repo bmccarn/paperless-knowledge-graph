@@ -217,7 +217,7 @@ class QueryLatencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(recomputed['cached'])
             self.assertEqual(recomputed['finalization']['disposition'], 'supported')
 
-        # 3. Cancelling during a threaded cache write waits for the write before evicting.
+        # 3. Cancelling during a threaded cache write still evicts after the write lands.
         invalidate_on_sync()
         engine = RetrievedEngine()
         in_write = threading.Event()
@@ -246,6 +246,8 @@ class QueryLatencyTests(unittest.IsolatedAsyncioTestCase):
                 release_write.set()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            # The cancelled question returned without waiting; the write still lands first and the eviction follows it.
+            await asyncio.wait_for(asyncio.gather(*query._cache_work), 2)
             after_cancel = await engine.query('Recorded amount?')
         self.assertFalse(after_cancel['cached'])
 

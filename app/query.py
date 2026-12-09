@@ -108,6 +108,21 @@ def _is_rate_limited(e: Exception) -> bool:
     return isinstance(e, RateLimitError) or (isinstance(e, APIStatusError) and e.status_code == 429)
 
 
+_cache_work: set = set()  # keeps detached cache cleanups alive until they finish
+
+
+async def _finish_cache_work(write_task, cache_key, evict):
+    """Let a started candidate write land, then evict the candidate when it was not accepted."""
+    if write_task is not None:
+        with contextlib.suppress(Exception):
+            await write_task
+    if evict:
+        try:
+            await cache_set(query_cache, cache_key, None, ttl=0)
+        except Exception:
+            logger.exception("Could not evict a rejected cached answer")
+
+
 class QueryEngine:
     question_pipeline = False
 
@@ -627,34 +642,25 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         # Cache hits and fresh candidates both require a live check after all I/O.
         valid = None
         write_task = None
+        cancelled = False
         try:
             if wrote_candidate:
                 write_task = asyncio.create_task(cache_set(query_cache, cache_key, result))
                 await asyncio.shield(write_task)
             valid = await self._check_delivery_snapshot(result)
             return result
+        except asyncio.CancelledError:
+            cancelled = True  # The question's deadline or its caller ended it: finish the cache work without it.
+            raise
         finally:
-            if write_task is not None:
-                while not write_task.done():
-                    try:
-                        await asyncio.shield(write_task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if write_task.done() and not write_task.cancelled():
-                    write_task.exception()
-            if (wrote_candidate and valid is not True) or (from_cache and valid is False):
-                evict_task = asyncio.create_task(cache_set(query_cache, cache_key, None, ttl=0))
-                while not evict_task.done():
-                    try:
-                        await asyncio.shield(evict_task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if evict_task.done() and not evict_task.cancelled():
-                    evict_task.exception()
+            evict = (wrote_candidate and valid is not True) or (from_cache and valid is False)
+            cache_work = asyncio.create_task(_finish_cache_work(write_task, cache_key, evict))
+            _cache_work.add(cache_work)
+            cache_work.add_done_callback(_cache_work.discard)
+            if not cancelled:
+                # The write lands first and the eviction follows it, so a rejected candidate never stays cached.
+                # A cancel while waiting here ends the question at once; the task above still finishes.
+                await asyncio.shield(cache_work)
 
     async def _fresh_query(self, question, conversation_history, mode, evaluated_at, cache_key):
         is_broad = mode != "quick" and self._is_broad_query(question)

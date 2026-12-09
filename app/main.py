@@ -1224,6 +1224,16 @@ async def query_stream(req: QueryRequest):
 
     queue: asyncio.Queue = asyncio.Queue()
 
+    steps: list = []
+
+    async def write_step(previous, message):
+        if previous is not None:
+            await asyncio.wait({previous})
+        try:
+            await conversations.set_attempt_step(attempt_id, message)
+        except Exception:
+            logger.exception("Could not record the Ask attempt step")
+
     async def _run_query():
         """Background task: runs query to completion, saves result regardless of client."""
         try:
@@ -1236,10 +1246,10 @@ async def query_stream(req: QueryRequest):
 
             async for event in query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode):
                 if event.get("type") == "status" and attempt_id:
-                    try:
-                        await conversations.set_attempt_step(attempt_id, event.get("message", ""))
-                    except Exception:  # Progress is best-effort; it must not discard the answer.
-                        logger.exception("Could not record the Ask attempt step")
+                    # Progress is best-effort and never holds the question: a slow write must not delay the
+                    # answer, the deadline or the failure report. Each write waits for the one before it.
+                    steps.append(asyncio.Task(write_step(steps[-1] if steps else None, event.get("message", "")),
+                                              loop=asyncio.get_running_loop(), eager_start=True))
                 if event.get("type") == "complete" and event.get("sources"):
                     for source in event["sources"]:
                         if source.get("document_id"):
@@ -1272,6 +1282,8 @@ async def query_stream(req: QueryRequest):
             await _fail_attempt(attempt_id)
             await queue.put({"type": "error", "message": QUERY_FAILED})
         finally:
+            for step in steps:
+                step.cancel()  # a progress write still pending when the question ends is dropped
             await queue.put(None)  # sentinel
 
     # Start query as background task — runs to completion even if client disconnects

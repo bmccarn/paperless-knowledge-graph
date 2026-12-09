@@ -72,11 +72,14 @@ class GatedEngine:
         yield {"type": "status", "message": LATER_STEP}
         yield {"type": "answer_chunk", "content": "UNVERIFIED DRAFT 999 USD"}
         task = asyncio.create_task(self._run())
-        while not task.done():
-            await asyncio.wait({task}, timeout=0.01)
-            if not task.done():
-                yield {"type": "status", "message": LATER_STEP}
-        yield {"type": "complete", **task.result()}
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.01)
+                if not task.done():
+                    yield {"type": "status", "message": LATER_STEP}
+            yield {"type": "complete", **task.result()}
+        finally:
+            task.cancel()  # like QueryEngine.query_stream: a cancelled stream ends its query
 
 
 @unittest.skipUnless(os.environ.get("STORAGE_TEST_DSN"), "Set STORAGE_TEST_DSN for disposable PostgreSQL")
@@ -449,6 +452,10 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
             await self.cancel_twice(workers[0], entered)
             gate.set()
             await asyncio.gather(*workers, return_exceptions=True)
+        # The query starts with the stream, before its first progress write ends, and the cancel ends it.
+        await asyncio.sleep(0)
+        self.assertEqual(self.engine.running, 0)
+        self.engine.calls = 0
         await self.assert_interrupted_and_reusable(conv_id, submission, "stream worker")
 
     async def test_status_is_scoped_to_its_conversation_and_deleted_with_it(self):

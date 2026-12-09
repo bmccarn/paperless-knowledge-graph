@@ -156,7 +156,7 @@ To run only the databases and start the backend directly on your machine, use [`
 | `ENTITY_STEWARD_CANDIDATE_LIMIT` | Candidates per scheduled steward run | `40` |
 | `ENTITY_STEWARD_AUTO_MERGE` | `off`, `shadow` or `on`. `shadow` records exact-duplicate low-risk and address pairs as `suggest_auto_merge` and merges nothing; `on` merges them. Each merge can be undone. | `shadow` |
 | `ENTITY_STEWARD_AUTO_MERGE_MAX_PER_RUN` | Pairs the automatic merge pass reviews per steward run (0 to 100) | `10` |
-| `FRESHNESS_CACHE_TTL_SECONDS` | Seconds to cache `/freshness` results | `60` |
+| `FRESHNESS_CACHE_TTL_SECONDS` | Seconds a `/freshness` or `/ops/guardrails` read may reuse the stored comparison with Paperless. `/status` always reuses it, and reports `refresh_due` once it is older than this. | `60` |
 
 ### Models
 
@@ -186,10 +186,10 @@ After changing models, test extraction on one small and one large document befor
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/status` | GET | Node, relationship and embedding counts |
+| `/status` | GET | Node, relationship and embedding counts, plus the stored freshness comparison with its `checked_at`, `age_seconds` and `refresh_due`. It lists Paperless only when no comparison is stored (after a start or a graph change); use `/freshness?force=true` to refresh it. |
 | `/readyz` | GET | Lightweight readiness check for Kubernetes probes |
 | `/health` | GET | Component health (Neo4j, pgvector, LiteLLM, cache stats) |
-| `/freshness` | GET | Compares exact document IDs across Paperless, the graph, embeddings and hashes. Add `?force=true` to skip the short status cache. |
+| `/freshness` | GET | Compares exact document IDs across Paperless, the graph, embeddings and hashes. Add `?force=true` to skip the short status cache. Concurrent reads share one scan. |
 | `/freshness/repair` | POST | Starts a background repair for the drifted IDs reported by `/freshness?force=true` |
 | `/ops/guardrails` | GET | Machine-readable sync age, exact ID drift, model health and recent error alerts |
 | `/config` | GET | Frontend configuration (the Paperless URL) |

@@ -53,6 +53,7 @@ class TerminalEngine:
         self.calls += 1
         self.started.set()
         yield {"type": "answer_chunk", "content": "UNVERIFIED DRAFT 999 USD"}
+        yield {"type": "answer_replace", "content": "UNVERIFIED DRAFT 999 USD"}
         if self.behavior == "disconnect":
             await self.release.wait()
         if self.behavior == "error":

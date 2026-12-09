@@ -83,6 +83,7 @@ _freshness_cache_at: float = 0.0
 _freshness_generation: int = 0  # bumped by every graph change, so an older scan is not stored
 _freshness_scan: asyncio.Task | None = None
 _freshness_scan_started: float = 0.0
+_freshness_scan_generation: int = 0
 FRESHNESS_CACHE_TTL_SECONDS = int(os.getenv("FRESHNESS_CACHE_TTL_SECONDS", "60"))
 FRESHNESS_SAMPLE_LIMIT = int(os.getenv("FRESHNESS_SAMPLE_LIMIT", "50"))
 
@@ -217,7 +218,7 @@ async def _freshness_snapshot(force: bool = False, *, any_age: bool = False) -> 
     or `force` makes the next read scan. Callers share one scan, but a forced read never accepts a
     scan that began before it asked: that scan may predate the change the caller wants to see.
     """
-    global _freshness_scan, _freshness_scan_started
+    global _freshness_scan, _freshness_scan_started, _freshness_scan_generation
 
     requested = time.monotonic()
     while True:
@@ -230,9 +231,10 @@ async def _freshness_snapshot(force: bool = False, *, any_age: bool = False) -> 
         scan = _freshness_scan
         if scan is None or scan.done():
             _freshness_scan_started = time.monotonic()
+            _freshness_scan_generation = _freshness_generation
             scan = _freshness_scan = asyncio.create_task(_scan_freshness())
             scan.add_done_callback(_end_freshness_scan)
-        elif force and _freshness_scan_started < requested:
+        elif _freshness_scan_generation != _freshness_generation or (force and _freshness_scan_started < requested):
             await asyncio.wait([scan])
             continue
         # The scan outlives a caller that disconnects, so the callers that remain still get it.
@@ -254,6 +256,7 @@ async def _scan_freshness() -> tuple[dict, float]:
 
     generation = _freshness_generation
     now = time.monotonic()
+    checked_at = datetime.now(timezone.utc).isoformat()  # the scan's start, like `now`, which ages the snapshot
     skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True)
     paperless_docs_list = await paperless_client.get_all_documents(page_size=100)
     indexable_docs_list, held_docs_list = paperless_client.partition_indexable_documents(
@@ -305,7 +308,7 @@ async def _scan_freshness() -> tuple[dict, float]:
 
     snapshot = {
         "stale": stale,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": checked_at,
         "paperless_documents": paperless_docs,
         "paperless_total_documents": len(paperless_docs_list),
         "skip_tag_documents": len(held_ids),

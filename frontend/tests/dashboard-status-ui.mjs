@@ -197,6 +197,32 @@ test("a hidden tab makes no status requests, and returning makes one shared requ
   await health(page).getByText("Backend up", { exact: true }).waitFor();
 });
 
+test("a hidden tab stops polling a running task, and returning shows how it ended (#72)", async t => {
+  const { page, healthy } = await fixturePage(t);
+  healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };
+  let taskStatus = "running", taskRequests = 0;
+  await page.route("**/api/status", route => route.fulfill({ json: healthy }));
+  await page.route("**/api/task/running-sync", route => {
+    taskRequests++;
+    return route.fulfill({ json: { status: taskStatus, total_docs: 10, processed: 1, skipped: 0, errors: 0 } });
+  });
+  await page.goto(base);
+  await page.getByRole("button", { name: "Cancel", exact: true }).waitFor();
+  const setHidden = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await setHidden(true);
+  const before = taskRequests;
+  await page.clock.runFor(30000);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(taskRequests, before);
+  taskStatus = "completed";
+  await setHidden(false);
+  await page.getByRole("button", { name: "Cancel", exact: true }).waitFor({ state: "hidden" });
+  assert.equal(taskRequests, before + 1);
+});
+
 test("a failed cancellation does not mark a healthy status as unavailable", async t => {
   const { page, healthy } = await fixturePage(t);
   healthy.active_tasks = { "running-sync": { status: "running", type: "sync" } };

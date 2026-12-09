@@ -832,9 +832,14 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         scan = asyncio.create_task(main._freshness_snapshot(any_age=True))
         await asyncio.sleep(0.05)
         main._clear_freshness_cache()
+        # A read that starts after the change must not take the older scan's result.
+        del self.paperless.documents[1]
+        later = asyncio.create_task(main._freshness_snapshot(any_age=True))
+        await asyncio.sleep(0.05)
         release.set()
-        await scan
-        self.assertIsNone(main._freshness_cache)
+        self.assertEqual((await scan)['paperless_documents'], 1)
+        self.assertEqual((await later)['paperless_documents'], 0)
+        self.assertEqual(main._freshness_cache['paperless_documents'], 0)
 
     async def test_skip_tag_purges_all_derived_state(self):
         self.existing()

@@ -226,23 +226,23 @@ export default function DashboardPage() {
   // Poll task progress
   useEffect(() => {
     if (!activeTaskId) return;
-    const interval = setInterval(async () => {
+    const stop = pollWhileVisible(async () => {
       try {
         const t = await getTask(activeTaskId);
         setTaskProgress(t as TaskProgress);
         if (t.status === "completed" || t.status === "failed" || t.status === "cancelled") {
-          clearInterval(interval);
+          stop();
           fetchStatus();
           setOverview({});
           loadOverview();
         }
       } catch {
-        clearInterval(interval);
+        stop();
         setActiveTaskId(null);
         setTaskProgress(null);
       }
     }, 2000);
-    return () => clearInterval(interval);
+    return stop;
   }, [activeTaskId, fetchStatus, loadOverview]);
 
   // Follow new log lines only while the log is scrolled to the bottom. Scroll the log itself, never the page.

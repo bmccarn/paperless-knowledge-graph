@@ -20,7 +20,7 @@ async function open(t, path, config) {
   const answered = config && page.waitForResponse(response => new URL(response.url()).pathname === "/api/config");
   await page.goto(`${base}${path}`);
   // Once the configuration has answered and React has rendered with it, an absent link is the real outcome.
-  page.settled = async () => { await answered; await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); };
+  page.settled = async () => { await answered; await page.waitForLoadState("networkidle"); await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); };
   return page;
 }
 /** Every anchor that names Paperless, with where it goes. */

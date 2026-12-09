@@ -1241,9 +1241,10 @@ async def query_stream(req: QueryRequest):
             logger.exception("Could not record the Ask attempt step")
 
     def drop_pending_steps():
-        """Before any terminal write: a stalled progress write must not hold the connection that write needs."""
-        for step in steps:
-            step.cancel()
+        """Before any terminal write: a stalled progress write must not hold the connection that write needs.
+        Each write is cancelled once, so a cancellation that is still cleaning up is not interrupted."""
+        while steps:
+            steps.pop().cancel()
 
     async def _run_query():
         """Background task: runs query to completion, saves result regardless of client."""
@@ -1293,8 +1294,10 @@ async def query_stream(req: QueryRequest):
         except Exception:
             logger.exception("Streaming query failed")
             drop_pending_steps()
-            await _fail_attempt(attempt_id)
+            # The reader gets the reason now, even while a cancelled progress write is still giving its connection
+            # back. The failure is saved next, and the Ask page follows a running attempt until it is saved.
             await queue.put({"type": "error", "message": QUERY_FAILED})
+            await _fail_attempt(attempt_id)
         finally:
             drop_pending_steps()
             await queue.put(None)  # sentinel

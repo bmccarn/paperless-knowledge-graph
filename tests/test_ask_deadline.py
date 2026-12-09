@@ -197,6 +197,44 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 1.5)
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])
 
+    async def test_the_error_event_reaches_the_reader_while_a_cancelled_progress_write_still_holds_the_connection(self):
+        pool, cleanup_done, recorded = asyncio.Semaphore(1), asyncio.Event(), []  # one connection, as in a busy pool
+
+        async def set_step(attempt_id, step):
+            async with pool:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await cleanup_done.wait()  # a slow cancellation cleanup: the connection comes back late
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            async with pool:
+                recorded.append((error, state))
+
+        self.stack.enter_context(patch.object(conversations, "set_attempt_step", set_step))
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        async with endpoint():
+            self.stack.enter_context(patch.object(main, "query_engine", self.engine_with_model_stages(generate)))
+            request = main.QueryRequest(question="Synthetic question", conversation_id=uuid.uuid4(), mode="strict",
+                                        submission_id=uuid.uuid4())
+            response = await main.query_stream(request)
+            events, started = response.body_iterator, time.monotonic()
+
+            async def until_error():
+                async for chunk in events:
+                    if '"type": "error"' in (chunk.decode() if isinstance(chunk, bytes) else chunk):
+                        return time.monotonic() - started
+
+            elapsed = await asyncio.wait_for(until_error(), 3)
+            self.assertLess(elapsed, BUDGET + 0.4)  # the cleanup is still blocked: the reader did not wait for it
+            self.assertEqual(recorded, [])  # and the failure is not saved yet
+            cleanup_done.set()
+            async for _ in events:  # the stream ends once the failure is saved
+                pass
+            for worker in list(main._background_workers):
+                await asyncio.wait_for(worker, 5)
+        self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # saved after the cleanup, as the Ask page expects
+
     async def test_an_accepted_answer_returns_without_yielding_after_its_last_check(self):
         marks = []
 

@@ -17,7 +17,10 @@ async function open(t, path, config) {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   if (config) await page.route("**/api/config", config);
+  const answered = config && page.waitForResponse(response => new URL(response.url()).pathname === "/api/config");
   await page.goto(`${base}${path}`);
+  // Once the configuration has answered and React has rendered with it, an absent link is the real outcome.
+  page.settled = async () => { await answered; await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); };
   return page;
 }
 /** Every anchor that names Paperless, with where it goes. */
@@ -38,7 +41,7 @@ for (const [name, config] of [["fails", failing], ["is empty", empty]]) {
     test(`the ${label} offers no Paperless link while the configuration ${name}`, async t => {
       const page = await open(t, path, config);
       await ready(page);
-      await page.waitForTimeout(500);
+      await page.settled();
       assert.deepEqual(await paperlessLinks(page), []);
     });
   }
@@ -47,7 +50,7 @@ for (const [name, config] of [["fails", failing], ["is empty", empty]]) {
     await page.getByText("303 indexed documents", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Show details for January premium statement", exact: true }).click();
     await page.getByText("Paperless ID", { exact: true }).waitFor();
-    await page.waitForTimeout(500);
+    await page.settled();
     assert.deepEqual(await paperlessLinks(page), []);
     // The ID stays readable and the in-app link still works.
     await page.getByRole("link", { name: "January premium statement", exact: true }).first().click();

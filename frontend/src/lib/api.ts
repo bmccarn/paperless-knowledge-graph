@@ -4,6 +4,7 @@ import type { NodeSummary, Subgraph } from "@/lib/graph-layout";
 import type { PathsResponse } from "@/lib/graph-paths";
 import type { OverviewResponse } from "@/lib/graph-overview";
 import { parseDocumentDate } from "@/lib/answer-state";
+import { taskFailureMessage } from "@/lib/task-failure";
 
 export const API_URL = "/api";
 
@@ -126,7 +127,7 @@ export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs =
     }
     if (task?.status === "completed") return task;
     if (task?.status === "failed" || task?.status === "cancelled") {
-      throw new Error(task.error || `Task ${task.status}`);
+      throw new Error(taskFailureMessage(task));
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }

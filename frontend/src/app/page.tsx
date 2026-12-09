@@ -31,6 +31,7 @@ import {
 import type { FreshnessDocumentRef, FreshnessStatus, HealthyStatusResponse } from "@/lib/types";
 import { ChevronDown, CircleAlert, CircleCheck, CircleX, Search, SkipForward, TriangleAlert } from "lucide-react";
 import { PageTitle } from "@/components/page-title";
+import { taskFailureMessage } from "@/lib/task-failure";
 
 interface TaskProgress {
   status: string;
@@ -51,7 +52,7 @@ interface TaskProgress {
     relationships?: number;
     error?: string;
   }>;
-  result?: unknown;
+  result?: { errors?: number } | null;
   error?: string;
 }
 
@@ -480,6 +481,9 @@ export default function DashboardPage() {
           <p role="status" className="label-13 text-fg-muted">
             Cancelling. Finishing documents already in progress before another task can start.
           </p>
+        )}
+        {tp.status === "failed" && (
+          <p role="alert" className="label-13 text-error">{taskFailureMessage(tp)}</p>
         )}
         <p className="label-13 text-fg-muted tabular-nums">
           {totalDone} of {tp.total_docs || "?"} documents

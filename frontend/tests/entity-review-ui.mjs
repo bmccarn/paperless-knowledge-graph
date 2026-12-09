@@ -206,9 +206,12 @@ try {
   // A failed steward reports its error; the merge itself is already committed.
   await withSteward('steward-failed');
   await page.route('**/api/task/steward-failed', route => route.fulfill({ json: { status: 'failed', error: 'Synthetic steward failure' } }));
+  await page.route('**/api/entity-review/candidates?*', route => route.fulfill({ status: 503, json: { detail: 'Synthetic candidate failure' } }));
   await candidate('Cedar Lab 3').getByRole('button', { name: 'Merge', exact: true }).click();
   await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
-  await page.getByRole('alert').getByText('Merge saved, but the steward failed: Synthetic steward failure', { exact: true }).waitFor();
+  // A failed refresh adds to the steward failure instead of replacing it.
+  await page.getByRole('alert').getByText('Merge saved, but the steward failed: Synthetic steward failure The refresh also failed: API error: 503 Synthetic candidate failure', { exact: true }).waitFor();
+  await page.unroute('**/api/entity-review/candidates?*');
   await candidate('Cedar Lab 3').waitFor({ state: 'detached' });
   await recent.getByText('Cedar Laboratory 3', { exact: false }).waitFor();
   assert.ok(await runSteward.isEnabled(), 'controls unlock after the steward failed');

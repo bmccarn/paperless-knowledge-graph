@@ -99,7 +99,7 @@ export async function getTask(taskId: string) {
   return apiFetch(`/task/${taskId}`);
 }
 
-/** With `retryReads`, a failed status request is retried until the timeout; only an unknown task (404) stops the wait. */
+/** With `retryReads`, a failed status request is retried until the timeout (pass `Infinity` for none); only an unknown task (404) stops the wait. */
 export async function waitForTask(taskId: string, intervalMs = 2000, timeoutMs = 15 * 60 * 1000, retryReads = false) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {

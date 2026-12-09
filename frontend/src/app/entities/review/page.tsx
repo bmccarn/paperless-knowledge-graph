@@ -147,7 +147,8 @@ export default function EntityReviewPage() {
       if (showSpinner) {
         setError(message);
       } else {
-        setNotice({ kind: "error", text: `Action succeeded, but refresh failed: ${message}` });
+        // Keep an error already shown, such as a failed steward, and add the refresh error to it.
+        setNotice((prev) => ({ kind: "error", text: prev?.kind === "error" ? `${prev.text} The refresh also failed: ${message}` : `Action succeeded, but refresh failed: ${message}` }));
       }
     }).finally(() => {
       if (showSpinner) setLoading(false);
@@ -195,7 +196,7 @@ export default function EntityReviewPage() {
       if (stewardTaskId) {
         setNotice({ kind: "info", text: "Steward reviewing the merge. Actions unlock when it finishes." });
         try {
-          await waitForTask(stewardTaskId, undefined, undefined, true);
+          await waitForTask(stewardTaskId, undefined, Infinity, true);
           setNotice(null);
         } catch (err) {
           setNotice({ kind: "error", text: `Merge saved, but the steward failed: ${errMsg(err, "unknown error")}` });

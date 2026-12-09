@@ -183,7 +183,7 @@ function DocumentPanel({ map, node, mention, onClose, onSelect }: {
 }) {
   const doc = Number(map.nodes[node].id.slice(4));
   const { source, error, retry } = useDocumentSource(doc);
-  const paperless = usePaperlessUrl();
+  const paperlessUrl = getPaperlessDocUrl(doc, usePaperlessUrl());
   const entities = mentionsOf(map, node);
   return (
     <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label={mention === null ? "Inspector: document" : "Inspector: mention"}>
@@ -204,7 +204,7 @@ function DocumentPanel({ map, node, mention, onClose, onSelect }: {
         {shortDate(source.created) && <p className="mt-2 label-13 tabular-nums text-fg-muted">{shortDate(source.created)}</p>}
         <div className="mt-4 flex flex-wrap gap-2">
           <Button variant="outline" size="sm" asChild><Link href={`/documents/${doc}`}>Open document</Link></Button>
-          <Button variant="outline" size="sm" asChild><a href={getPaperlessDocUrl(doc, paperless)} target="_blank" rel="noopener noreferrer"><ExternalLink />Open in Paperless</a></Button>
+          {paperlessUrl && <Button variant="outline" size="sm" asChild><a href={paperlessUrl} target="_blank" rel="noopener noreferrer"><ExternalLink />Open in Paperless</a></Button>}
         </div>
       </> : (
         <p className="mt-2 copy-14 text-fg-muted">

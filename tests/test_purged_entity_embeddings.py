@@ -146,6 +146,15 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(node["properties"]["review_anchor"])
         self.assertEqual(await self.retrieved(NAME), [])
 
+    async def test_resolver_does_not_rebuild_a_missing_row_from_the_nodes_old_description(self):
+        await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])  # creates the node and its description
+        await self.ingest(SECOND, [(NAME, "shared")])
+        await pipeline.purge_document_index(FIRST)  # the node's creator; SECOND still supports the node
+        node = await self.entity_uuid(NAME)
+        self.assertEqual(await self.resolver.resolve(NAME, "Organization", OTHER), node)  # binds the survivor, row missing
+        self.assert_no_trace(await self.retrieved(NAME), FIRST, "private fixture text from 991721")
+        self.assertTrue([r for r in await self.retrieved(NAME) if r["entity_uuid"] == node])  # a row exists again
+
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
         await self.ingest(SECOND, [(NAME, "shared"), (OTHER_NAME, "unrelated fixture text from 991722")])

@@ -32,9 +32,9 @@ class EntityResolver:
     async def _ensure_embedding(self, props: dict) -> str:
         if not isinstance(props.get("name"), str) or not props["name"].strip():
             return props["uuid"]  # nameless record nodes have no entity vector
+        # No description: it may come from a document that was purged since. Ingestion writes the full row.
         await embeddings_store.store_entity_embedding(
-            props["uuid"], props["name"], props["entity_type"], props.get("description") or "",
-            only_missing=True)
+            props["uuid"], props["name"], props["entity_type"], only_missing=True)
         return props["uuid"]
 
     async def record_decision(self, left_uuid: str, right_uuid: str, decision: str, note: str = "",

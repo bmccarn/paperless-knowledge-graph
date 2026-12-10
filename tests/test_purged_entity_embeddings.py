@@ -1,0 +1,164 @@
+"""A purged or held document leaves no text or reference in the entity vectors of entities that survive it.
+
+Real, disposable Neo4j and PostgreSQL; synthetic documents and a fixed embedding stub only.
+"""
+import os
+import unittest
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import asyncpg
+from neo4j import AsyncGraphDatabase
+
+from tests.runtime import configure_test_environment
+configure_test_environment()
+from tests.test_storage_integrity import local_url
+from app import entity_resolver as module
+from app import pipeline
+from app.embeddings import EmbeddingsStore, INIT_SQL
+from app.graph import GraphStore
+from tests.test_ingestion import ClassifierFixture, PaperlessFixture, document
+
+VECTOR = [.01] + [0.] * 3071
+FIRST, SECOND, OTHER = 991721, 991722, 991723
+NAME = "Quillfeather Holdings"
+OTHER_NAME = "Marrowdale Trading"
+
+
+class StubExtractor:
+    """Returns the entities its test set for the document being processed."""
+    def __init__(self):
+        self.entities = {}
+
+    async def extract(self, title, content, doc_type):
+        entities = []
+        for name, description in self.entities[title]:
+            start = content.index(name)
+            entities.append({"name": name, "type": "Organization", "description": description, "confidence": .95,
+                             "evidence": [{"start": start, "end": start + len(name), "quote": name}]})
+        return {"all_entities": entities, "extraction_coverage": {"status": "complete"}}
+
+
+@unittest.skipUnless(os.environ.get("STORAGE_TEST_DSN") and os.environ.get("NEO4J_TEST_BOLT"),
+                     "Set both disposable localhost PostgreSQL and Neo4j test URLs")
+class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.prefix = f"purged-embedding-{uuid.uuid4()}-"
+        self.store = EmbeddingsStore()
+        dsn = local_url("STORAGE_TEST_DSN")
+        connection = await asyncpg.connect(dsn)
+        try:
+            await connection.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public")
+            await connection.execute("CREATE SCHEMA IF NOT EXISTS purged_embedding_test")
+        finally:
+            await connection.close()
+        self.store.pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2,
+            server_settings={"search_path": "purged_embedding_test,public"})
+        async with self.store.pool.acquire() as conn:
+            await conn.execute(INIT_SQL)
+            await conn.execute("TRUNCATE entity_embeddings, entity_review_decisions, entity_merge_journal")
+        self.graph = GraphStore()
+        self.graph.review_store = self.store
+        self.graph.new_uuid = lambda: self.prefix + str(uuid.uuid4())
+        self.graph.driver = AsyncGraphDatabase.driver(local_url("NEO4J_TEST_BOLT"), auth=None)
+        self.resolver = module.EntityResolver()
+        self.extractor = StubExtractor()
+        self.paperless = PaperlessFixture([])
+        self.patches = [patch.object(self.store, "generate_embedding", AsyncMock(return_value=VECTOR)),
+                        patch.object(self.store, "generate_embeddings",
+                                     AsyncMock(side_effect=lambda texts: [VECTOR for _ in texts])),
+                        patch.object(module, "graph_store", self.graph),
+                        patch.object(module, "embeddings_store", self.store),
+                        patch.object(pipeline, "paperless_client", self.paperless),
+                        patch.object(pipeline, "classifier", ClassifierFixture()),
+                        patch.object(pipeline, "extractor", self.extractor),
+                        patch.object(pipeline, "graph_store", self.graph),
+                        patch.object(pipeline, "embeddings_store", self.store),
+                        patch.object(pipeline, "entity_resolver", self.resolver),
+                        patch.object(pipeline, "_generate_document_summary", AsyncMock(return_value=""))]
+        for item in self.patches:
+            item.start()
+        self.addCleanup(lambda: [item.stop() for item in reversed(self.patches)])
+
+    async def asyncTearDown(self):
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n) WHERE n.uuid STARTS WITH $prefix OR n.paperless_id IN $docs DETACH DELETE n",
+                              prefix=self.prefix, docs=[FIRST, SECOND, OTHER])
+        async with self.store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM entity_embeddings WHERE starts_with(entity_uuid, $1)", self.prefix)
+            await conn.execute("DELETE FROM document_embeddings WHERE document_id = ANY($1::int[])", [FIRST, SECOND, OTHER])
+            await conn.execute("DELETE FROM document_hashes WHERE document_id = ANY($1::int[])", [FIRST, SECOND, OTHER])
+        await self.graph.driver.close()
+        await self.store.close()
+
+    async def ingest(self, doc_id, entities):
+        self.extractor.entities[f"Document {doc_id}"] = entities
+        doc = document(doc_id, "\n".join(f"{name} signed." for name, _ in entities))
+        result = await pipeline.process_document(doc, force=True, skip_tag_ids=set())
+        self.assertEqual(result["status"], "processed", result)
+
+    async def entity_uuid(self, name):
+        async with self.graph.driver.session() as session:
+            row = await (await session.run("MATCH (n {name: $name}) WHERE n.uuid STARTS WITH $prefix RETURN n.uuid AS uuid",
+                                           name=name, prefix=self.prefix)).single()
+        return row["uuid"] if row else None
+
+    async def retrieved(self, query):
+        """What entity vector and keyword search hand to the answer prompt for this query."""
+        return [*await self.store.entity_vector_search(query), *await self.store.entity_keyword_search(query)]
+
+    def assert_no_trace(self, rows, doc_id, secret):
+        for row in rows:
+            for text in (row["content"], row["entity_name"]):
+                self.assertNotIn(secret, text)
+                self.assertNotIn(f"doc {doc_id}", text)
+
+    async def reset(self):
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n) WHERE n.uuid STARTS WITH $prefix OR n.paperless_id IN $docs DETACH DELETE n",
+                              prefix=self.prefix, docs=[FIRST, SECOND, OTHER])
+        async with self.store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM entity_embeddings WHERE starts_with(entity_uuid, $1)", self.prefix)
+
+    async def test_shared_entity_keeps_no_text_of_a_purged_or_held_document(self):
+        # (document ingested first, document ingested last and so the row's writer, held instead of purged)
+        for first, last, held in ((FIRST, SECOND, False), (FIRST, SECOND, True), (SECOND, FIRST, False)):
+            with self.subTest(first=first, last=last, held=held):
+                await self.reset()
+                for doc_id in (first, last):
+                    await self.ingest(doc_id, [(NAME, f"private fixture text from {doc_id}")])
+                shared = await self.entity_uuid(NAME)
+                self.assertTrue([r for r in await self.retrieved(NAME) if f"doc {last}" in r["content"]])  # the leak
+                if held:
+                    self.assertEqual((await pipeline.purge_stale_document(last, held=True))["status"], "processed")
+                else:
+                    await pipeline.purge_document_index(last)
+                self.assertIsNotNone(await self.graph.get_node(shared))  # the other document still supports it
+                self.assert_no_trace(await self.retrieved(NAME), last, f"private fixture text from {last}")
+
+    async def test_review_anchor_stays_in_the_graph_without_its_vector(self):
+        await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
+        anchor = await self.entity_uuid(NAME)
+        await self.graph.protect_review_anchor(anchor)
+        await pipeline.purge_document_index(FIRST)
+        node = await self.graph.get_node(anchor)
+        self.assertIsNotNone(node)
+        self.assertTrue(node["properties"]["review_anchor"])
+        self.assertEqual(await self.retrieved(NAME), [])
+
+    async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
+        await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
+        await self.ingest(SECOND, [(NAME, "shared"), (OTHER_NAME, "unrelated fixture text from 991722")])
+        await self.ingest(OTHER, [(OTHER_NAME, "unrelated fixture text from 991723")])
+        other = await self.entity_uuid(OTHER_NAME)
+        before = await self.retrieved(OTHER_NAME)
+        await pipeline.purge_document_index(FIRST)
+        await pipeline.purge_document_index(FIRST)
+        after = await self.retrieved(OTHER_NAME)
+        self.assertEqual([r for r in after if r["entity_uuid"] == other], [r for r in before if r["entity_uuid"] == other])
+        self.assertTrue([r for r in after if r["entity_uuid"] == other])
+        self.assert_no_trace(await self.retrieved(NAME), FIRST, "private fixture text from 991721")
+
+
+if __name__ == "__main__":
+    unittest.main()

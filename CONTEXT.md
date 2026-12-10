@@ -18,7 +18,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Drift**: Missing, stale, or orphaned derived document state reported by freshness checks. Targeted repair reindexes or purges the affected document IDs.
 
-**Entity**: An extracted person, organization, or other typed concept with a graph UUID; the same entity may be mentioned by several documents.
+**Entity**: An extracted person, organization, or other typed concept with a graph UUID; the same entity may be mentioned by several documents. Purging or holding a document deletes the vector row of every entity that document supported, including entities other documents still support, because the row can hold text the document wrote; the next ingestion that binds the entity writes the row again.
 
 **Entity resolution**: Binding an accepted source identity to a unique compatible canonical identity, provenance-verified alias or explicit source co-reference. Similarity suggests candidates but cannot authorize matching, trusted aliases or merges. Human-reviewed UUID merges are separate from ingestion. The one exception is an automatic merge of an exact-duplicate pair: same `name_key` for a low-risk type, which ingestion would already treat as one identity, or for an `Address`, the same exact address key with a postal code. See `docs/specs/evidence-aware-entity-resolution.md`.
 

@@ -235,7 +235,8 @@ class RelationshipIntegrityTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(str(second), edge["support_records"][0])
         await self.store.delete_document_graph(990101)
         self.assertIsNone(await self.edge())
-        self.store.review_store.delete_entity_embeddings.assert_awaited_once()
+        # Each purge clears the vector rows of the entities the document supported, and the last one removes them.
+        self.assertEqual(self.store.review_store.delete_entity_embeddings.await_count, 3)
         self.assertCountEqual(self.store.review_store.delete_entity_embeddings.await_args.args[0],
                               ["relationship-test-a", "relationship-test-b"])
         async with self.store.driver.session() as session:

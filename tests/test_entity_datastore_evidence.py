@@ -433,7 +433,7 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await self.graph.get_node(entity_uuid))
             self.assertEqual(await self.entity_rows(entity_uuid, name), [])
         self.assertIsNotNone(await self.graph.get_node(shared))
-        self.assertTrue(await self.entity_rows(shared, "Shared Holdings"))
+        self.assertEqual(await self.entity_rows(shared, "Shared Holdings"), [])  # its row may hold text of the purged document
 
     async def test_merge_deletes_duplicate_entity_embedding_only(self):
         keep = await self.seed("merge-keep", "Juniper Logistics", "Organization", [991711])

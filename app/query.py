@@ -16,6 +16,7 @@ from typing import Any
 from openai import APIStatusError, AsyncOpenAI, RateLimitError
 
 from app.config import settings
+from app.retry import QUICK_BACKOFF, model_client_options, one_model_deadline, retry_with_backoff
 
 def _owner_name():
     return settings.owner_name or "the document owner"
@@ -107,6 +108,21 @@ def _is_rate_limited(e: Exception) -> bool:
     return isinstance(e, RateLimitError) or (isinstance(e, APIStatusError) and e.status_code == 429)
 
 
+_cache_work: set = set()  # keeps detached cache cleanups alive until they finish
+
+
+async def _finish_cache_work(write_task, cache_key, evict):
+    """Let a started candidate write land, then evict the candidate when it was not accepted."""
+    if write_task is not None:
+        with contextlib.suppress(Exception):
+            await write_task
+    if evict:
+        try:
+            await cache_set(query_cache, cache_key, None, ttl=0)
+        except Exception:
+            logger.exception("Could not evict a rejected cached answer")
+
+
 class QueryEngine:
     question_pipeline = False
 
@@ -125,6 +141,7 @@ class QueryEngine:
         self.client = AsyncOpenAI(
             base_url=settings.litellm_url,
             api_key=settings.litellm_api_key,
+            **model_client_options(),
         )
         self.model = settings.gemini_model
 
@@ -134,9 +151,14 @@ class QueryEngine:
     def _active_model(self):
         return _REQUEST_MODEL.get() or self.model
 
+    async def _create(self, **request):
+        """One model request, retried on transient provider errors. Callers hold the deadline."""
+        return await retry_with_backoff(lambda: self.client.chat.completions.create(**request),
+                                        operation="query_model", redact=True, **QUICK_BACKOFF)
+
     async def _llm_generate(self, prompt: str) -> str:
         try:
-            response = await self.client.chat.completions.create(
+            response = await self._create(
                 model=self._active_model(),
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -144,7 +166,7 @@ class QueryEngine:
         except Exception as e:
             if _is_rate_limited(e):
                 logger.warning(f"Rate limited on {self._active_model()}, falling back to {settings.fallback_model}")
-                response = await self.client.chat.completions.create(
+                response = await self._create(
                     model=settings.fallback_model,
                     messages=[{"role": "user", "content": prompt}],
                 )
@@ -157,7 +179,7 @@ class QueryEngine:
         last_error = None
         for model in models_to_try:
             try:
-                response = await self.client.chat.completions.create(
+                response = await self._create(
                     model=model,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
@@ -571,9 +593,10 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
                 raise
         return []
 
+    @one_model_deadline  # one budget for the whole question: every stage, retry, backoff and fallback shares it
     async def query(self, question: str, conversation_history: list = None, model_override: str = None, mode: str = "strict") -> dict:
+        generation = await get_corpus_generation_async()  # before any context is set: a deadline here leaks nothing
         token = _REQUEST_MODEL.set(model_override or self.model)
-        generation = await get_corpus_generation_async()
         generation_token = _REQUEST_GENERATION.set(generation)
         metrics = QueryMetrics() if self.question_pipeline else None
         metrics_token = CURRENT_QUERY_METRICS.set(metrics)
@@ -619,34 +642,26 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         # Cache hits and fresh candidates both require a live check after all I/O.
         valid = None
         write_task = None
+        cancelled = False
         try:
             if wrote_candidate:
                 write_task = asyncio.create_task(cache_set(query_cache, cache_key, result))
                 await asyncio.shield(write_task)
             valid = await self._check_delivery_snapshot(result)
             return result
+        except asyncio.CancelledError:
+            cancelled = True  # The question's deadline or its caller ended it: finish the cache work without it.
+            raise
         finally:
-            if write_task is not None:
-                while not write_task.done():
-                    try:
-                        await asyncio.shield(write_task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if write_task.done() and not write_task.cancelled():
-                    write_task.exception()
-            if (wrote_candidate and valid is not True) or (from_cache and valid is False):
-                evict_task = asyncio.create_task(cache_set(query_cache, cache_key, None, ttl=0))
-                while not evict_task.done():
-                    try:
-                        await asyncio.shield(evict_task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if evict_task.done() and not evict_task.cancelled():
-                    evict_task.exception()
+            evict = (wrote_candidate and valid is not True) or (from_cache and valid is False)
+            if evict or (write_task is not None and not write_task.done()):  # nothing to finish: do not yield
+                cache_work = asyncio.create_task(_finish_cache_work(write_task, cache_key, evict))
+                _cache_work.add(cache_work)
+                cache_work.add_done_callback(_cache_work.discard)
+                if not cancelled:
+                    # The write lands first and the eviction follows it, so a rejected candidate never stays cached.
+                    # A cancel while waiting here ends the question at once; the task above still finishes.
+                    await asyncio.shield(cache_work)
 
     async def _fresh_query(self, question, conversation_history, mode, evaluated_at, cache_key):
         is_broad = mode != "quick" and self._is_broad_query(question)
@@ -836,17 +851,30 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
         yield {"type": "status", "message": "Retrieving source evidence and auditing the complete answer…"}
         task = asyncio.create_task(self.query(question, conversation_history, model_override, mode))
         try:
+            await asyncio.sleep(0)  # the question starts its own clock first, so this one ends after it
+            loop = asyncio.get_running_loop()
+            expires = loop.time() + settings.model_call_timeout_seconds
             while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=10)
-                if not done:
+                remaining = expires - loop.time()
+                if remaining <= 0:
+                    # The budget is spent, but the question may still be draining its cancelled work. Tell the
+                    # consumer now; closing this generator waits for that work in the finally block.
+                    yield {"type": "expired"}
+                    return
+                done, _ = await asyncio.wait({task}, timeout=min(10, remaining))
+                if not done and loop.time() < expires:
                     yield {"type": "status", "message": "Source checks are still running…"}
             result = await task
             yield {"type": "complete", **result}
         finally:
-            if not task.done():
+            if not task.done() and not task.cancelling():  # the question's own deadline has usually cancelled it already
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            while not task.done():
+                # Joined through repeated cancels: a second cancel must not cut the question's cleanup short.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(task)
+            if not task.cancelled():
+                task.exception()  # retrieved: the consumer has the failure already
 
     # ── Retrieval (TUNED: wider net) ────────────────────────────────
 

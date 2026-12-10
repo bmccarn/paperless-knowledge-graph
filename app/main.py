@@ -16,13 +16,14 @@ from neo4j.exceptions import DriverError, Neo4jError
 from typing import Literal, Optional
 
 from app.config import settings
+from app.retry import QUICK_BACKOFF, QuestionDeadlineExceeded, model_client_options, retry_with_backoff
 from app.embeddings import embeddings_store
 from app.graph import graph_store, _graph_node_id
 from app.pipeline import (
     deferred_extraction_ids, sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document)
 from app.paperless import paperless_client, PaperlessClient
 from app.relationship_support import support_records
-from app.query import query_engine
+from app.query import _cache_work, query_engine
 from app.classifier import classifier
 from app.extractor import extractor
 from app.entity_resolver import entity_resolver
@@ -580,6 +581,8 @@ async def lifespan(app: FastAPI):
             worker.cancel()
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
+        if _cache_work:  # cache cleanups that outlived their cancelled questions
+            await asyncio.gather(*_cache_work, return_exceptions=True)
         await query_engine.close()
         await extractor.close()
         await classifier.close()
@@ -720,12 +723,13 @@ async def health():
     # LiteLLM (LLM + embeddings gateway)
     try:
         from openai import AsyncOpenAI
-        async with AsyncOpenAI(base_url=settings.litellm_url, api_key=settings.litellm_api_key) as client:
-            response = await client.chat.completions.create(
+        async with AsyncOpenAI(base_url=settings.litellm_url, api_key=settings.litellm_api_key,
+                               **model_client_options()) as client:
+            response = await retry_with_backoff(lambda: client.chat.completions.create(
                 model=settings.gemini_model,
                 messages=[{"role": "user", "content": "Say 'ok'"}],
                 max_tokens=5,
-            )
+            ), max_retries=2, operation="health_litellm", redact=True, **QUICK_BACKOFF)
         components["litellm"] = {"status": "healthy"} if response.choices else {"status": "degraded"}
     except Exception as e:
         components["litellm"] = {"status": "unhealthy", "error": str(e)}
@@ -1179,40 +1183,75 @@ async def _fail_attempt(attempt_id: Optional[str], interrupted: bool = False) ->
 async def query(req: QueryRequest):
     conv_id = await _existing_conversation_id(req)
     attempt_id, conv_history = await _accept_attempt(req, conv_id)
+    # The response. A worker owns the question, so an expired question answers at its deadline while its cancelled
+    # work finishes draining, and shutdown waits for that work like it does for a streamed question.
+    outcome = asyncio.get_running_loop().create_future()
+    outcome.add_done_callback(lambda done: done.cancelled() or done.exception())  # an abandoned outcome logs nothing
+
+    async def ask():
+        events = None
+        expired = False
+        try:
+            history = conv_history
+            if conv_id and attempt_id is None:
+                history = await conversations.get_conversation_history(conv_id)
+
+            result = None
+            events = query_engine.query_stream(req.question, conversation_history=history, model_override=req.model, mode=req.mode)
+            async for event in events:
+                if event.get("type") == "expired":
+                    expired = True
+                    raise TimeoutError("The question's time budget ended")
+                if event.get("type") == "complete":
+                    result = {key: value for key, value in event.items() if key != "type"}
+            paperless_base = settings.effective_paperless_external_url
+            for source in result.get("sources", []):
+                if source.get("document_id"):
+                    source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
+
+            # Save to conversation if conversation_id provided
+            fields = dict(
+                sources=result.get("sources"),
+                entities=result.get("entities_found"),
+                confidence=result.get("confidence"),
+                follow_ups=result.get("follow_up_suggestions"),
+                metadata=_answer_metadata(result),
+            )
+            if attempt_id:
+                await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
+            elif conv_id:
+                await conversations.add_message(conv_id, "user", req.question)
+                await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
+
+            outcome.set_result(result)
+        except asyncio.CancelledError:
+            # A running row left behind would block every later tracked Ask in this conversation.
+            await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
+            raise
+        except Exception as exc:
+            logger.exception("Query failed")
+            failure = HTTPException(status_code=500, detail=QUERY_FAILED)
+            if expired or isinstance(exc, QuestionDeadlineExceeded):
+                outcome.set_exception(failure)  # the deadline is answered now, even while the save below waits
+            await _finish_despite_cancel(_fail_attempt(attempt_id))  # any other failure is saved before the 500
+            if not outcome.done():
+                outcome.set_exception(failure)
+        finally:
+            try:
+                if events is not None:
+                    await _finish_despite_cancel(events.aclose())  # the cancelled work finishes before the client closes
+            finally:
+                if not outcome.done():
+                    outcome.cancel()
+
+    worker = _start_background_worker(ask(), eager=attempt_id is not None)
+    worker.add_done_callback(lambda done: outcome.done() or outcome.cancel())  # a worker cancelled before its first step
     try:
-        # Get conversation history if conversation_id provided
-        if conv_id and attempt_id is None:
-            conv_history = await conversations.get_conversation_history(conv_id)
-
-        result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
-        paperless_base = settings.effective_paperless_external_url
-        for source in result.get("sources", []):
-            if source.get("document_id"):
-                source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
-
-        # Save to conversation if conversation_id provided
-        fields = dict(
-            sources=result.get("sources"),
-            entities=result.get("entities_found"),
-            confidence=result.get("confidence"),
-            follow_ups=result.get("follow_up_suggestions"),
-            metadata=_answer_metadata(result),
-        )
-        if attempt_id:
-            await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
-        elif conv_id:
-            await conversations.add_message(conv_id, "user", req.question)
-            await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
-
-        return result
+        return await asyncio.shield(outcome)
     except asyncio.CancelledError:
-        # A running row left behind would block every later tracked Ask in this conversation.
-        await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
+        worker.cancel()  # a dropped request ends its question; the worker marks the attempt interrupted
+        await _finish_despite_cancel(asyncio.gather(worker, return_exceptions=True))
         raise
-    except Exception:
-        logger.exception("Query failed")
-        await _fail_attempt(attempt_id)
-        raise HTTPException(status_code=500, detail=QUERY_FAILED)
 
 
 @app.post("/query/stream")
@@ -1232,6 +1271,22 @@ async def query_stream(req: QueryRequest):
 
     queue: asyncio.Queue = asyncio.Queue()
 
+    steps: list = []
+
+    async def write_step(previous, message):
+        if previous is not None:
+            await asyncio.wait({previous})
+        try:
+            await conversations.set_attempt_step(attempt_id, message)
+        except Exception:
+            logger.exception("Could not record the Ask attempt step")
+
+    def drop_pending_steps():
+        """Before any terminal write: a stalled progress write must not hold the connection that write needs.
+        Each write is cancelled once, so a cancellation that is still cleaning up is not interrupted."""
+        while steps:
+            steps.pop().cancel()
+
     async def _run_query():
         """Background task: runs query to completion, saves result regardless of client."""
         events = query_engine.query_stream(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
@@ -1244,11 +1299,13 @@ async def query_stream(req: QueryRequest):
             final_metadata = None
 
             async for event in events:
+                if event.get("type") == "expired":
+                    raise TimeoutError("The question's time budget ended")  # the failure path below reports it
                 if event.get("type") == "status" and attempt_id:
-                    try:
-                        await conversations.set_attempt_step(attempt_id, event.get("message", ""))
-                    except Exception:  # Progress is best-effort; it must not discard the answer.
-                        logger.exception("Could not record the Ask attempt step")
+                    # Progress is best-effort and never holds the question: a slow write must not delay the
+                    # answer, the deadline or the failure report. Each write waits for the one before it.
+                    steps.append(asyncio.Task(write_step(steps[-1] if steps else None, event.get("message", "")),
+                                              loop=asyncio.get_running_loop(), eager_start=True))
                 if event.get("type") == "complete" and event.get("sources"):
                     for source in event["sources"]:
                         if source.get("document_id"):
@@ -1262,6 +1319,7 @@ async def query_stream(req: QueryRequest):
 
                 # Save before queueing "complete": a failed save must not follow a delivered answer.
                 if event.get("type") == "complete" and conv_id:
+                    drop_pending_steps()
                     full_answer = event.get("answer")
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
@@ -1275,16 +1333,21 @@ async def query_stream(req: QueryRequest):
 
                 await queue.put(event)
         except asyncio.CancelledError:
+            drop_pending_steps()
             await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
             raise
         except Exception:
             logger.exception("Streaming query failed")
-            await _fail_attempt(attempt_id)
+            drop_pending_steps()
+            # The reader gets the reason now, even while a cancelled progress write is still giving its connection
+            # back. The failure is saved next, and the Ask page follows a running attempt until it is saved.
             await queue.put({"type": "error", "message": QUERY_FAILED})
+            await _finish_despite_cancel(_fail_attempt(attempt_id))  # shutdown must not leave the failure unsaved
         finally:
+            drop_pending_steps()
             # A cancelled worker finishes the stream's cleanup, and its Paperless read, before shutdown closes the client.
             try:
-                await events.aclose()
+                await _finish_despite_cancel(events.aclose())
             finally:
                 await queue.put(None)  # sentinel
 

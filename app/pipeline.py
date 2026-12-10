@@ -420,7 +420,7 @@ async def _generate_document_summary(doc_id: int, title: str, doc_type: str,
                                       content: str, extracted: dict) -> str:
     """Generate a concise document summary capturing key facts for embedding."""
     from app.config import settings as _settings
-    from app.retry import retry_with_backoff
+    from app.retry import model_client_options, retry_with_backoff
     from openai import AsyncOpenAI
 
     client = None
@@ -428,6 +428,7 @@ async def _generate_document_summary(doc_id: int, title: str, doc_type: str,
         client = AsyncOpenAI(
             base_url=_settings.litellm_url,
             api_key=_settings.litellm_api_key,
+            **model_client_options(),
         )
 
         extracted_facts = []

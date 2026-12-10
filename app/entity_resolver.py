@@ -7,6 +7,7 @@ import uuid
 from app.config import settings
 from app.embeddings import embeddings_store
 from app.graph import MergeDrift, graph_store
+from app.name_support import supported_names
 from app.entity_decisions import (EntityMergeProhibited, NO_MERGE_DECISIONS,
                                   carried_vetoes, entity_identity, merge_is_prohibited, identity_has_unresolved_veto,
                                   alias_revocations, alias_replay_prohibited)
@@ -29,12 +30,22 @@ class EntityResolver:
     def __init__(self):
         self._mutation_lock = asyncio.Lock()
 
-    async def _ensure_embedding(self, props: dict) -> str:
+    async def _ensure_embedding(self, props: dict, *, verify: bool = False, prune: bool = False) -> str:
+        """Fill a missing row. A stored name is indexed only when a remaining document supports it (verify).
+
+        With prune, an existing row whose indexed spelling no remaining document quotes is deleted first.
+        Ingestion indexes the spelling a document quotes, which can differ from the stored name."""
         if not isinstance(props.get("name"), str) or not props["name"].strip():
             return props["uuid"]  # nameless record nodes have no entity vector
+        if prune:
+            indexed = await embeddings_store.get_entity_embedding_name(props["uuid"])
+            if indexed and not await supported_names(graph_store.driver, {props["uuid"]: indexed}):
+                await embeddings_store.delete_entity_embeddings([props["uuid"]])
+        if verify and not await supported_names(graph_store.driver, {props["uuid"]: props["name"]}):
+            return props["uuid"]
+        # No description: it may come from a document that was purged since. Ingestion writes the full row.
         await embeddings_store.store_entity_embedding(
-            props["uuid"], props["name"], props["entity_type"], props.get("description") or "",
-            only_missing=True)
+            props["uuid"], props["name"], props["entity_type"], only_missing=True)
         return props["uuid"]
 
     async def record_decision(self, left_uuid: str, right_uuid: str, decision: str, note: str = "",
@@ -209,7 +220,6 @@ class EntityResolver:
             review_id = None if automatic else str(uuid.uuid4())
             merge_id = str(uuid.uuid4())
             props = primary["properties"]
-            await self._ensure_embedding({**props, "entity_type": keep["type"]})
             merged = await graph_store.merge_entities(primary_uuid, duplicate_uuid, merge_id=merge_id,
                                                        review_id=review_id, review_method=review_method)
             await embeddings_store.add_entity_review_decision(
@@ -218,6 +228,8 @@ class EntityResolver:
                 provenance="automated_merge" if automatic else "human_review", identity_status="active",
                 review_id=review_id, review_method=review_method,
             )
+            # After the graph commit, so the survivor's links include the duplicate's mentions.
+            await self._ensure_embedding({**props, "entity_type": keep["type"]}, verify=True)
             await embeddings_store.set_merge_journal_status(merge_id, "applied")
             return {**merged, "merge_id": merge_id}
 
@@ -269,10 +281,14 @@ class EntityResolver:
                 docs = docs or entity_identity(nodes[duplicate_uuid])["source_doc_ids"]
                 return {"status": "conflict", "merge_id": merge_id,
                         "reindex_doc_ids": sorted(d for d in docs if type(d) is int)}
-            await embeddings_store.restore_merge_embedding(merge_id)
+            # A named duplicate's saved row may hold text of a document purged since, so the loop below
+            # rebuilds it from a supported name. A nameless record keeps its saved row.
+            if not (isinstance(nodes[duplicate_uuid]["properties"].get("name"), str) and nodes[duplicate_uuid]["properties"]["name"].strip()):
+                await embeddings_store.restore_merge_embedding(merge_id)
             for node in nodes.values():
                 props = node["properties"]
-                await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]})
+                await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]},
+                                             verify=True, prune=True)  # the links went back to the duplicate
             await embeddings_store.set_merge_journal_status(merge_id, "reverted")
             return {"status": "reverted", "merge_id": merge_id, "reindex_doc_ids": []}
 
@@ -327,7 +343,7 @@ class EntityResolver:
                         and candidate.get("resolution_status") == "isolated"
                         and candidate.get("source_doc_ids") == [source_doc_id]]
             if len(isolated) == 1:
-                return await self._ensure_embedding(isolated[0])
+                return await self._ensure_embedding({**isolated[0], "name": name})
             eligible = []
             # A quarantined candidate elsewhere in this type must not isolate
             # unrelated incoming identities. Preserve the incoming veto even
@@ -372,7 +388,7 @@ class EntityResolver:
                         source_alias_record(candidate["name"], name, label, source_doc_id, source, span))
                 await graph_store.record_entity_source(candidate["uuid"], source_doc_id,
                                                        identity_hint=identity_hint)
-                return await self._ensure_embedding(candidate)
+                return await self._ensure_embedding({**candidate, "name": name})
             # Ambiguous exact names/aliases are not first-row-wins. A source-local
             # node is reused next time, limiting duplicate growth without guessing.
             props = {"name": name, "entity_type": label, "aliases": [], "alias_records": [],

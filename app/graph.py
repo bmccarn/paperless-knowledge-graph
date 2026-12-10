@@ -637,12 +637,14 @@ class GraphStore:
             result = await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
                                   RETURN properties(n) AS props, labels(n) AS labels""", affected=list(affected))
             await self._preserve_alias_revocations([{"properties": row["props"], "labels": row["labels"]} async for row in result])
-            result = await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
+            await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
                              AND NOT coalesce(n.review_anchor, false)
                              AND size(coalesce(n.source_doc_ids, [])) = 0
                              AND NOT EXISTS { (n)--() }
-                             WITH n, n.uuid AS uuid DELETE n RETURN uuid""", affected=list(affected))
-            await self._delete_entity_embeddings([row["uuid"] async for row in result])
+                             DELETE n""", affected=list(affected))
+            # A surviving entity's vector row can hold text this document wrote, so every affected
+            # entity loses its row; the next document that binds the entity writes it again.
+            await self._delete_entity_embeddings(list(affected))
         async with self.driver.session() as session:
             await session.execute_write(write)
 

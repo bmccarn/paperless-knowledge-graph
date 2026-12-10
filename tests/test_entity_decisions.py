@@ -97,6 +97,13 @@ class MemoryDecisions:
     async def restore_merge_embedding(self, merge_id):
         pass
 
+    async def get_entity_embedding_name(self, entity_uuid):
+        return self.embeddings.get(entity_uuid, (None,))[0]
+
+    async def delete_entity_embeddings(self, entity_uuids):
+        for entity_uuid in entity_uuids:
+            self.embeddings.pop(entity_uuid, None)
+
 
 class MemoryGraph:
     def __init__(self, nodes=()):
@@ -634,7 +641,8 @@ class GraphEntityMergeTests(unittest.IsolatedAsyncioTestCase):
                     await resolver.merge_entities(self.keep, self.remove, review_method="entity_review_api")
             merge_id, = self.journal.journal
             self.assertEqual(self.journal.journal[merge_id]["status"], "pending")
-            for failing in ("unmerge_entities", "restore_merge_embedding"):
+            # A named duplicate's saved row is not restored (see the tests below); the row check after the graph restore can fail.
+            for failing in ("unmerge_entities", "get_entity_embedding_name"):
                 with self.subTest(failing=failing):
                     target = self.store if failing == "unmerge_entities" else self.journal
                     with patch.object(target, failing, AsyncMock(side_effect=ConnectionError("synthetic outage"))):
@@ -645,6 +653,25 @@ class GraphEntityMergeTests(unittest.IsolatedAsyncioTestCase):
             result = await resolver.unmerge_entities(merge_id, review_method="entity_review_api")
         self.assertEqual(result["status"], "reverted")
         self.assertEqual(await self.snapshot(), before)
+
+    async def unmerge_and_count_restores(self, nameless):
+        await self.rich_pair()
+        resolver = resolver_module.EntityResolver()
+        with patch.object(resolver_module, "graph_store", self.store), patch.object(resolver_module, "embeddings_store", self.journal):
+            merge_id = (await resolver.merge_entities(self.keep, self.remove, review_method="entity_review_api"))["merge_id"]
+            if nameless:
+                for node in self.journal.journal[merge_id]["before_image"]["nodes"]:
+                    if node["props"]["uuid"] == self.remove:
+                        node["props"].pop("name")
+            with patch.object(self.journal, "restore_merge_embedding", AsyncMock()) as restore:
+                await resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+        return restore.await_count
+
+    async def test_unmerge_does_not_restore_the_saved_row_of_a_named_duplicate(self):
+        self.assertEqual(await self.unmerge_and_count_restores(nameless=False), 0)
+
+    async def test_unmerge_restores_the_saved_row_of_a_nameless_duplicate(self):
+        self.assertEqual(await self.unmerge_and_count_restores(nameless=True), 1)
 
     async def test_drift_fallback_resets_merged_fields_and_revokes_the_reviewed_alias(self):
         from app.entity_policy import alias_is_quarantined, trusted_aliases

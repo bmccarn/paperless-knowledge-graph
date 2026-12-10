@@ -18,7 +18,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Drift**: Missing, stale, or orphaned derived document state reported by freshness checks. Targeted repair reindexes or purges the affected document IDs.
 
-**Entity**: An extracted person, organization, or other typed concept with a graph UUID; the same entity may be mentioned by several documents.
+**Entity**: An extracted person, organization, or other typed concept with a graph UUID; the same entity may be mentioned by several documents. Purging or holding a document deletes the vector row of every entity that document supported, including entities other documents still support, because the row can hold text the document wrote; the next ingestion that binds the entity writes the row again.
 
 **Entity resolution**: Binding an accepted source identity to a unique compatible canonical identity, provenance-verified alias or explicit source co-reference. Similarity suggests candidates but cannot authorize matching, trusted aliases or merges. Human-reviewed UUID merges are separate from ingestion. The one exception is an automatic merge of an exact-duplicate pair: same `name_key` for a low-risk type, which ingestion would already treat as one identity, or for an `Address`, the same exact address key with a postal code. See `docs/specs/evidence-aware-entity-resolution.md`.
 
@@ -26,7 +26,7 @@ This project derives a searchable knowledge graph and vector index from Paperles
 
 **Entity steward**: A conservative reviewer that records merge, split, or ignore suggestions. Suggestions are distinct from the mutations performed by entity resolution or an explicit merge. Its automatic merge pass is in shadow mode by default: it records `suggest_auto_merge`, with the key that matched, for each exact-duplicate pair that passes the gate and merges nothing. Only the setting `on` lets it merge such a pair, as `auto_merged`, and each merge can be undone from the merge journal. Its agent review can block an automatic merge but never authorize one.
 
-**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures. Ingestion embeds a document's chunks, and its entities, in batched provider requests; an invalid reply fails the document before its completion marker. Resolver-time entity vectors are still requested one by one.
+**Chunk**: A text segment stored with its embedding for retrieval. Raw OCR is stored separately from embedding metadata; generated summary chunks can guide retrieval but cannot certify facts. Chunk count and document count are different measures. Ingestion embeds a document's chunks, and its entities, in batched provider requests; an invalid reply fails the document before its completion marker. Resolver-time entity vectors are still requested one by one, from the name and type only, and fill only a missing row. A stored entity name that no remaining document's mention evidence quotes gets no row when a merge, an undo or the backfill would fill it, because the name may be text of a purged document; the graph entity stays. An undo does not restore a named duplicate's saved vector row for the same reason; it rebuilds the row from the supported name, and a nameless record keeps its saved row.
 
 **Hybrid retrieval**: Combining vector, keyword, and graph evidence for a question, with additional planning and expansion depending on query mode.
 

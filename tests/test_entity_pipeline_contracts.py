@@ -340,6 +340,7 @@ class PipelineDatastoreContracts(unittest.IsolatedAsyncioTestCase):
         self.prefix = "pipeline-contract-" + str(uuid.uuid4()) + "-"
         self.left, self.right = self.prefix + "left", self.prefix + "right"
         self.graph = GraphStore()
+        self.graph.review_store = AsyncMock()  # no PostgreSQL here; a purge clears the vector rows of its entities
         self.graph.driver = AsyncGraphDatabase.driver(local_url("NEO4J_TEST_BOLT"), auth=None)
         self.resolver = FixedResolver({"Example Laboratories": self.left, "Example Labs": self.left,
                                       "Cedar Holdings": self.right, "Cedar Group": self.right})

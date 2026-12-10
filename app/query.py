@@ -867,12 +867,13 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
             result = await task
             yield {"type": "complete", **result}
         finally:
-            if not task.done():
-                if not task.cancelling():  # the question's own deadline has usually cancelled it already
-                    task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):  # the consumer has the failure already
-                    await task
-            elif not task.cancelled():
+            if not task.done() and not task.cancelling():  # the question's own deadline has usually cancelled it already
+                task.cancel()
+            while not task.done():
+                # Joined through repeated cancels: a second cancel must not cut the question's cleanup short.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(task)
+            if not task.cancelled():
                 task.exception()  # retrieved: the consumer has the failure already
 
     # ── Retrieval (TUNED: wider net) ────────────────────────────────

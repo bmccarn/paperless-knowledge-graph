@@ -1186,6 +1186,7 @@ async def query(req: QueryRequest):
     # The response. A worker owns the question, so an expired question answers at its deadline while its cancelled
     # work finishes draining, and shutdown waits for that work like it does for a streamed question.
     outcome = asyncio.get_running_loop().create_future()
+    outcome.add_done_callback(lambda done: done.cancelled() or done.exception())  # an abandoned outcome logs nothing
 
     async def ask():
         events = None
@@ -1227,8 +1228,9 @@ async def query(req: QueryRequest):
             raise
         except Exception:
             logger.exception("Query failed")
-            await _finish_despite_cancel(_fail_attempt(attempt_id))
+            # The caller gets the failure now, even while the save below waits; the Ask page's status read follows it.
             outcome.set_exception(HTTPException(status_code=500, detail=QUERY_FAILED))
+            await _finish_despite_cancel(_fail_attempt(attempt_id))
         finally:
             try:
                 if events is not None:
@@ -1238,6 +1240,7 @@ async def query(req: QueryRequest):
                     outcome.cancel()
 
     worker = _start_background_worker(ask(), eager=attempt_id is not None)
+    worker.add_done_callback(lambda done: outcome.done() or outcome.cancel())  # a worker cancelled before its first step
     try:
         return await asyncio.shield(outcome)
     except asyncio.CancelledError:

@@ -389,9 +389,10 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
                                          base_url="http://synthetic.local", timeout=10) as client:
                 started = time.monotonic()
+                request = asyncio.ensure_future(client.post("/query", json=body))
                 try:
                     # Nothing opens the gate before the response, so a response that waited for the cleanup never comes.
-                    response = await asyncio.wait_for(client.post("/query", json=body), BUDGET + 2)
+                    response = await asyncio.wait_for(asyncio.shield(request), BUDGET + 2)
                     elapsed = time.monotonic() - started
                     self.assertEqual(response.status_code, 500)
                     self.assertEqual(response.json(), {"detail": main.QUERY_FAILED})
@@ -400,9 +401,113 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     self.assert_failed_attempt()  # one failure, saved before the response
                 finally:
                     asyncio.get_running_loop().call_later(0.2, cleanup_gate.set)
+                    await asyncio.gather(request, return_exceptions=True)  # a response that waited ends here, not by hanging
             # Leaving the lifespan now cancels the worker, which is still joining the held cleanup.
         self.assertEqual(events, ["stream drained", ("close", True)])
         self.assert_failed_attempt()  # still exactly one failure
+        self.assertTrue(paperless._client is None)
+
+    async def test_a_second_cancel_while_the_stream_joins_its_question_does_not_cut_the_cleanup_short(self):
+        cleanup_gate, cleaned = asyncio.Event(), []
+
+        async def question(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await cleanup_gate.wait()  # the cancelled question's cleanup is held
+                cleaned.append("cleaned")
+
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "query", question))
+
+        async def consume():
+            async for _ in engine.query_stream("Synthetic question"):
+                pass
+
+        consumer = asyncio.create_task(consume())
+        await asyncio.sleep(0.05)  # the question runs and the stream waits for it
+        consumer.cancel()  # the first cancel lands inside the stream
+        await asyncio.sleep(0.05)
+        consumer.cancel()  # a second one while the stream joins the question
+        await asyncio.sleep(0.05)
+        self.assertFalse(consumer.done())  # still joining
+        cleanup_gate.set()
+        await asyncio.gather(consumer, return_exceptions=True)
+        self.assertEqual(cleaned, ["cleaned"])
+
+    async def test_a_worker_cancelled_before_its_first_step_does_not_leave_post_query_waiting(self):
+        handler = asyncio.create_task(main.query(main.QueryRequest(question="Synthetic question")))
+        await asyncio.sleep(0)  # the handler has started its worker, which has not run yet
+        next(iter(main._background_workers)).cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(handler, 2)
+
+    async def test_an_abandoned_post_query_outcome_leaves_no_unretrieved_exception(self):
+        saving, save_gate, reported = asyncio.Event(), asyncio.Event(), []
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            saving.set()
+            await save_gate.wait()
+
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "_query", AsyncMock(side_effect=RuntimeError("Synthetic failure"))))
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        body = main.QueryRequest(question="Synthetic question", conversation_id=uuid.uuid4(), mode="strict",
+                                 submission_id=uuid.uuid4())
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context.get("message")))
+        try:
+            with self.assertLogs("app.main", "ERROR"):
+                handler = asyncio.create_task(main.query(body))
+                await asyncio.wait_for(saving.wait(), 3)
+            handler.cancel()  # the request is dropped while the failure is being saved
+            await asyncio.sleep(0.05)
+            save_gate.set()
+            await asyncio.gather(handler, return_exceptions=True)
+            for worker in list(main._background_workers):
+                await asyncio.wait_for(worker, 3)
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+        self.assertEqual(reported, [])
+
+    async def test_post_query_answers_at_the_deadline_while_the_failure_save_and_the_cleanup_are_both_held(self):
+        events, reads, cleanup_gate = [], [], asyncio.Event()
+        saving, save_gate, recorded = asyncio.Event(), asyncio.Event(), []
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            saving.set()
+            await save_gate.wait()  # the datastore is slow: the save has begun and has not finished
+            recorded.append((error, state))
+
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        paperless = self.paperless_reading_engine(events, reads, cleanup_gate)
+        body = {"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with self.lifespan_with_a_slow_paperless_read(events, reads, paperless):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                         base_url="http://synthetic.local", timeout=10) as client:
+                started = time.monotonic()
+                request = asyncio.ensure_future(client.post("/query", json=body))
+                try:
+                    response = await asyncio.wait_for(asyncio.shield(request), BUDGET + 2)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(response.status_code, 500)
+                    self.assertEqual(response.json(), {"detail": main.QUERY_FAILED})
+                    self.assertLess(elapsed, BUDGET + 0.4)
+                    self.assertTrue(saving.is_set())  # the save has begun
+                    self.assertEqual(recorded, [])  # and nothing is recorded yet
+                    self.assertEqual(events, [])  # the cancelled read's cleanup is still held too
+                finally:
+                    save_gate.set()
+                    asyncio.get_running_loop().call_later(0.2, cleanup_gate.set)
+                    await asyncio.gather(request, return_exceptions=True)
+            # Leaving the lifespan now cancels the worker, which still owns the cleanup.
+        self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # exactly one failure
+        self.assertEqual(events, ["stream drained", ("close", True)])
         self.assertTrue(paperless._client is None)
 
     async def test_post_query_returns_the_answer_of_a_question_that_finishes_in_time(self):

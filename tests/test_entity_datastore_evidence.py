@@ -599,6 +599,16 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
         self.assertEqual((await self.row(keep))["entity_name"], "Synthetic Supply Inc.")
 
+    async def test_undo_rebuilds_a_row_whose_spelling_lost_its_only_support(self):
+        keep = await self.seed("lost-keep", "Synthetic Supply Incorporated", "Organization", [991711])
+        remove = await self.seed("lost-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(keep, "Synthetic Supply Incorporated")
+        await self.support(remove, "Synthetic Supply Inc.", 991712)  # the only quote of the indexed spelling
+        await self.seed_embedding(keep, "Synthetic Supply Inc.")
+        merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
+        await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+        self.assertEqual((await self.row(keep))["entity_name"], "Synthetic Supply Incorporated")
+
     async def test_merge_counts_the_duplicates_evidence_for_the_survivors_title(self):
         keep = await self.seed("dup-keep", "Synthetic Supply", "Organization", [991711])
         remove = await self.seed("dup-remove", "Synthetic Supplies", "Organization", [991712])

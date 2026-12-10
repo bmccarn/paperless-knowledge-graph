@@ -33,15 +33,15 @@ class EntityResolver:
     async def _ensure_embedding(self, props: dict, *, verify: bool = False, prune: bool = False) -> str:
         """Fill a missing row. A stored name is indexed only when a remaining document supports it (verify).
 
-        With prune, an existing row of an unsupported name is deleted too."""
+        With prune, an existing row whose indexed spelling no remaining document quotes is deleted first.
+        Ingestion indexes the spelling a document quotes, which can differ from the stored name."""
         if not isinstance(props.get("name"), str) or not props["name"].strip():
             return props["uuid"]  # nameless record nodes have no entity vector
+        if prune:
+            indexed = await embeddings_store.get_entity_embedding_name(props["uuid"])
+            if indexed and not await supported_names(graph_store.driver, {props["uuid"]: indexed}):
+                await embeddings_store.delete_entity_embeddings([props["uuid"]])
         if verify and not await supported_names(graph_store.driver, {props["uuid"]: props["name"]}):
-            if prune:
-                # Ingestion indexes the spelling a document quotes, which can differ from the stored name.
-                indexed = await embeddings_store.get_entity_embedding_name(props["uuid"])
-                if not indexed or not await supported_names(graph_store.driver, {props["uuid"]: indexed}):
-                    await embeddings_store.delete_entity_embeddings([props["uuid"]])
             return props["uuid"]
         # No description: it may come from a document that was purged since. Ingestion writes the full row.
         await embeddings_store.store_entity_embedding(

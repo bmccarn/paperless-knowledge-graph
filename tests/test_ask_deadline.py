@@ -543,6 +543,32 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(worker, 3)
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # exactly one failure
 
+    async def test_an_error_during_or_after_the_deadline_is_the_deadlines_failure_but_an_early_error_is_not(self):
+        from app.retry import QuestionDeadlineExceeded
+
+        async def fails_while_cancelled(question, conversation_history, mode):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise RuntimeError("Synthetic failure while the deadline cancels the work")
+
+        async def fails_after_the_deadline(question, conversation_history, mode):
+            time.sleep(BUDGET + 0.15)  # the loop is busy past the deadline, then the question fails on its own
+            raise ValueError("Synthetic empty model reply")
+
+        async def fails_early(question, conversation_history, mode):
+            raise RuntimeError("Synthetic early failure")
+
+        for name, question, expected in (("while cancelled", fails_while_cancelled, QuestionDeadlineExceeded),
+                                          ("after the deadline", fails_after_the_deadline, QuestionDeadlineExceeded),
+                                          ("early", fails_early, RuntimeError)):
+            with self.subTest(failure=name):
+                engine = query_module.QueryEngine()
+                with patch.object(engine, "_query", question):
+                    with self.assertRaises(expected) as caught:
+                        await engine.query("Synthetic question")
+                self.assertIs(type(caught.exception), expected)
+
     async def test_post_query_saves_an_ordinary_failure_before_it_answers(self):
         saving, save_gate, recorded = asyncio.Event(), asyncio.Event(), []
 

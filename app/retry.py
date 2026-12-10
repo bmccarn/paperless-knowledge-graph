@@ -63,10 +63,11 @@ def one_model_deadline(method):
         try:
             async with scope:
                 result = await method(*args, **kwargs)
-        except TimeoutError:
-            if not scope.expired():
-                raise
-            raise expired() from None
+        except Exception as exc:
+            # An error raised while the deadline cancelled the work, or after it passed, is the deadline's failure.
+            if scope.expired() or loop.time() >= deadline:
+                raise expired() from exc
+            raise
         if loop.time() >= deadline:
             raise expired()
         return result

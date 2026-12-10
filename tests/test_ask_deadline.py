@@ -462,10 +462,10 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("app.main", "ERROR"):
                 handler = asyncio.create_task(main.query(body))
                 await asyncio.wait_for(saving.wait(), 3)
-            handler.cancel()  # the request is dropped while the failure is being saved
+            self.assertTrue(handler.cancel())  # the request is dropped while the failure is being saved
             await asyncio.sleep(0.05)
             save_gate.set()
-            await asyncio.gather(handler, return_exceptions=True)
+            self.assertIsInstance((await asyncio.gather(handler, return_exceptions=True))[0], asyncio.CancelledError)
             for worker in list(main._background_workers):
                 await asyncio.wait_for(worker, 3)
             gc.collect()
@@ -509,6 +509,35 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # exactly one failure
         self.assertEqual(events, ["stream drained", ("close", True)])
         self.assertTrue(paperless._client is None)
+
+    async def test_post_query_saves_an_ordinary_failure_before_it_answers(self):
+        saving, save_gate, recorded = asyncio.Event(), asyncio.Event(), []
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            saving.set()
+            await save_gate.wait()
+            recorded.append((error, state))
+
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "_query", AsyncMock(side_effect=RuntimeError("Synthetic failure"))))
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        body = {"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://synthetic.local",
+                                     timeout=10) as client:
+            with self.assertLogs("app.main", "ERROR"):
+                request = asyncio.ensure_future(client.post("/query", json=body))
+                try:
+                    await asyncio.wait_for(saving.wait(), 3)
+                    done, _ = await asyncio.wait({request}, timeout=0.3)
+                    # The failure is not saved yet, so a retry could still meet its running attempt: no 500 until it is.
+                    self.assertEqual(done, set())
+                finally:
+                    save_gate.set()
+                response = await asyncio.wait_for(request, 3)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])
 
     async def test_post_query_returns_the_answer_of_a_question_that_finishes_in_time(self):
         engine = query_module.QueryEngine()

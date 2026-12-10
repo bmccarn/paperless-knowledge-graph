@@ -1190,6 +1190,7 @@ async def query(req: QueryRequest):
 
     async def ask():
         events = None
+        expired = False
         try:
             history = conv_history
             if conv_id and attempt_id is None:
@@ -1199,6 +1200,7 @@ async def query(req: QueryRequest):
             events = query_engine.query_stream(req.question, conversation_history=history, model_override=req.model, mode=req.mode)
             async for event in events:
                 if event.get("type") == "expired":
+                    expired = True
                     raise TimeoutError("The question's time budget ended")
                 if event.get("type") == "complete":
                     result = {key: value for key, value in event.items() if key != "type"}
@@ -1228,9 +1230,12 @@ async def query(req: QueryRequest):
             raise
         except Exception:
             logger.exception("Query failed")
-            # The caller gets the failure now, even while the save below waits; the Ask page's status read follows it.
-            outcome.set_exception(HTTPException(status_code=500, detail=QUERY_FAILED))
-            await _finish_despite_cancel(_fail_attempt(attempt_id))
+            failure = HTTPException(status_code=500, detail=QUERY_FAILED)
+            if expired:
+                outcome.set_exception(failure)  # the deadline is answered now, even while the save below waits
+            await _finish_despite_cancel(_fail_attempt(attempt_id))  # any other failure is saved before the 500
+            if not outcome.done():
+                outcome.set_exception(failure)
         finally:
             try:
                 if events is not None:

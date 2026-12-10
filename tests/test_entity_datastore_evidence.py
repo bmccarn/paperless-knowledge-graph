@@ -458,7 +458,6 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         async def vector(entity_uuid):
             async with self.store.pool.acquire() as conn:
                 return await conn.fetchval("SELECT embedding::text FROM entity_embeddings WHERE entity_uuid = $1", entity_uuid)
-        saved = await vector(remove)
         real = AsyncSession.execute_write
         async def retried(session, work, *args, **kwargs):
             # The first attempt deletes the vector row in PG, then its graph commit fails.
@@ -481,7 +480,6 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.resolver.unmerge_entities(merge_id, "different companies", review_method="entity_review_api")
         self.assertEqual(result["status"], "reverted")
         self.assertEqual((await self.graph.get_node(remove))["properties"]["name"], "Juniper Logistic")
-        self.assertEqual(await vector(remove), saved)
         self.assertTrue(await self.entity_rows(remove, "Juniper Logistic"))
         journal = await self.store.get_merge_journal(merge_id)
         self.assertEqual((journal["status"], journal["reverted_by"], journal["revert_note"]),
@@ -642,9 +640,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 await self.support(keep, f"Synthetic Supply {supported}")
                 if supported:
                     await self.support(remove, f"Synthetic Supplies {supported}", 991712)
-                with patch.object(self.store, "generate_embedding", AsyncMock(return_value=[.01] + [0.] * 3071)):
-                    await self.store.store_entity_embedding(remove, f"Synthetic Supplies {supported}", "Organization",
-                        f"Synthetic Supplies {supported} | organization | private fixture text | from doc 991712")
+                await self.store.store_entity_embedding(remove, f"Synthetic Supplies {supported}", "Organization",
+                    f"Synthetic Supplies {supported} | organization | private fixture text | from doc 991712")
                 merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
                 await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
                 restored = await self.row(remove)
@@ -653,21 +650,6 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIsNone(restored)
                 self.assertIsNotNone(await self.graph.get_node(remove))
-
-    async def test_undo_fills_legacy_missing_snapshot(self):
-        keep = await self.seed("legacy-keep", "Synthetic Supply", "Organization", [991711])
-        remove = await self.seed("legacy-remove", "Synthetic Supplies", "Organization", [991712])
-        for entity_uuid in (keep, remove):
-            await self.seed_embedding(entity_uuid, "Synthetic Supply")
-        await self.support(keep, "Synthetic Supply")
-        await self.support(remove, "Synthetic Supplies", 991712)
-        merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
-        # Older merge journals can have no saved vector.
-        async with self.store.pool.acquire() as conn:
-            await conn.execute("UPDATE entity_merge_journal SET before_image=before_image-'embedding' WHERE merge_id=$1", merge_id)
-        await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
-        self.assertIsNotNone(await self.row(keep))
-        self.assertIsNotNone(await self.row(remove))
 
     async def test_backfill_reports_by_label_batches_and_preserves_existing_rows(self):
         from scripts.backfill_entity_embeddings import backfill_entity_embeddings

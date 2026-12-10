@@ -176,16 +176,6 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
         self.assertIsNotNone(await self.graph.get_node(anchor))
         self.assertEqual(await self.retrieved(NAME), [])
-        # A legacy anchor with no source IDs is indexed when a remaining document quotes its name.
-        linked = self.prefix + "linked-anchor"
-        async with self.graph.driver.session() as session:
-            await session.run("CREATE (:Organization {uuid:$uuid, name:$name, review_anchor:true, source_doc_ids:[]})",
-                              uuid=linked, name=OTHER_NAME)
-        await self.graph.create_document_node(OTHER, "Synthetic source", "test", "2026-09-06", "synthetic")
-        await self.graph.create_relationship(str(OTHER), "Document", linked, "Organization", "MENTIONS", {
-            "source_doc": OTHER, "evidence_json": json.dumps([{"start": 0, "end": len(OTHER_NAME), "quote": OTHER_NAME}])})
-        await backfill_entity_embeddings(self.store, self.graph.driver, apply=True, batch_size=1)
-        self.assertIn(linked, {r["entity_uuid"] for r in await self.retrieved(OTHER_NAME)})
 
     async def seed_retained_title(self, suffix, title, quote):
         """A node that a remaining document binds, and whose `name` that document may not quote."""

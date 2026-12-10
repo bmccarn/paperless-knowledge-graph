@@ -605,6 +605,10 @@ class EmbeddingsStore:
         async with self.pool.acquire() as conn:
             await conn.execute("DELETE FROM document_embeddings WHERE document_id = $1", doc_id)
 
+    async def get_entity_embedding_name(self, entity_uuid: str) -> str | None:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval("SELECT entity_name FROM entity_embeddings WHERE entity_uuid = $1", entity_uuid)
+
     async def delete_entity_embeddings(self, entity_uuids: list[str]):
         async with self.pool.acquire() as conn:
             await conn.execute("DELETE FROM entity_embeddings WHERE entity_uuid = ANY($1::text[])", entity_uuids)

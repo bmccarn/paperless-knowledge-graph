@@ -97,6 +97,9 @@ class MemoryDecisions:
     async def restore_merge_embedding(self, merge_id):
         pass
 
+    async def get_entity_embedding_name(self, entity_uuid):
+        return self.embeddings.get(entity_uuid, (None,))[0]
+
     async def delete_entity_embeddings(self, entity_uuids):
         for entity_uuid in entity_uuids:
             self.embeddings.pop(entity_uuid, None)

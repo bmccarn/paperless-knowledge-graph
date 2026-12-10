@@ -38,7 +38,10 @@ class EntityResolver:
             return props["uuid"]  # nameless record nodes have no entity vector
         if verify and not await supported_names(graph_store.driver, {props["uuid"]: props["name"]}):
             if prune:
-                await embeddings_store.delete_entity_embeddings([props["uuid"]])
+                # Ingestion indexes the spelling a document quotes, which can differ from the stored name.
+                indexed = await embeddings_store.get_entity_embedding_name(props["uuid"])
+                if not indexed or not await supported_names(graph_store.driver, {props["uuid"]: indexed}):
+                    await embeddings_store.delete_entity_embeddings([props["uuid"]])
             return props["uuid"]
         # No description: it may come from a document that was purged since. Ingestion writes the full row.
         await embeddings_store.store_entity_embedding(

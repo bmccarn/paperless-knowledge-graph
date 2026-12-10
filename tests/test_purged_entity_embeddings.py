@@ -217,14 +217,6 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
         self.assertTrue([r for r in await self.retrieved("Holdings") if r["entity_uuid"] == node])
 
-    async def test_merge_indexes_the_survivors_title_only_when_a_remaining_document_quotes_it(self):
-        for suffix, title, quote, expected in (("kept", "Hollowmere Annex", "Hollowmere Annex signed.", True),
-                                               ("dropped", "Private Retained Title", "Hollowmere Trust signed.", False)):
-            with self.subTest(title=title):
-                keep = await self.seed_retained_title(suffix, title, quote)
-                await self.resolver._ensure_embedding({"uuid": keep, "name": title, "entity_type": "Organization"}, verify=True)
-                self.assertEqual(bool([r for r in await self.retrieved(title) if r["entity_uuid"] == keep]), expected)
-
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
         await self.ingest(SECOND, [(NAME, "shared")])

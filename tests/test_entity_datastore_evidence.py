@@ -583,6 +583,22 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.row(keep))
         self.assertIsNone(await self.row(remove))
 
+    async def test_merge_leaves_the_survivor_without_a_row_when_no_document_quotes_its_title(self):
+        keep = await self.seed("unquoted-keep", "Synthetic Supply", "Organization", [991711])
+        remove = await self.seed("unquoted-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
+        self.assertIsNotNone(await self.graph.get_node(keep))
+        self.assertIsNone(await self.row(keep))
+
+    async def test_undo_keeps_a_live_row_that_a_document_supports_under_another_spelling(self):
+        keep = await self.seed("spelling-keep", "Synthetic Supply Incorporated", "Organization", [991711])
+        remove = await self.seed("spelling-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(keep, "Synthetic Supply Inc.")  # the quote and the indexed name differ from the stored name
+        await self.seed_embedding(keep, "Synthetic Supply Inc.")
+        merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
+        await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+        self.assertEqual((await self.row(keep))["entity_name"], "Synthetic Supply Inc.")
+
     async def test_merge_counts_the_duplicates_evidence_for_the_survivors_title(self):
         keep = await self.seed("dup-keep", "Synthetic Supply", "Organization", [991711])
         remove = await self.seed("dup-remove", "Synthetic Supplies", "Organization", [991712])

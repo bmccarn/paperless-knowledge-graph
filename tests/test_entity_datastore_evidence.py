@@ -454,6 +454,7 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.graph.create_relationship(remove, "Organization", keep, "Organization", "PARTNERS_WITH", {"source_doc": 991712})
         for entity_uuid, name in ((keep, "Juniper Logistics"), (remove, "Juniper Logistic")):
             await self.seed_embedding(entity_uuid, name)
+        await self.support(remove, "Juniper Logistic", 991712)
         async def vector(entity_uuid):
             async with self.store.pool.acquire() as conn:
                 return await conn.fetchval("SELECT embedding::text FROM entity_embeddings WHERE entity_uuid = $1", entity_uuid)
@@ -475,7 +476,7 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 listed = (await client.get("/entity-review/merges", params={
                     "since": "2026-01-01T00:00:00Z", "method": "entity_review_api", "status": "applied"})).json()["merges"]
         self.assertEqual([(row["merge_id"], row["primary_name"], row["duplicate_name"], row["edge_count"]) for row in listed],
-                         [(merge_id, "Juniper Logistics", "Juniper Logistic", 1)])
+                         [(merge_id, "Juniper Logistics", "Juniper Logistic", 2)])  # the link and the supporting mention
         self.assertNotIn("before_image", listed[0])
         result = await self.resolver.unmerge_entities(merge_id, "different companies", review_method="entity_review_api")
         self.assertEqual(result["status"], "reverted")
@@ -581,6 +582,33 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
         self.assertIsNotNone(await self.row(keep))
         self.assertIsNone(await self.row(remove))
+
+    async def test_merge_counts_the_duplicates_evidence_for_the_survivors_title(self):
+        keep = await self.seed("dup-keep", "Synthetic Supply", "Organization", [991711])
+        remove = await self.seed("dup-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(remove, "Synthetic Supply", 991712)  # only the duplicate's document quotes the survivor's title
+        await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
+        self.assertIsNotNone(await self.row(keep))
+
+    async def test_undo_rebuilds_a_saved_row_from_a_supported_name(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                keep = await self.seed(f"undo-keep-{supported}", f"Synthetic Supply {supported}", "Organization", [991711])
+                remove = await self.seed(f"undo-remove-{supported}", f"Synthetic Supplies {supported}", "Organization", [991712])
+                await self.support(keep, f"Synthetic Supply {supported}")
+                if supported:
+                    await self.support(remove, f"Synthetic Supplies {supported}", 991712)
+                with patch.object(self.store, "generate_embedding", AsyncMock(return_value=[.01] + [0.] * 3071)):
+                    await self.store.store_entity_embedding(remove, f"Synthetic Supplies {supported}", "Organization",
+                        f"Synthetic Supplies {supported} | organization | private fixture text | from doc 991712")
+                merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
+                await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+                restored = await self.row(remove)
+                if supported:
+                    self.assertEqual(restored["content"], f"Synthetic Supplies {supported}")  # name only, no saved text
+                else:
+                    self.assertIsNone(restored)
+                self.assertIsNotNone(await self.graph.get_node(remove))
 
     async def test_undo_fills_legacy_missing_snapshot(self):
         keep = await self.seed("legacy-keep", "Synthetic Supply", "Organization", [991711])

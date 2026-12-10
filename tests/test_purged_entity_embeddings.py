@@ -209,6 +209,14 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r for r in await self.retrieved("Private Retained Title") if r["entity_uuid"] == unsupported], [])
         self.assertIsNotNone(await self.graph.get_node(unsupported))  # the graph entity stays
 
+    async def test_a_decomposed_quote_supports_the_same_title(self):
+        from scripts.backfill_entity_embeddings import backfill_entity_embeddings
+        import unicodedata
+        title = "Caf\u00e9 Holdings"
+        node = await self.seed_retained_title("accent", title, unicodedata.normalize("NFD", title) + " signed.")
+        await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
+        self.assertTrue([r for r in await self.retrieved("Holdings") if r["entity_uuid"] == node])
+
     async def test_merge_indexes_the_survivors_title_only_when_a_remaining_document_quotes_it(self):
         for suffix, title, quote, expected in (("kept", "Hollowmere Annex", "Hollowmere Annex signed.", True),
                                                ("dropped", "Private Retained Title", "Hollowmere Trust signed.", False)):

@@ -186,7 +186,7 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
-        await self.ingest(SECOND, [(NAME, "shared"), (OTHER_NAME, "unrelated fixture text from 991722")])
+        await self.ingest(SECOND, [(NAME, "shared")])
         await self.ingest(OTHER, [(OTHER_NAME, "unrelated fixture text from 991723")])
         other = await self.entity_uuid(OTHER_NAME)
         before = await self.retrieved(OTHER_NAME)

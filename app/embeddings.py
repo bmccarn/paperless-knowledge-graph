@@ -5,9 +5,7 @@ from contextvars import ContextVar
 
 from app.async_ownership import owned_call
 import json
-import math
 import re
-import struct
 from typing import Optional
 
 import asyncpg
@@ -308,13 +306,16 @@ def table_header_chunks(content: str, raw_chunks: list[str]) -> dict[int, int | 
     return result
 
 
+# The largest magnitude pgvector's float32 parser accepts; the next double up is refused as out of range.
+VECTOR_VALUE_LIMIT = 3.4028235677973366e38
+
+
 def is_vector_value_list(vector) -> bool:
-    """Whether every component is a number that pgvector stores: finite, and a float32 once rounded."""
+    """Whether every component is a number that pgvector stores: finite and within float32 range."""
     try:
-        struct.pack(f"<{len(vector)}f", *vector)  # OverflowError above float32; struct.error for a non-number
-    except (OverflowError, struct.error, TypeError):
+        return all(not isinstance(v, bool) and abs(v) <= VECTOR_VALUE_LIMIT for v in vector)  # NaN and inf fail the bound
+    except TypeError:
         return False
-    return not any(isinstance(v, bool) or not math.isfinite(v) for v in vector)
 
 
 def entity_embedding_text(name: str, entity_type: str = "", description: str = "",

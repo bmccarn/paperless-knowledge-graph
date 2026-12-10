@@ -103,7 +103,7 @@ def component(value, row=0, position=3):
 # pgvector refuses each of these: overflow past float32, NaN and infinity. A boolean or a string is not a number.
 BAD_COMPONENTS = [1e39, -1e39, 3.4028236e38, float("nan"), float("inf"), float("-inf"), True, "1.5", None, 10 ** 400]
 # pgvector stores each of these: zero, an integer, underflow, a denormal and the float32 maximum.
-GOOD_COMPONENTS = [0, -0.0, 3, 1e-50, 1.5e-45, 3.4028234663852886e38, -3.4028234663852886e38]
+GOOD_COMPONENTS = [0, -0.0, 3, 1e-50, 1.5e-45, 3.4028234663852886e38, -3.4028234663852886e38, 3.4028235677973366e38]
 
 
 class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):

@@ -11,7 +11,7 @@ from tests.runtime import configure_test_environment
 configure_test_environment()
 from tests.test_storage_integrity import local_url
 from app import entity_resolver as resolver_module, pipeline
-from app.embeddings import EmbeddingsStore, INIT_SQL, entity_embedding_text
+from app.embeddings import EmbeddingsStore, INIT_SQL, VECTOR_VALUE_LIMIT, entity_embedding_text, is_vector_value_list
 from app.entity_bindings import DocumentBindings, ResolvedEntity
 from app.graph import GraphStore
 from tests.test_embedding_batching import ProviderFixture, component, vector_for
@@ -59,6 +59,8 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         await self.store.delete_doc_hash(DOC)
         await self.store.delete_document_embeddings(DOC)
         await self.store.delete_extraction_failure(DOC)
+        async with self.store.pool.acquire() as conn:
+            await conn.execute("DELETE FROM entity_merge_journal WHERE starts_with(merge_id, $1)", self.prefix)
 
     async def asyncTearDown(self):
         await self.forget_document()
@@ -276,6 +278,18 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
             result = await session.run("MATCH (n) WHERE n.display_name IN ['Policy KT-9030 · Auto', 'LDL cholesterol 131 mg/dL'] "
                                        "AND n.uuid STARTS WITH $prefix RETURN count(n) AS n", prefix=self.prefix)
             self.assertEqual((await result.single())["n"], 2)
+
+    async def test_the_validator_agrees_with_pgvector_on_every_boundary_value(self):
+        import math
+        async with self.store.pool.acquire() as conn:
+            for value in (0, -0.0, 3, 1e-50, 1.5e-45, VECTOR_VALUE_LIMIT, -VECTOR_VALUE_LIMIT, math.nextafter(VECTOR_VALUE_LIMIT, math.inf),
+                          -math.nextafter(VECTOR_VALUE_LIMIT, math.inf), 3.4028236e38, 1e39, float("nan"), float("inf"), float("-inf")):
+                try:
+                    await conn.fetchval("SELECT $1::text::vector", str([value, 1.0]))
+                    stored = True
+                except asyncpg.PostgresError:
+                    stored = False
+                self.assertEqual(is_vector_value_list([value, 1.0]), stored, repr(value))
 
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)

@@ -13,6 +13,7 @@ from rapidfuzz import fuzz
 from app.config import settings
 from app.retry import retry_db
 from app.relationship_support import merge_support_properties, support_records
+from app.record_names import record_display_name, record_label
 from app.graph_fields import EVIDENCE_TYPES, HUB_LINKS, link_support, owner_matches
 from app.relationship_families import FAMILIES, classify_relationship
 
@@ -65,6 +66,21 @@ def _canonical(value) -> str:
     return json.dumps(value, sort_keys=True)
 
 
+def _comparable(image: dict) -> str:
+    """An image as canonical JSON without `display_name`, a field derived from other fields that a backfill may add later."""
+    return _canonical({**image, "nodes": [{**n, "props": {k: v for k, v in n["props"].items() if k != "display_name"}}
+                                          for n in image["nodes"]]})
+
+
+def _restored_props(node: dict) -> dict:
+    """A journaled node's properties, plus the display name its fields give a record (an older merge has none to restore)."""
+    props = dict(node["props"])
+    kind = record_label(node["labels"])
+    if kind and "display_name" not in props and not props.get("name") and (name := record_display_name(kind, props)):
+        props["display_name"] = name
+    return props
+
+
 async def _entity_image(tx, uuids: list[str]) -> tuple[dict, dict]:
     """Nodes and incident edges as exact JSON, plus endpoint key -> elementId."""
     result = await tx.run("""MATCH (n) WHERE n.uuid IN $uuids
@@ -94,7 +110,7 @@ async def _entity_image(tx, uuids: list[str]) -> tuple[dict, dict]:
 
 def _merge_risk_flags(primary: dict, duplicate: dict, edges: list[dict]) -> list[str]:
     from app.entity_policy import extract_identifiers
-    skip = {"uuid", "name", "source_doc_ids", *MERGED_LIST_FIELDS}
+    skip = {"uuid", "name", "display_name", "source_doc_ids", *MERGED_LIST_FIELDS}
     flags = []
     if set(primary.get("source_doc_ids") or []) & set(duplicate.get("source_doc_ids") or []):
         flags.append("shared_source_document")
@@ -470,7 +486,7 @@ class GraphStore:
         async with self.driver.session() as session:
             result = await session.run("""
                 MATCH (n {uuid: $uuid}) WHERE NOT n:Document
-                RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels LIMIT 1
+                RETURN n.uuid AS uuid, coalesce(n.name, n.display_name) AS name, labels(n) AS labels LIMIT 1
                 """, uuid=node_uuid)
             record = await result.single()
             return dict(record) if record else None
@@ -771,6 +787,10 @@ class GraphStore:
                 for source_node in nodes:
                     for alias in trusted_aliases(source_node["props"], kind, -1, ""):
                         records.append(json.dumps(human_alias_record(primary["props"]["name"], alias, kind, review_id, review_method=review_method), sort_keys=True))
+            # A record's display name follows the surviving fields, not whichever node had one.
+            props.pop("display_name", None)
+            if (kind := record_label(primary["labels"])) and (name := record_display_name(kind, props)):
+                props["display_name"] = name
             props["alias_records"] = list(dict.fromkeys(records))
             props["identity_hints"] = sorted({value for node in nodes for value in node["props"].get("identity_hints", [])})
 
@@ -834,10 +854,10 @@ class GraphStore:
             await tx.run("MATCH (n) WHERE n.uuid IN $uuids SET n.uuid = n.uuid", uuids=[primary_uuid, duplicate_uuid])
             current, ids = await _entity_image(tx, [primary_uuid, duplicate_uuid])
             if any(node["props"].get("uuid") == duplicate_uuid for node in current["nodes"]):
-                if _canonical(current) == _canonical({k: before[k] for k in ("nodes", "edges")}):
+                if _comparable(current) == _comparable({k: before[k] for k in ("nodes", "edges")}):
                     return "already_restored"
                 raise MergeDrift("The duplicate entity exists again in another state")
-            if not after or _canonical(current) != _canonical(after):
+            if not after or _comparable(current) != _comparable(after):
                 raise MergeDrift("The surviving entity changed after the merge")
             duplicate_key = _canonical({"uuid": duplicate_uuid})
             if any(_canonical(edge[end]) not in ids and _canonical(edge[end]) != duplicate_key
@@ -848,12 +868,12 @@ class GraphStore:
             for node in before["nodes"]:
                 if node["props"]["uuid"] == primary_uuid:
                     await tx.run("MATCH (n) WHERE elementId(n) = $id SET n = $props",
-                                 id=ids[_canonical({"uuid": primary_uuid})], props=node["props"])
+                                 id=ids[_canonical({"uuid": primary_uuid})], props=_restored_props(node))
                     continue
                 if not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", label) for label in node["labels"]):
                     raise ValueError("Invalid journaled entity label")
                 result = await tx.run(f"CREATE (n:{':'.join(node['labels'])}) SET n = $props RETURN elementId(n) AS id",
-                                      props=node["props"])
+                                      props=_restored_props(node))
                 ids[duplicate_key] = (await result.single(strict=True))["id"]
             by_type = defaultdict(list)
             for edge in before["edges"]:
@@ -876,7 +896,8 @@ class GraphStore:
         without writing, when the survivor is gone or the duplicate exists again.
         """
         primary_uuid, duplicate_uuid = journal["primary_uuid"], journal["duplicate_uuid"]
-        before = next(n["props"] for n in journal["before_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
+        survivor = next(n for n in journal["before_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
+        before = survivor["props"]
         after = next(n["props"] for n in journal["after_image"]["nodes"] if n["props"]["uuid"] == primary_uuid)
 
         async def write(tx):
@@ -886,7 +907,8 @@ class GraphStore:
             if duplicate_uuid in current or primary_uuid not in current:
                 return False
             await tx.run("MATCH (n) WHERE n.uuid = $uuid SET n = $props", uuid=primary_uuid,
-                         props=_three_way_fields(before, after, current[primary_uuid]))
+                         props=_restored_props({"labels": survivor["labels"],
+                                                "props": _three_way_fields(before, after, current[primary_uuid])}))
             return True
 
         async with self.driver.session() as session:
@@ -907,7 +929,7 @@ class GraphStore:
             raise ValueError("Search offset must be nonnegative")
         orders = {
             "relevance": "score",
-            "title": "toLower(coalesce(toStringOrNull(n.title), toStringOrNull(n.name), ''))",
+            "title": "toLower(coalesce(toStringOrNull(n.title), toStringOrNull(n.name), toStringOrNull(n.display_name), ''))",
             "date": _DATE_SORT_KEY,
             "doc_type": "coalesce(toStringOrNull(n.doc_type), 'unknown')",
             "paperless_id": "n.paperless_id",
@@ -939,6 +961,7 @@ class GraphStore:
             WITH n, toLower(
                 coalesce(toStringOrNull(n.title), '') + ' ' +
                 coalesce(toStringOrNull(n.name), '') + ' ' +
+                coalesce(toStringOrNull(n.display_name), '') + ' ' +
                 coalesce(toStringOrNull(n.doc_type), '') + ' ' +
                 coalesce(toStringOrNull(n.date), '') + ' ' +
                 coalesce(toStringOrNull(n.paperless_id), '') + ' ' +
@@ -965,11 +988,11 @@ class GraphStore:
                 facets = {item["type"]: item["count"] for item in (record["doc_types"] if record else [])}
             fields = f""", {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
                 CASE WHEN size($terms) = 0 OR any(term IN $terms WHERE toLower(coalesce(
-                         toStringOrNull(n.name), toStringOrNull(n.title), '')) CONTAINS term) THEN null
+                         toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '')) CONTAINS term) THEN null
                      ELSE head([alias IN coalesce(n.aliases, []) WHERE any(term IN $terms WHERE
                          toLower(coalesce(toStringOrNull(alias), '')) CONTAINS term) | toStringOrNull(alias)])
                 END AS matched_alias""" if graph_fields else ""
-            order = ("evidence_doc_count DESC, toLower(coalesce(toStringOrNull(n.name), toStringOrNull(n.title), '')) ASC"
+            order = ("evidence_doc_count DESC, toLower(coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '')) ASC"
                      if documents else f"{orders[sort]} {direction.upper()}")
             result = await session.run(match + f"""
                 WITH n, score
@@ -1017,7 +1040,7 @@ class GraphStore:
             result = await session.run(f"""
                 MATCH (n) WHERE NOT n:Document AND n.uuid IS NOT NULL
                 RETURN n.uuid AS id, head(labels(n)) AS label,
-                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), '') AS name,
+                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '') AS name,
                        {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
                        COUNT {{ (n)-[r]-() WHERE NOT type(r) IN $evidence }} AS link_count,
                        COUNT {{ (n)-[r]-(m) WHERE NOT m:Document AND m.uuid IS NOT NULL
@@ -1079,8 +1102,8 @@ class GraphStore:
                 WHERE a.uuid IS NOT NULL AND b.uuid IS NOT NULL AND NOT a:Document AND NOT b:Document
                       AND a <> b AND NOT type(r) IN $evidence
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props,
-                       head(labels(a)) AS source_label, coalesce(toStringOrNull(a.name), toStringOrNull(a.title), '') AS source_name,
-                       head(labels(b)) AS target_label, coalesce(toStringOrNull(b.name), toStringOrNull(b.title), '') AS target_name
+                       head(labels(a)) AS source_label, coalesce(toStringOrNull(a.name), toStringOrNull(a.title), toStringOrNull(a.display_name), '') AS source_name,
+                       head(labels(b)) AS target_label, coalesce(toStringOrNull(b.name), toStringOrNull(b.title), toStringOrNull(b.display_name), '') AS target_name
                 ORDER BY elementId(r)
             """, evidence=EVIDENCE_TYPES)
             # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
@@ -1139,7 +1162,7 @@ class GraphStore:
                 MATCH (d:Document)-[:MENTIONS]-(n)
                 WHERE d.paperless_id IS NOT NULL AND n.uuid IS NOT NULL AND NOT n:Document
                 RETURN DISTINCT d.paperless_id AS doc_id, n.uuid AS entity, head(labels(n)) AS label,
-                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), '') AS name
+                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '') AS name
             """)
             rows = {f"{row['doc_id']}~{row['entity']}": dict(row) async for row in result}
         keys = sorted(rows)
@@ -1162,7 +1185,7 @@ class GraphStore:
         owner_status, owner, matches = await self.get_owner_matches()
         fields = await self.get_node_fields(list(dict.fromkeys([focus_id, *neighbor_ids])), owner)
         focus = {"id": focus_id, "label": node["labels"][0],
-                 "name": node["properties"].get("name") or node["properties"].get("title", ""),
+                 "name": _display(node["properties"]),
                  "aliases": node["properties"].get("aliases") or [], **fields[focus_id]}
         document_ids = set(node["properties"].get("source_doc_ids") or [])
         if "Document" in node["labels"]:
@@ -1182,7 +1205,7 @@ class GraphStore:
                 "records": [{"doc_id": doc_id, "inferred": records[doc_id]["inferred"],
                              "confidence": records[doc_id].get("confidence")} for doc_id in sorted(records)],
                 "neighbor": {"id": neighbor_id, "label": rel["neighbor_labels"][0],
-                             "name": neighbor.get("name") or neighbor.get("title", ""),
+                             "name": _display(neighbor),
                              **{key: value for key, value in fields[neighbor_id].items() if key != "is_hub"}},
             })
         async with self.driver.session() as session:
@@ -1510,7 +1533,7 @@ class GraphStore:
                     WITH collect({{p: p, weights: weights, inferred: inferred, keys: keys, weakest: weakest}}) AS rows
                     RETURN size(rows) AS checked, [row IN rows[..$k] | {{
                         nodes: [x IN nodes(row.p) | {{id: x.uuid, label: head(labels(x)),
-                                                      name: coalesce(x.name, x.title, '')}}],
+                                                      name: coalesce(x.name, x.title, x.display_name, '')}}],
                         links: [i IN range(0, size(row.keys) - 1) | {{
                             key: row.keys[i], source: startNode(relationships(row.p)[i]).uuid,
                             type: type(relationships(row.p)[i]), target: endNode(relationships(row.p)[i]).uuid,
@@ -1526,7 +1549,7 @@ class GraphStore:
             # With no path, the response still names both ends, so the path view can show them.
             ends = [] if found else [row.data() async for row in await session.run("""
                 MATCH (n) WHERE n.uuid IN $ids AND NOT n:Document
-                RETURN n.uuid AS id, head(labels(n)) AS label, coalesce(n.name, n.title, '') AS name
+                RETURN n.uuid AS id, head(labels(n)) AS label, coalesce(n.name, n.title, n.display_name, '') AS name
                 """, ids=[a, b])]
         found.sort(key=lambda p: (-p["weakest"], p["length"], p["inferred"], [l["key"] for l in p["links"]]))
         found = found[:k]
@@ -1556,6 +1579,11 @@ PATH_CANDIDATES = 1000
 _INFERRED = """(CASE WHEN size(coalesce(r.support_records, [])) > 0
     THEN none(s IN r.support_records WHERE s CONTAINS '"inferred": false')
     ELSE coalesce(r.inferred, false) OR coalesce(r.implied, false) END)"""
+
+
+def _display(props: dict) -> str:
+    """The name a page shows: a record node has only its stored `display_name`."""
+    return props.get("name") or props.get("title") or props.get("display_name") or ""
 
 
 def _sanitize_rel_type(rel_type: str) -> str:

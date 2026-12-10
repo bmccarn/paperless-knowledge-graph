@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Report named entity nodes without vector rows; --apply inserts only missing rows.
 
+A record node (MedicalResult, FinancialItem, InsurancePolicy, Contract, Address) has no `name`.
+Its name and embedding text come from its fields, computed here and never written to Neo4j.
+
 Run from the repository root with python -m scripts.backfill_entity_embeddings.
 Dry run by default. Read PGPASSWORD and NEO4J_PASSWORD from the environment.
 Embedding requests use LITELLM_URL, LITELLM_API_KEY and EMBEDDING_MODEL.
@@ -16,6 +19,7 @@ from types import SimpleNamespace
 import asyncpg
 from neo4j import AsyncGraphDatabase
 
+from app.record_names import record_description, record_display_name, record_label
 
 
 async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batch_size: int = 100) -> dict:
@@ -29,7 +33,7 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             result = await session.run("""
                 MATCH (n) WHERE NOT n:Document AND n.uuid > $after
                   AND NOT (coalesce(n.review_anchor, false) AND size(coalesce(n.source_doc_ids, [])) = 0 AND NOT EXISTS { (n)--() })
-                RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels,
+                RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, properties(n) AS props,
                        coalesce(n.entity_type, labels(n)[0]) AS entity_type
                 ORDER BY n.uuid LIMIT $limit
                 """, after=after, limit=batch_size)
@@ -37,6 +41,13 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
         if not nodes:
             break
         after = nodes[-1]["uuid"]
+        for node in nodes:
+            # A named node's stored description can hold text of a purged document, so it stays out.
+            # A record node's description comes from its own fields.
+            node["description"] = ""
+            if not (isinstance(node["name"], str) and node["name"].strip()) and (kind := record_label(node["labels"])):
+                node["name"] = record_display_name(kind, node["props"])
+                node["description"] = record_description(kind, node["props"])
         nodes = [node for node in nodes if isinstance(node["name"], str) and node["name"].strip()]
         async with store.pool.acquire() as conn:
             existing = {row["entity_uuid"] for row in await conn.fetch(
@@ -48,9 +59,8 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             missing += 1
             counts.update(node["labels"])
             if apply:
-                # No description: the node keeps the text of the document that created it, which may be purged.
                 inserted += await store.store_entity_embedding(
-                    node["uuid"], node["name"], node["entity_type"], only_missing=True)
+                    node["uuid"], node["name"], node["entity_type"], node["description"], only_missing=True)
     return {"missing": missing, "by_label": dict(sorted(counts.items())), "inserted": inserted}
 
 

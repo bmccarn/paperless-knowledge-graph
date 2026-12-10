@@ -50,7 +50,7 @@ export function nodeFromPayload(raw: unknown): ExplorerNode | null {
     : String(labels[0] || "Unknown");
   return {
     id,
-    name: String(props.name || props.title || id),
+    name: String(props.name || props.title || props.display_name || id),
     label,
     props: structuredClone(props),
   };

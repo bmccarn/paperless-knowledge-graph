@@ -79,7 +79,7 @@ function linkedEntities(node: NodeDetail): LinkedEntity[] {
     const labels = rel.neighbor_labels || [];
     const uuid = rel.neighbor_props?.uuid as string | undefined;
     if (!uuid || labels.includes("Document") || seen.has(uuid)) continue;
-    seen.set(uuid, { uuid, name: displayName(String(rel.neighbor_props?.name ?? ""), uuid, labels[0] || ""), label: labels[0] || "" });
+    seen.set(uuid, { uuid, name: displayName(String(rel.neighbor_props?.name ?? rel.neighbor_props?.display_name ?? ""), uuid, labels[0] || ""), label: labels[0] || "" });
   }
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
 }

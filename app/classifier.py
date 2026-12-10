@@ -4,7 +4,7 @@ import logging
 from openai import AsyncOpenAI
 
 from app.config import settings
-from app.retry import retry_with_backoff
+from app.retry import model_client_options, retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ class DocumentClassifier:
         self.client = AsyncOpenAI(
             base_url=settings.litellm_url,
             api_key=settings.litellm_api_key,
+            **model_client_options(),
         )
         self.model = settings.gemini_model
 

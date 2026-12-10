@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     strands_call_timeout_seconds: float = 45
     strands_max_concurrent_calls: int = Field(default=4, ge=1, le=16)
     answer_audit_timeout_seconds: float = 60
+    model_call_timeout_seconds: float = Field(default=120, gt=0)
     source_date_order: Literal["mdy", "dmy", "reject_ambiguous"] = "mdy"
 
     neo4j_uri: str = "bolt://neo4j:7687"

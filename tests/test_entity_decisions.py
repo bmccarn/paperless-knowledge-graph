@@ -641,7 +641,8 @@ class GraphEntityMergeTests(unittest.IsolatedAsyncioTestCase):
                     await resolver.merge_entities(self.keep, self.remove, review_method="entity_review_api")
             merge_id, = self.journal.journal
             self.assertEqual(self.journal.journal[merge_id]["status"], "pending")
-            for failing in ("unmerge_entities",):  # a named duplicate's saved row is not restored; see the test below
+            # A named duplicate's saved row is not restored (see the tests below); the row check after the graph restore can fail.
+            for failing in ("unmerge_entities", "get_entity_embedding_name"):
                 with self.subTest(failing=failing):
                     target = self.store if failing == "unmerge_entities" else self.journal
                     with patch.object(target, failing, AsyncMock(side_effect=ConnectionError("synthetic outage"))):

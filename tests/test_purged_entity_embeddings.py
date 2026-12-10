@@ -153,6 +153,19 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assert_no_trace(await self.retrieved(NAME), FIRST, "private fixture text from 991721")
         self.assertTrue([r for r in await self.retrieved(NAME) if r["entity_uuid"] == node])  # a row exists again
 
+    async def test_backfill_after_a_purge_does_not_restore_the_purged_documents_text(self):
+        from scripts.backfill_entity_embeddings import backfill_entity_embeddings
+        await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])  # creates the node and its description
+        await self.ingest(SECOND, [(NAME, "shared")])
+        await pipeline.purge_document_index(FIRST)
+        node = await self.entity_uuid(NAME)
+        self.assertEqual(await self.retrieved(NAME), [])
+        report = await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
+        self.assertGreaterEqual(report["inserted"], 1)
+        rows = await self.retrieved(NAME)
+        self.assertTrue([r for r in rows if r["entity_uuid"] == node])  # the supported entity is searchable again
+        self.assert_no_trace(rows, FIRST, "private fixture text from 991721")
+
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
         await self.ingest(SECOND, [(NAME, "shared"), (OTHER_NAME, "unrelated fixture text from 991722")])

@@ -29,8 +29,7 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             result = await session.run("""
                 MATCH (n) WHERE NOT n:Document AND n.uuid > $after
                 RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels,
-                       coalesce(n.entity_type, labels(n)[0]) AS entity_type,
-                       coalesce(toStringOrNull(n.description), '') AS description
+                       coalesce(n.entity_type, labels(n)[0]) AS entity_type
                 ORDER BY n.uuid LIMIT $limit
                 """, after=after, limit=batch_size)
             nodes = await result.data()
@@ -48,8 +47,9 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             missing += 1
             counts.update(node["labels"])
             if apply:
+                # No description: the node keeps the text of the document that created it, which may be purged.
                 inserted += await store.store_entity_embedding(
-                    node["uuid"], node["name"], node["entity_type"], node["description"], only_missing=True)
+                    node["uuid"], node["name"], node["entity_type"], only_missing=True)
     return {"missing": missing, "by_label": dict(sorted(counts.items())), "inserted": inserted}
 
 

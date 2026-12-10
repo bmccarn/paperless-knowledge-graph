@@ -14,7 +14,7 @@ from app import entity_resolver as resolver_module, pipeline
 from app.embeddings import EmbeddingsStore, INIT_SQL, entity_embedding_text
 from app.entity_bindings import DocumentBindings, ResolvedEntity
 from app.graph import GraphStore
-from tests.test_embedding_batching import ProviderFixture, vector_for
+from tests.test_embedding_batching import ProviderFixture, component, vector_for
 from scripts.backfill_entity_embeddings import backfill_entity_embeddings
 from scripts.backfill_record_display_names import backfill_record_display_names
 
@@ -52,9 +52,16 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
         for item in patches:
             item.start()
         self.addCleanup(lambda: [item.stop() for item in reversed(patches)])
+        await self.forget_document()
         await self.graph.create_document_node(DOC, "Synthetic record source", "general", "2026-09-07", "synthetic")
 
+    async def forget_document(self):
+        await self.store.delete_doc_hash(DOC)
+        await self.store.delete_document_embeddings(DOC)
+        await self.store.delete_extraction_failure(DOC)
+
     async def asyncTearDown(self):
+        await self.forget_document()
         async with self.graph.driver.session() as session:
             await session.run("MATCH (n) WHERE n.uuid STARTS WITH $prefix OR n.paperless_id = $doc DETACH DELETE n",
                               prefix=self.prefix, doc=DOC)
@@ -220,6 +227,55 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
             stored = [float(x) for x in row["vector"].strip("[]").split(",")]
             self.assertAlmostEqual(stored[0], expected[0], places=5)
             self.assertAlmostEqual(stored[1], expected[1], places=3)
+
+    async def run_document(self, provider, entity):
+        """process_document on the real stores; only the model, Paperless and extraction are synthetic."""
+        async def resolve(doc_id, node, doc_type, extracted, *, bindings):
+            bindings.resolved["org"] = ResolvedEntity(entity, "Organization", "Synthetic Org", "A supplier")
+            await pipeline._attach(node, "InsurancePolicy", POLICY, {"source_doc": doc_id})
+            await pipeline._attach(node, "MedicalResult", LAB, {"source_doc": doc_id})
+        extracted = {"parties": [], "all_entities": [], "confidence": .9, "extraction_coverage": {"status": "complete"}}
+        patches = [
+            patch.object(self.store.openai, "embeddings", provider),
+            patch.object(pipeline.paperless_client, "get_skip_tag_ids", AsyncMock(return_value=set())),
+            patch.object(pipeline.paperless_client, "has_any_tag", return_value=False),
+            patch.object(pipeline.classifier, "classify", AsyncMock(return_value={"doc_type": "general", "confidence": 1.0})),
+            patch.object(pipeline.extractor, "extract", AsyncMock(return_value=extracted)),
+            patch.object(pipeline, "_generate_document_summary", AsyncMock(return_value="Synthetic summary")),
+            patch.object(pipeline, "_process_extraction", resolve),
+            patch.object(pipeline, "_process_implied_relationships", AsyncMock()),
+            patch.object(pipeline, "invalidate_on_sync"),
+            patch("app.retry.asyncio.sleep", AsyncMock()),
+        ]
+        for item in patches:
+            item.start()
+        try:
+            return await pipeline.process_document({"id": DOC, "title": "Synthetic", "content": "Short source text."})
+        finally:
+            for item in reversed(patches):
+                item.stop()
+
+    async def vector_rows(self):
+        async with self.store.pool.acquire() as conn:
+            return await conn.fetch("SELECT entity_uuid, entity_name FROM entity_embeddings WHERE starts_with(entity_uuid, $1) "
+                                    "OR entity_uuid = ANY($2::text[])", self.prefix, [self.prefix + "org"])
+
+    async def test_a_batch_with_one_component_pgvector_refuses_writes_no_entity_or_record_row_and_a_retry_works(self):
+        entity = self.prefix + "org"
+        # Valid first row, then 1e39 in the second: the same batch as the real pgvector reproduction on the issue.
+        refused = await self.run_document(ProviderFixture(lambda rows: component(1e39, row=len(rows) - 2)(rows) if len(rows) == 3 else rows), entity)
+        self.assertEqual(refused, {"doc_id": DOC, "status": "error", "error": "Embedding generation failed"})
+        self.assertEqual(await self.vector_rows(), [])  # no entity row, no record row from that batch
+        self.assertIsNone(await self.store.get_doc_hash(DOC))  # the document was never marked complete
+        retried = await self.run_document(ProviderFixture(), entity)
+        self.assertEqual(retried["status"], "processed", retried)
+        self.assertEqual(sorted(r["entity_name"] for r in await self.vector_rows()),
+                         ["LDL cholesterol 131 mg/dL", "Policy KT-9030 · Auto", "Synthetic Org"])
+        self.assertIsNotNone(await self.store.get_doc_hash(DOC))
+        async with self.graph.driver.session() as session:  # the failed attempt's record nodes were replaced, not kept
+            result = await session.run("MATCH (n) WHERE n.display_name IN ['Policy KT-9030 · Auto', 'LDL cholesterol 131 mg/dL'] "
+                                       "AND n.uuid STARTS WITH $prefix RETURN count(n) AS n", prefix=self.prefix)
+            self.assertEqual((await result.single())["n"], 2)
 
     async def test_embedding_backfill_embeds_records_and_a_second_run_inserts_none(self):
         policy = await self.graph.create_node("InsurancePolicy", POLICY)

@@ -73,4 +73,3 @@ def record_description(label: str, props: dict) -> str:
 def record_label(labels) -> str:
     """The record label among a node's labels, or ""."""
     return next((label for label in labels or [] if label in RECORD_LABELS), "")
-

@@ -5,7 +5,9 @@ from contextvars import ContextVar
 
 from app.async_ownership import owned_call
 import json
+import math
 import re
+import struct
 from typing import Optional
 
 import asyncpg
@@ -306,6 +308,15 @@ def table_header_chunks(content: str, raw_chunks: list[str]) -> dict[int, int | 
     return result
 
 
+def is_vector_value_list(vector) -> bool:
+    """Whether every component is a number that pgvector stores: finite, and a float32 once rounded."""
+    try:
+        struct.pack(f"<{len(vector)}f", *vector)  # OverflowError above float32; struct.error for a non-number
+    except (OverflowError, struct.error, TypeError):
+        return False
+    return not any(isinstance(v, bool) or not math.isfinite(v) for v in vector)
+
+
 def entity_embedding_text(name: str, entity_type: str = "", description: str = "",
                           connected_names: list[str] = None) -> str:
     """The text embedded for an entity: name + type + description + connections."""
@@ -389,7 +400,7 @@ class EmbeddingsStore:
         """Embed many texts in few requests; result[i] belongs to texts[i].
 
         Raises on any failed request or malformed reply, so a caller never stores a
-        missing, misplaced or wrong-sized vector.
+        missing, misplaced, wrong-sized or unstorable vector, and a batch never half writes.
         """
         vectors: list[list[float]] = []
         for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
@@ -403,6 +414,8 @@ class EmbeddingsStore:
                     raise ValueError("Embedding reply does not cover each input exactly once")
                 if any(len(row.embedding) != EMBEDDING_DIMENSIONS for row in rows):
                     raise ValueError(f"Embedding reply has a vector that is not {EMBEDDING_DIMENSIONS} values long")
+                if not all(is_vector_value_list(row.embedding) for row in rows):
+                    raise ValueError("Embedding reply has a component that is not a finite float32 number")
                 return [row.embedding for row in rows]
             try:
                 vectors.extend(await retry_with_backoff(_call, operation='generate_embeddings'))

@@ -91,6 +91,21 @@ def empty_vector(rows):
     return rows
 
 
+def component(value, row=0, position=3):
+    def corrupt(rows):
+        rows[row].embedding = list(rows[row].embedding)
+        rows[row].embedding[position] = value
+        return rows
+    corrupt.__name__ = f"component_{value!r}"
+    return corrupt
+
+
+# pgvector refuses each of these: overflow past float32, NaN and infinity. A boolean or a string is not a number.
+BAD_COMPONENTS = [1e39, -1e39, 3.4028236e38, float("nan"), float("inf"), float("-inf"), True, "1.5", None, 10 ** 400]
+# pgvector stores each of these: zero, an integer, underflow, a denormal and the float32 maximum.
+GOOD_COMPONENTS = [0, -0.0, 3, 1e-50, 1.5e-45, 3.4028234663852886e38, -3.4028234663852886e38]
+
+
 class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.pool = PoolFixture()
@@ -209,6 +224,26 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.pool.writes, [])
                 self.purge.assert_not_awaited()  # the previous index stays usable
                 self.set_hash.assert_not_awaited()
+
+    async def test_a_component_pgvector_would_refuse_fails_the_batch_whichever_row_carries_it(self):
+        for value in BAD_COMPONENTS:
+            for row in (0, 1):
+                with self.subTest(value=repr(value), row=row):
+                    texts = ["first", "second"]
+                    with patch.object(store.openai, "embeddings", ProviderFixture(component(value, row))), \
+                            patch("app.retry.asyncio.sleep", AsyncMock()):
+                        with self.assertRaisesRegex(RuntimeError, "Embedding generation failed"):
+                            await store.generate_embeddings(texts)
+
+    async def test_every_supported_component_still_passes_and_keeps_its_place(self):
+        texts = ["first", "second", "third"]
+        for number, value in enumerate(GOOD_COMPONENTS):
+            with self.subTest(value=repr(value)):
+                with patch.object(store.openai, "embeddings", ProviderFixture(component(value, row=number % 3))):
+                    batch = await store.generate_embeddings(texts)
+                self.assertEqual(len(batch), 3)
+                self.assertEqual([v[0] for v in batch], [vector_for(t)[0] for t in texts])  # reversed rows still map by index
+                self.assertEqual(batch[2 - number % 3][3], value)  # the fixture replies in reverse, so reversed row n is input 2 - n
 
     async def test_an_invalid_entity_reply_writes_no_entity_and_never_marks_the_document_complete(self):
         entities = [(f"uuid-{i}", f"Synthetic Entity {i}", "Organization", "d") for i in range(3)]

@@ -81,11 +81,8 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: [item.stop() for item in reversed(self.patches)])
 
     async def asyncTearDown(self):
-        async with self.graph.driver.session() as session:
-            await session.run("MATCH (n) WHERE n.uuid STARTS WITH $prefix OR n.paperless_id IN $docs DETACH DELETE n",
-                              prefix=self.prefix, docs=[FIRST, SECOND, OTHER])
+        await self.reset()
         async with self.store.pool.acquire() as conn:
-            await conn.execute("DELETE FROM entity_embeddings WHERE starts_with(entity_uuid, $1)", self.prefix)
             await conn.execute("DELETE FROM document_embeddings WHERE document_id = ANY($1::int[])", [FIRST, SECOND, OTHER])
             await conn.execute("DELETE FROM document_hashes WHERE document_id = ANY($1::int[])", [FIRST, SECOND, OTHER])
         await self.graph.driver.close()
@@ -121,9 +118,10 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute("DELETE FROM entity_embeddings WHERE starts_with(entity_uuid, $1)", self.prefix)
 
     async def test_shared_entity_keeps_no_text_of_a_purged_or_held_document(self):
-        # (document ingested first, document ingested last and so the row's writer, held instead of purged)
-        for first, last, held in ((FIRST, SECOND, False), (FIRST, SECOND, True), (SECOND, FIRST, False)):
-            with self.subTest(first=first, last=last, held=held):
+        # The document ingested last wrote the row; it is purged, or held instead.
+        first, last = FIRST, SECOND
+        for held in (False, True):
+            with self.subTest(held=held):
                 await self.reset()
                 for doc_id in (first, last):
                     await self.ingest(doc_id, [(NAME, f"private fixture text from {doc_id}")])

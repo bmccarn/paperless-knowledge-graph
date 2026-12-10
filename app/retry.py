@@ -45,6 +45,10 @@ def model_client_options() -> dict:
 QUICK_BACKOFF = {"base_delay": 0.5, "max_delay": 4.0}
 
 
+class QuestionDeadlineExceeded(APITimeoutError):
+    """The budget of a whole question ended; a single request timing out is a plain APITimeoutError."""
+
+
 def one_model_deadline(method):
     """Give an async method one deadline for everything it does, so the stages inside it share one budget:
     each attempt, the waits between attempts and any fallback call. Expiry raises APITimeoutError, as a
@@ -55,7 +59,7 @@ def one_model_deadline(method):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.model_call_timeout_seconds
         scope = asyncio.timeout_at(deadline)
-        expired = lambda: APITimeoutError(request=httpx.Request("POST", settings.litellm_url))
+        expired = lambda: QuestionDeadlineExceeded(request=httpx.Request("POST", settings.litellm_url))
         try:
             async with scope:
                 result = await method(*args, **kwargs)

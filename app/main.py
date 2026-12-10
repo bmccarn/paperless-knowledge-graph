@@ -16,7 +16,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from typing import Literal, Optional
 
 from app.config import settings
-from app.retry import QUICK_BACKOFF, model_client_options, retry_with_backoff
+from app.retry import QUICK_BACKOFF, QuestionDeadlineExceeded, model_client_options, retry_with_backoff
 from app.embeddings import embeddings_store
 from app.graph import graph_store, _graph_node_id
 from app.pipeline import (
@@ -1228,10 +1228,10 @@ async def query(req: QueryRequest):
             # A running row left behind would block every later tracked Ask in this conversation.
             await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("Query failed")
             failure = HTTPException(status_code=500, detail=QUERY_FAILED)
-            if expired:
+            if expired or isinstance(exc, QuestionDeadlineExceeded):
                 outcome.set_exception(failure)  # the deadline is answered now, even while the save below waits
             await _finish_despite_cancel(_fail_attempt(attempt_id))  # any other failure is saved before the 500
             if not outcome.done():

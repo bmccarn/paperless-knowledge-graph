@@ -510,6 +510,39 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["stream drained", ("close", True)])
         self.assertTrue(paperless._client is None)
 
+    async def test_post_query_answers_the_deadline_while_the_save_is_held_when_the_work_cancels_promptly(self):
+        saving, save_gate, recorded = asyncio.Event(), asyncio.Event(), []
+
+        async def fail_attempt(attempt_id, error, state="failed"):
+            saving.set()
+            await save_gate.wait()
+            recorded.append((error, state))
+
+        async def waits_for_ever(question, conversation_history, mode):
+            await asyncio.Event().wait()  # cancels at once, so the question's own deadline error arrives first
+
+        self.stack.enter_context(patch.object(conversations, "fail_attempt", fail_attempt))
+        engine = query_module.QueryEngine()
+        self.stack.enter_context(patch.object(engine, "_query", waits_for_ever))
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        body = {"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://synthetic.local",
+                                     timeout=10) as client:
+            started = time.monotonic()
+            request = asyncio.ensure_future(client.post("/query", json=body))
+            try:
+                response = await asyncio.wait_for(asyncio.shield(request), BUDGET + 2)
+                self.assertLess(time.monotonic() - started, BUDGET + 0.4)
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(recorded, [])  # the save is held and the response is already out
+            finally:
+                save_gate.set()
+                await asyncio.gather(request, return_exceptions=True)
+            for worker in list(main._background_workers):
+                await asyncio.wait_for(worker, 3)
+        self.assertEqual(recorded, [(main.QUERY_FAILED, "failed")])  # exactly one failure
+
     async def test_post_query_saves_an_ordinary_failure_before_it_answers(self):
         saving, save_gate, recorded = asyncio.Event(), asyncio.Event(), []
 

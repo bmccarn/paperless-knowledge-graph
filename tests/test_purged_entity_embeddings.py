@@ -166,6 +166,16 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue([r for r in rows if r["entity_uuid"] == node])  # the supported entity is searchable again
         self.assert_no_trace(rows, FIRST, "private fixture text from 991721")
 
+    async def test_backfill_leaves_an_unsupported_review_anchor_without_a_vector(self):
+        from scripts.backfill_entity_embeddings import backfill_entity_embeddings
+        await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
+        anchor = await self.entity_uuid(NAME)
+        await self.graph.protect_review_anchor(anchor)
+        await pipeline.purge_document_index(FIRST)
+        await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
+        self.assertIsNotNone(await self.graph.get_node(anchor))
+        self.assertEqual(await self.retrieved(NAME), [])
+
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])
         await self.ingest(SECOND, [(NAME, "shared"), (OTHER_NAME, "unrelated fixture text from 991722")])

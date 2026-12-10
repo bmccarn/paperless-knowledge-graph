@@ -28,6 +28,7 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
         async with driver.session() as session:
             result = await session.run("""
                 MATCH (n) WHERE NOT n:Document AND n.uuid > $after
+                  AND NOT (coalesce(n.review_anchor, false) AND size(coalesce(n.source_doc_ids, [])) = 0)
                 RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels,
                        coalesce(n.entity_type, labels(n)[0]) AS entity_type
                 ORDER BY n.uuid LIMIT $limit

@@ -97,6 +97,10 @@ class MemoryDecisions:
     async def restore_merge_embedding(self, merge_id):
         pass
 
+    async def delete_entity_embeddings(self, entity_uuids):
+        for entity_uuid in entity_uuids:
+            self.embeddings.pop(entity_uuid, None)
+
 
 class MemoryGraph:
     def __init__(self, nodes=()):

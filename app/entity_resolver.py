@@ -30,13 +30,15 @@ class EntityResolver:
     def __init__(self):
         self._mutation_lock = asyncio.Lock()
 
-    async def _ensure_embedding(self, props: dict, *, verify: bool = False, also: tuple = ()) -> str:
+    async def _ensure_embedding(self, props: dict, *, verify: bool = False, prune: bool = False) -> str:
         """Fill a missing row. A stored name is indexed only when a remaining document supports it (verify).
 
-        `also` names nodes whose links count as support, such as a duplicate that a merge is about to fold in."""
+        With prune, an existing row of an unsupported name is deleted too."""
         if not isinstance(props.get("name"), str) or not props["name"].strip():
             return props["uuid"]  # nameless record nodes have no entity vector
-        if verify and not await supported_names(graph_store.driver, {u: props["name"] for u in (props["uuid"], *also)}):
+        if verify and not await supported_names(graph_store.driver, {props["uuid"]: props["name"]}):
+            if prune:
+                await embeddings_store.delete_entity_embeddings([props["uuid"]])
             return props["uuid"]
         # No description: it may come from a document that was purged since. Ingestion writes the full row.
         await embeddings_store.store_entity_embedding(
@@ -215,7 +217,6 @@ class EntityResolver:
             review_id = None if automatic else str(uuid.uuid4())
             merge_id = str(uuid.uuid4())
             props = primary["properties"]
-            await self._ensure_embedding({**props, "entity_type": keep["type"]}, verify=True, also=(duplicate_uuid,))
             merged = await graph_store.merge_entities(primary_uuid, duplicate_uuid, merge_id=merge_id,
                                                        review_id=review_id, review_method=review_method)
             await embeddings_store.add_entity_review_decision(
@@ -224,6 +225,8 @@ class EntityResolver:
                 provenance="automated_merge" if automatic else "human_review", identity_status="active",
                 review_id=review_id, review_method=review_method,
             )
+            # After the graph commit, so the survivor's links include the duplicate's mentions.
+            await self._ensure_embedding({**props, "entity_type": keep["type"]}, verify=True)
             await embeddings_store.set_merge_journal_status(merge_id, "applied")
             return {**merged, "merge_id": merge_id}
 
@@ -281,7 +284,8 @@ class EntityResolver:
                 await embeddings_store.restore_merge_embedding(merge_id)
             for node in nodes.values():
                 props = node["properties"]
-                await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]}, verify=True)
+                await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]},
+                                             verify=True, prune=True)  # the links went back to the duplicate
             await embeddings_store.set_merge_journal_status(merge_id, "reverted")
             return {"status": "reverted", "merge_id": merge_id, "reindex_doc_ids": []}
 

@@ -590,6 +590,24 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
         self.assertIsNotNone(await self.row(keep))
 
+    async def test_a_failed_merge_leaves_no_row_from_the_duplicates_evidence(self):
+        keep = await self.seed("fail-title-keep", "Synthetic Supply", "Organization", [991711])
+        remove = await self.seed("fail-title-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(remove, "Synthetic Supply", 991712)
+        with patch.object(self.graph, "merge_entities", AsyncMock(side_effect=ConnectionError("synthetic outage"))):
+            with self.assertRaises(ConnectionError):
+                await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
+        self.assertIsNone(await self.row(keep))
+
+    async def test_undo_removes_the_survivors_row_when_the_duplicate_held_the_only_evidence(self):
+        keep = await self.seed("undo-title-keep", "Synthetic Supply", "Organization", [991711])
+        remove = await self.seed("undo-title-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(remove, "Synthetic Supply", 991712)
+        merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
+        self.assertIsNotNone(await self.row(keep))
+        await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+        self.assertIsNone(await self.row(keep))
+
     async def test_undo_rebuilds_a_saved_row_from_a_supported_name(self):
         for supported in (True, False):
             with self.subTest(supported=supported):

@@ -175,6 +175,14 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
         self.assertIsNotNone(await self.graph.get_node(anchor))
         self.assertEqual(await self.retrieved(NAME), [])
+        # A legacy anchor with no source IDs but a surviving link still counts as supported.
+        linked = self.prefix + "linked-anchor"
+        async with self.graph.driver.session() as session:
+            await session.run("CREATE (:Organization {uuid:$uuid, name:$name, review_anchor:true, source_doc_ids:[]})"
+                              "-[:RELATED_TO]->(:Organization {uuid:$other, name:'Synthetic Neighbor'})",
+                              uuid=linked, name=OTHER_NAME, other=self.prefix + "neighbor")
+        await backfill_entity_embeddings(self.store, self.graph.driver, apply=True, batch_size=1)
+        self.assertIn(linked, {r["entity_uuid"] for r in await self.retrieved(OTHER_NAME)})
 
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])

@@ -568,9 +568,16 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.resolver.resolve_organization("Synthetic Supply", 991711), created)
         self.assertIsNotNone(await self.row(created))
 
+    async def support(self, entity_uuid, name, doc_id=991711, kind="Organization"):
+        """A remaining document that quotes the entity's name, as ingestion records it."""
+        await self.graph.create_document_node(doc_id, "Synthetic source", "test", "2026-09-06", "synthetic")
+        await self.graph.create_relationship(str(doc_id), "Document", entity_uuid, kind, "MENTIONS", {
+            "source_doc": doc_id, "evidence_json": json.dumps([{"start": 0, "end": len(name), "quote": name}])})
+
     async def test_merge_fills_missing_survivor(self):
         keep = await self.seed("missing-keep", "Synthetic Supply", "Organization", [991711])
         remove = await self.seed("missing-remove", "Synthetic Supplies", "Organization", [991712])
+        await self.support(keep, "Synthetic Supply")
         await self.resolver.merge_entities(keep, remove, review_method="entity_review_api")
         self.assertIsNotNone(await self.row(keep))
         self.assertIsNone(await self.row(remove))
@@ -580,6 +587,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         remove = await self.seed("legacy-remove", "Synthetic Supplies", "Organization", [991712])
         for entity_uuid in (keep, remove):
             await self.seed_embedding(entity_uuid, "Synthetic Supply")
+        await self.support(keep, "Synthetic Supply")
+        await self.support(remove, "Synthetic Supplies", 991712)
         merge_id = (await self.resolver.merge_entities(keep, remove, review_method="entity_review_api"))["merge_id"]
         # Older merge journals can have no saved vector.
         async with self.store.pool.acquire() as conn:
@@ -594,6 +603,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         missing = [await self.seed(f"backfill-{i}", f"Synthetic Missing {i}", kind, [991711])
                    for i, kind in enumerate(("Person", "Organization", "DocumentRef"))]
         await self.seed_embedding(keep, "Synthetic Existing")
+        for i, (entity_uuid, kind) in enumerate(zip(missing, ("Person", "Organization", "DocumentRef"))):
+            await self.support(entity_uuid, f"Synthetic Missing {i}", kind=kind)
         before = await self.row(keep)
         async with self.graph.driver.session() as session:
             # A record node has no name; its fields name it. One with no usable field stays out.

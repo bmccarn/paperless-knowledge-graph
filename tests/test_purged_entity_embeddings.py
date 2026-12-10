@@ -2,6 +2,7 @@
 
 Real, disposable Neo4j and PostgreSQL; synthetic documents and a fixed embedding stub only.
 """
+import json
 import os
 import unittest
 import uuid
@@ -175,14 +176,46 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
         self.assertIsNotNone(await self.graph.get_node(anchor))
         self.assertEqual(await self.retrieved(NAME), [])
-        # A legacy anchor with no source IDs but a surviving link still counts as supported.
+        # A legacy anchor with no source IDs is indexed when a remaining document quotes its name.
         linked = self.prefix + "linked-anchor"
         async with self.graph.driver.session() as session:
-            await session.run("CREATE (:Organization {uuid:$uuid, name:$name, review_anchor:true, source_doc_ids:[]})"
-                              "-[:RELATED_TO]->(:Organization {uuid:$other, name:'Synthetic Neighbor'})",
-                              uuid=linked, name=OTHER_NAME, other=self.prefix + "neighbor")
+            await session.run("CREATE (:Organization {uuid:$uuid, name:$name, review_anchor:true, source_doc_ids:[]})",
+                              uuid=linked, name=OTHER_NAME)
+        await self.graph.create_document_node(OTHER, "Synthetic source", "test", "2026-09-06", "synthetic")
+        await self.graph.create_relationship(str(OTHER), "Document", linked, "Organization", "MENTIONS", {
+            "source_doc": OTHER, "evidence_json": json.dumps([{"start": 0, "end": len(OTHER_NAME), "quote": OTHER_NAME}])})
         await backfill_entity_embeddings(self.store, self.graph.driver, apply=True, batch_size=1)
         self.assertIn(linked, {r["entity_uuid"] for r in await self.retrieved(OTHER_NAME)})
+
+    async def seed_retained_title(self, suffix, title, quote):
+        """A node that a remaining document binds, and whose `name` that document may not quote."""
+        node = self.prefix + suffix
+        async with self.graph.driver.session() as session:
+            await session.run("CREATE (:Organization {uuid:$uuid, name:$name, entity_type:'Organization', source_doc_ids:[$doc]})",
+                              uuid=node, name=title, doc=OTHER)
+        await self.graph.create_document_node(OTHER, "Synthetic source", "test", "2026-09-06", "synthetic")
+        await self.graph.create_relationship(str(OTHER), "Document", node, "Organization", "MENTIONS", {
+            "source_doc": OTHER, "evidence_json": json.dumps([{"start": 0, "end": len(quote), "quote": quote}])})
+        return node
+
+    async def test_backfill_indexes_a_title_only_when_a_remaining_document_quotes_it(self):
+        from scripts.backfill_entity_embeddings import backfill_entity_embeddings
+        supported = await self.seed_retained_title("supported", "Hollowmere Annex", "Hollowmere Annex signed.")
+        unsupported = await self.seed_retained_title("unsupported", "Private Retained Title", "Hollowmere Trust signed.")
+        report = await backfill_entity_embeddings(self.store, self.graph.driver)
+        self.assertEqual(report["missing"], 1)  # the dry run counts only what apply would index
+        await backfill_entity_embeddings(self.store, self.graph.driver, apply=True)
+        self.assertEqual({r["entity_uuid"] for r in await self.retrieved("Hollowmere Annex")} & {supported, unsupported}, {supported})
+        self.assertEqual([r for r in await self.retrieved("Private Retained Title") if r["entity_uuid"] == unsupported], [])
+        self.assertIsNotNone(await self.graph.get_node(unsupported))  # the graph entity stays
+
+    async def test_merge_indexes_the_survivors_title_only_when_a_remaining_document_quotes_it(self):
+        for suffix, title, quote, expected in (("kept", "Hollowmere Annex", "Hollowmere Annex signed.", True),
+                                               ("dropped", "Private Retained Title", "Hollowmere Trust signed.", False)):
+            with self.subTest(title=title):
+                keep = await self.seed_retained_title(suffix, title, quote)
+                await self.resolver._ensure_embedding({"uuid": keep, "name": title, "entity_type": "Organization"}, verify=True)
+                self.assertEqual(bool([r for r in await self.retrieved(title) if r["entity_uuid"] == keep]), expected)
 
     async def test_unrelated_vectors_stay_usable_and_a_second_cleanup_is_safe(self):
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])

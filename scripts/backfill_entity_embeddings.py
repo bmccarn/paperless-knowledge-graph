@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import asyncpg
 from neo4j import AsyncGraphDatabase
 
+from app.name_support import supported_names
 from app.record_names import record_description, record_display_name, record_label
 
 
@@ -32,7 +33,6 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
         async with driver.session() as session:
             result = await session.run("""
                 MATCH (n) WHERE NOT n:Document AND n.uuid > $after
-                  AND NOT (coalesce(n.review_anchor, false) AND size(coalesce(n.source_doc_ids, [])) = 0 AND NOT EXISTS { (n)--() })
                 RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, properties(n) AS props,
                        coalesce(n.entity_type, labels(n)[0]) AS entity_type
                 ORDER BY n.uuid LIMIT $limit
@@ -45,7 +45,9 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             # A named node's stored description can hold text of a purged document, so it stays out.
             # A record node's description comes from its own fields.
             node["description"] = ""
-            if not (isinstance(node["name"], str) and node["name"].strip()) and (kind := record_label(node["labels"])):
+            node["record"] = not (isinstance(node["name"], str) and node["name"].strip()) and bool(record_label(node["labels"]))
+            if node["record"]:
+                kind = record_label(node["labels"])
                 node["name"] = record_display_name(kind, node["props"])
                 node["description"] = record_description(kind, node["props"])
         nodes = [node for node in nodes if isinstance(node["name"], str) and node["name"].strip()]
@@ -53,8 +55,10 @@ async def backfill_entity_embeddings(store, driver, *, apply: bool = False, batc
             existing = {row["entity_uuid"] for row in await conn.fetch(
                 "SELECT entity_uuid FROM entity_embeddings WHERE entity_uuid=ANY($1::text[])",
                 [node["uuid"] for node in nodes])}
+        # A stored name is indexed only when a remaining document supports it; a record's name comes from its fields.
+        supported = await supported_names(driver, {n["uuid"]: n["name"] for n in nodes if not n["record"] and n["uuid"] not in existing})
         for node in nodes:
-            if node["uuid"] in existing:
+            if node["uuid"] in existing or not (node["record"] or node["uuid"] in supported):
                 continue
             missing += 1
             counts.update(node["labels"])

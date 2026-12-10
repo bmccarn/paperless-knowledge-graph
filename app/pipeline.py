@@ -14,7 +14,7 @@ from app.classifier import classifier
 from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
 from app.graph import graph_store, _sanitize_rel_type
-from app.embeddings import embeddings_store, chunk_text
+from app.embeddings import embeddings_store, chunk_text, entity_embedding_text
 from app.cache import invalidate_on_sync
 
 logger = logging.getLogger(__name__)
@@ -214,12 +214,9 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
         doc_summary = await _generate_document_summary(doc_id, title, doc_type, content, extracted)
         if doc_summary:
             prepared_chunks.append((9999, doc_summary, None, "generated"))
-        prepared_vectors = []
-        for index, text, source_content, source_kind in prepared_chunks:
-            embedding = await embeddings_store.generate_embedding(text)
-            if not embedding:
-                raise ValueError(f"Document embedding was not generated for chunk {index}")
-            prepared_vectors.append((index, text, embedding, source_content, source_kind))
+        embedded = await embeddings_store.generate_embeddings([text for _, text, _, _ in prepared_chunks])
+        prepared_vectors = [(index, text, embedding, source_content, source_kind)
+                            for (index, text, source_content, source_kind), embedding in zip(prepared_chunks, embedded, strict=True)]
 
         mutation_started = True
         # The completion marker commits last. A write failure is retryable even
@@ -501,14 +498,17 @@ Summary:"""
 
 async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings):
     """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node."""
-    seen = set()
+    unique = {}
     for resolved in bindings.resolved.values():
-        if str(resolved) in seen:
-            continue
-        seen.add(str(resolved))
-        content = f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}"
+        unique.setdefault(str(resolved), resolved)
+    entities = [(resolved, f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}")
+                for resolved in unique.values()]
+    vectors = await embeddings_store.generate_embeddings([
+        entity_embedding_text(resolved.name, resolved.entity_type, content)
+        for resolved, content in entities])
+    for (resolved, content), vector in zip(entities, vectors, strict=True):
         await embeddings_store.store_entity_embedding(str(resolved), resolved.name,
-            entity_type=resolved.entity_type, content=content)
+            entity_type=resolved.entity_type, content=content, embedding=vector)
 
 
 async def _process_implied_relationships(doc_id: int, extracted: dict, *, bindings: DocumentBindings | None = None):

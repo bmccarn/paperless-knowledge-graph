@@ -1227,6 +1227,7 @@ async def query_stream(req: QueryRequest):
     even if the client disconnects (e.g. mobile tab backgrounded).
     """
 
+    started = time.monotonic()
     conv_id = await _existing_conversation_id(req)
     attempt_id, conv_history = await _accept_attempt(req, conv_id)
     if conv_id and attempt_id is None:
@@ -1288,7 +1289,8 @@ async def query_stream(req: QueryRequest):
                     if not isinstance(full_answer, str) or not event.get("finalization"):
                         raise ValueError("Query completed without a finalized answer")
                     fields = dict(sources=final_sources, entities=final_entities, confidence=final_confidence,
-                                  follow_ups=final_follow_ups, metadata=final_metadata)
+                                  follow_ups=final_follow_ups, metadata=final_metadata,
+                                  query_time_ms=round((time.monotonic() - started) * 1000))
                     if attempt_id:
                         await conversations.complete_attempt(attempt_id, conv_id, full_answer, **fields)
                     else:

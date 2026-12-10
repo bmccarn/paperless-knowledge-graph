@@ -75,6 +75,9 @@ class MemoryDecisions:
     async def generate_embedding(self, text):
         return []
 
+    async def generate_embeddings(self, texts):
+        return [[1.0] for _ in texts]
+
     async def insert_merge_journal(self, row):
         status = self.journal.get(row["merge_id"], {}).get("status", "pending")
         self.journal[row["merge_id"]] = {**json.loads(json.dumps(row)), "status": status}

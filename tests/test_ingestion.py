@@ -132,6 +132,12 @@ class EmbeddingsFixture:
         self.generated.append(text)
         return [] if self.fail_generate else [0.1, 0.2, 0.3]
 
+    async def generate_embeddings(self, texts):
+        self.generated.extend(texts)
+        if self.fail_generate:
+            raise RuntimeError('embedding request failed')
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
     async def store_document_embedding(self, doc_id, content, chunk_index=0, **kwargs):
         if self.during_store:
             self.during_store()

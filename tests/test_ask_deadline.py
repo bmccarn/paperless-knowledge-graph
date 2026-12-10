@@ -380,6 +380,47 @@ class AskDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assert_failed_attempt()  # exactly one failure saved
         self.assertTrue(paperless._client is None)
 
+    async def test_post_query_answers_at_the_deadline_while_a_held_paperless_cleanup_finishes_and_shutdown_waits(self):
+        events, reads, cleanup_gate = [], [], asyncio.Event()
+        paperless = self.paperless_reading_engine(events, reads, cleanup_gate)
+        body = {"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with self.lifespan_with_a_slow_paperless_read(events, reads, paperless):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                         base_url="http://synthetic.local", timeout=10) as client:
+                started = time.monotonic()
+                try:
+                    # Nothing opens the gate before the response, so a response that waited for the cleanup never comes.
+                    response = await asyncio.wait_for(client.post("/query", json=body), BUDGET + 2)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(response.status_code, 500)
+                    self.assertEqual(response.json(), {"detail": main.QUERY_FAILED})
+                    self.assertLess(elapsed, BUDGET + 0.4)
+                    self.assertEqual(events, [])  # the cancelled read's cleanup is still held
+                    self.assert_failed_attempt()  # one failure, saved before the response
+                finally:
+                    asyncio.get_running_loop().call_later(0.2, cleanup_gate.set)
+            # Leaving the lifespan now cancels the worker, which is still joining the held cleanup.
+        self.assertEqual(events, ["stream drained", ("close", True)])
+        self.assert_failed_attempt()  # still exactly one failure
+        self.assertTrue(paperless._client is None)
+
+    async def test_post_query_returns_the_answer_of_a_question_that_finishes_in_time(self):
+        engine = query_module.QueryEngine()
+        payload = {"answer": "synthetic answer", "sources": [], "finalization": {"state": "complete"}}
+        self.stack.enter_context(patch.object(engine, "_query", AsyncMock(return_value=payload)))
+        self.stack.enter_context(patch.object(main, "query_engine", engine))
+        body = {"question": "Synthetic question", "conversation_id": str(uuid.uuid4()), "mode": "strict",
+                "submission_id": str(uuid.uuid4())}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://synthetic.local",
+                                     timeout=10) as client:
+            response = await client.post("/query", json=body)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["answer"], "synthetic answer")
+        self.assertNotIn("type", response.json())  # the stream's event marker is not part of the answer
+        self.fail_attempt.assert_not_awaited()
+        conversations.complete_attempt.assert_awaited_once()
+
     async def test_shutdown_with_a_pending_paperless_read_and_a_blocked_progress_write_drains_before_the_client_closes(self):
         events, reads = [], []
         paperless = self.paperless_reading_engine(events, reads)

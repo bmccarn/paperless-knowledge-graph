@@ -1183,40 +1183,67 @@ async def _fail_attempt(attempt_id: Optional[str], interrupted: bool = False) ->
 async def query(req: QueryRequest):
     conv_id = await _existing_conversation_id(req)
     attempt_id, conv_history = await _accept_attempt(req, conv_id)
+    # The response. A worker owns the question, so an expired question answers at its deadline while its cancelled
+    # work finishes draining, and shutdown waits for that work like it does for a streamed question.
+    outcome = asyncio.get_running_loop().create_future()
+
+    async def ask():
+        events = None
+        try:
+            history = conv_history
+            if conv_id and attempt_id is None:
+                history = await conversations.get_conversation_history(conv_id)
+
+            result = None
+            events = query_engine.query_stream(req.question, conversation_history=history, model_override=req.model, mode=req.mode)
+            async for event in events:
+                if event.get("type") == "expired":
+                    raise TimeoutError("The question's time budget ended")
+                if event.get("type") == "complete":
+                    result = {key: value for key, value in event.items() if key != "type"}
+            paperless_base = settings.effective_paperless_external_url
+            for source in result.get("sources", []):
+                if source.get("document_id"):
+                    source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
+
+            # Save to conversation if conversation_id provided
+            fields = dict(
+                sources=result.get("sources"),
+                entities=result.get("entities_found"),
+                confidence=result.get("confidence"),
+                follow_ups=result.get("follow_up_suggestions"),
+                metadata=_answer_metadata(result),
+            )
+            if attempt_id:
+                await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
+            elif conv_id:
+                await conversations.add_message(conv_id, "user", req.question)
+                await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
+
+            outcome.set_result(result)
+        except asyncio.CancelledError:
+            # A running row left behind would block every later tracked Ask in this conversation.
+            await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
+            raise
+        except Exception:
+            logger.exception("Query failed")
+            await _finish_despite_cancel(_fail_attempt(attempt_id))
+            outcome.set_exception(HTTPException(status_code=500, detail=QUERY_FAILED))
+        finally:
+            try:
+                if events is not None:
+                    await _finish_despite_cancel(events.aclose())  # the cancelled work finishes before the client closes
+            finally:
+                if not outcome.done():
+                    outcome.cancel()
+
+    worker = _start_background_worker(ask(), eager=attempt_id is not None)
     try:
-        # Get conversation history if conversation_id provided
-        if conv_id and attempt_id is None:
-            conv_history = await conversations.get_conversation_history(conv_id)
-
-        result = await query_engine.query(req.question, conversation_history=conv_history, model_override=req.model, mode=req.mode)
-        paperless_base = settings.effective_paperless_external_url
-        for source in result.get("sources", []):
-            if source.get("document_id"):
-                source["paperless_url"] = f"{paperless_base}/documents/{source['document_id']}/details"
-
-        # Save to conversation if conversation_id provided
-        fields = dict(
-            sources=result.get("sources"),
-            entities=result.get("entities_found"),
-            confidence=result.get("confidence"),
-            follow_ups=result.get("follow_up_suggestions"),
-            metadata=_answer_metadata(result),
-        )
-        if attempt_id:
-            await conversations.complete_attempt(attempt_id, conv_id, result["answer"], **fields)
-        elif conv_id:
-            await conversations.add_message(conv_id, "user", req.question)
-            await conversations.add_message(conv_id, "assistant", result["answer"], **fields)
-
-        return result
+        return await asyncio.shield(outcome)
     except asyncio.CancelledError:
-        # A running row left behind would block every later tracked Ask in this conversation.
-        await _finish_despite_cancel(_fail_attempt(attempt_id, interrupted=True))
+        worker.cancel()  # a dropped request ends its question; the worker marks the attempt interrupted
+        await _finish_despite_cancel(asyncio.gather(worker, return_exceptions=True))
         raise
-    except Exception:
-        logger.exception("Query failed")
-        await _fail_attempt(attempt_id)
-        raise HTTPException(status_code=500, detail=QUERY_FAILED)
 
 
 @app.post("/query/stream")

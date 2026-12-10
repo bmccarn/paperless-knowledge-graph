@@ -20,6 +20,7 @@ class DocumentBindings:
         self.entities = {}
         self.resolved = {}
         self.relationship_support = {}
+        self.records = []  # (uuid, display name, label, embedding text) of record nodes written for this document
         self.authoritative = "all_entities" in extracted
         for index, entity in enumerate(extracted.get("all_entities") or []):
             name, kind = entity["name"], entity["type"]

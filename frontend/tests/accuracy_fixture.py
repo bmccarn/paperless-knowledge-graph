@@ -190,6 +190,41 @@ for uid, docs in OWNER_MATCHES.items():
 NB_LINKS.append((HUB, 'RELATED_TO', 'nb-rowan-dup-1', [(doc, False, 0.9) for doc in range(9000, 9004)]))
 
 
+# Record nodes, as the backend stores them: typed fields and a display_name, no name. Only the search routes (for a
+# query of 3+ characters that matches a display name) and the summary route serve them, so no other page changes.
+RECORDS = {
+    'rec-policy': ('InsurancePolicy', {'uuid': 'rec-policy', 'policy_number': 'KT-7710', 'coverage_type': 'auto',
+                                       'display_name': 'Policy KT-7710 · Auto'}),
+    'rec-lab': ('MedicalResult', {'uuid': 'rec-lab', 'test_name': 'LDL cholesterol', 'value': '131', 'unit': 'mg/dL',
+                                  'display_name': 'LDL cholesterol 131 mg/dL'}),
+}
+
+
+def backend_name(props):
+    """The name the summary route gives a node: name, then title, then a record's display_name."""
+    return props.get('name') or props.get('title') or props.get('display_name') or ''
+
+
+def record_rows(query):
+    return [{'labels': [label], 'properties': props} for label, props in RECORDS.values()
+            if len(query) >= 3 and query in backend_name(props).lower()]
+
+
+def record_summary(uid):
+    """GET /graph/node/{id}?summary=1 for a record: one link to the other record, supported by document 101."""
+    label, props = RECORDS[uid]
+    other = next(key for key in RECORDS if key != uid)
+    start, end = (uid, other) if uid == 'rec-policy' else (other, uid)
+    fields = {'evidence_doc_count': 1, 'link_count': 1, 'is_owner': False}
+    return {'focus': {'id': uid, 'label': label, 'name': backend_name(props), 'aliases': [], **fields, 'is_hub': False},
+            'links': [{'key': f'{start}~RELATED_TO~{end}', 'type': 'RELATED_TO', 'family': classify_relationship('RELATED_TO')[0],
+                       'direction': 'out' if start == uid else 'in', 'support_state': 'supported', 'stated_count': 1,
+                       'inferred_count': 0, 'records': [{'doc_id': 101, 'inferred': False, 'confidence': 0.9}],
+                       'neighbor': {'id': other, 'label': RECORDS[other][0], 'name': backend_name(RECORDS[other][1]), **fields}}],
+            'documents': {'101': {key: document(101)[key] for key in ('title', 'date', 'doc_type')}},
+            'owner_status': 'chosen', 'owner_duplicates': []}
+
+
 def nb_node(uid):
     if uid.startswith('doc-'):
         doc = document(int(uid[4:]))
@@ -998,8 +1033,10 @@ class Handler(BaseHTTPRequestHandler):
                              'evidence_doc_count': nb_fields(uid)['evidence_doc_count'], 'matched_alias': None,
                              'is_owner': uid == HUB, 'owner_match': uid in OWNER_MATCHES}
                             for uid, (label, name) in pool.items() if query in name.lower()]
+                    rows += [{**row, 'evidence_doc_count': 1, 'matched_alias': None, 'is_owner': False, 'owner_match': False}
+                             for row in record_rows(query)]
                     if get('sort') == 'documents':
-                        rows.sort(key=lambda row: (-row['evidence_doc_count'], row['properties']['name'].lower()))
+                        rows.sort(key=lambda row: (-row['evidence_doc_count'], backend_name(row['properties']).lower()))
                     else:
                         # Relevance ties fall back to the uuid, as in the backend; an empty query lists nothing.
                         rows = sorted(rows, key=lambda row: row['properties']['uuid']) if query else []
@@ -1007,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({'query': get('q'), 'owner': HUB, 'total': len(rows), 'offset': offset, 'limit': limit,
                                        'has_more': offset + limit < len(rows), 'results': rows[offset:offset + limit]})
                 rows = [{'labels': node['labels'], 'properties': node['props']} for node in SEARCH_NODES
-                        if query in json.dumps(node).lower()]
+                        if query in json.dumps(node).lower()] + record_rows(query)
                 if get('type') == 'Document' and get('limit') == '12':
                     # Domain searches share a complete synthetic matching set;
                     # browser checks cover paging rather than domain relevance.
@@ -1072,6 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
                 uid = route.rsplit('/', 1)[1]
                 if uid in NB_ENTITIES and get('summary') in ('1', 'true'):
                     return self.reply(nb_summary(uid))
+                if uid in RECORDS and get('summary') in ('1', 'true'):
+                    return self.reply(record_summary(uid))
                 if uid in OV_INDEX and get('summary') in ('1', 'true'):
                     return self.reply(ov_summary(uid))
                 node = next((node for node in SEARCH_NODES if identity(node) == uid), None)

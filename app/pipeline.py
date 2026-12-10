@@ -15,6 +15,7 @@ from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
 from app.graph import graph_store, _sanitize_rel_type
 from app.embeddings import embeddings_store, chunk_text, entity_embedding_text
+from app.record_names import record_description, record_display_name
 from app.cache import invalidate_on_sync
 
 logger = logging.getLogger(__name__)
@@ -497,18 +498,21 @@ Summary:"""
 
 
 async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings):
-    """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node."""
-    unique = {}
+    """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node.
+
+    Resolved entities and this document's record nodes share the batched requests. Every vector is
+    generated before the first row is stored, so a failed request writes nothing and the document
+    is not marked complete.
+    """
+    rows = {}  # uuid -> (name, entity type, stored text), one row per node
     for resolved in bindings.resolved.values():
-        unique.setdefault(str(resolved), resolved)
-    entities = [(resolved, f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}")
-                for resolved in unique.values()]
-    vectors = await embeddings_store.generate_embeddings([
-        entity_embedding_text(resolved.name, resolved.entity_type, content)
-        for resolved, content in entities])
-    for (resolved, content), vector in zip(entities, vectors, strict=True):
-        await embeddings_store.store_entity_embedding(str(resolved), resolved.name,
-            entity_type=resolved.entity_type, content=content, embedding=vector)
+        rows.setdefault(str(resolved), (resolved.name, resolved.entity_type,
+                                        f"{resolved.name} | {resolved.entity_type.lower()} | {resolved.description} | from doc {doc_id}"))
+    for uuid, name, label, description in bindings.records:
+        rows.setdefault(uuid, (name, label, description))
+    vectors = await embeddings_store.generate_embeddings([entity_embedding_text(*row) for row in rows.values()])
+    for (uuid, (name, kind, content)), vector in zip(rows.items(), vectors, strict=True):
+        await embeddings_store.store_entity_embedding(uuid, name, entity_type=kind, content=content, embedding=vector)
 
 
 async def _process_implied_relationships(doc_id: int, extracted: dict, *, bindings: DocumentBindings | None = None):
@@ -640,9 +644,17 @@ async def _link(doc_id, doc_node_id, name, entity_type, rel_type, props, allowed
 
 
 async def _attach(doc_node_id, label, node_props, props, rel_type="CONTAINS_RESULT"):
-    """Create a document-owned node and link it from the document."""
-    uuid = await graph_store.create_node(label, node_props)
+    """Create a document-owned node and link it from the document.
+
+    A record node gets a `display_name`, and a vector once the document's other vectors are
+    stored (`_store_entity_embeddings`). Its `name` stays unset, so identity matching never sees it.
+    """
+    name = record_display_name(label, node_props)
+    uuid = await graph_store.create_node(label, {**node_props, "display_name": name} if name else node_props)
     await _create_relationship(doc_node_id, "Document", uuid, label, rel_type, props)
+    bindings = _document_bindings.get()
+    if name and bindings is not None:
+        bindings.records.append((uuid, name, label, record_description(label, node_props)))
     return uuid
 
 

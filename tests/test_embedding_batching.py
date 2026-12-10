@@ -12,7 +12,9 @@ configure_test_environment()
 
 from app import pipeline
 from app.embeddings import EMBEDDING_DIMENSIONS, chunk_text, embeddings_store as store
+from app.embeddings import entity_embedding_text
 from app.entity_bindings import ResolvedEntity
+from app.record_names import record_description, record_display_name
 
 
 def vector_for(text):
@@ -89,6 +91,21 @@ def empty_vector(rows):
     return rows
 
 
+def component(value, row=0, position=3):
+    def corrupt(rows):
+        rows[row].embedding = list(rows[row].embedding)
+        rows[row].embedding[position] = value
+        return rows
+    corrupt.__name__ = f"component_{value!r}"
+    return corrupt
+
+
+# pgvector refuses each of these: overflow past float32, NaN and infinity. A boolean or a string is not a number.
+BAD_COMPONENTS = [1e39, -1e39, 3.4028236e38, float("nan"), float("inf"), float("-inf"), True, "1.5", None, 10 ** 400]
+# pgvector stores each of these: zero, an integer, underflow, a denormal and the float32 maximum.
+GOOD_COMPONENTS = [0, -0.0, 3, 1e-50, 1.5e-45, 3.4028234663852886e38, -3.4028234663852886e38, 3.4028235677973366e38]
+
+
 class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.pool = PoolFixture()
@@ -97,10 +114,18 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.extracted = {"parties": [], "all_entities": [], "confidence": .9,
                           "extraction_coverage": {"status": "complete"}}
 
-    def run_document(self, provider, content, *, entities=()):
+    def run_document(self, provider, content, *, entities=(), records=()):
+        self.created = []
+
+        async def create_node(label, props):
+            self.created.append((label, props))
+            return f"record-{len(self.created)}"
+
         async def resolve(doc_id, node, doc_type, extracted, *, bindings):
             for uuid, name, kind, description in entities:
                 bindings.resolved[name] = ResolvedEntity(uuid, kind, name, description)
+            for label, props in records:  # the real writer: it queues each named record on the bindings
+                await pipeline._attach(node, label, props, {"source_doc": doc_id})
         patches = [
             patch.object(store, "pool", self.pool),
             patch.object(store.openai, "embeddings", provider),
@@ -117,6 +142,8 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(pipeline.classifier, "classify", AsyncMock(return_value={"doc_type": "general", "confidence": 1.0})),
             patch.object(pipeline.extractor, "extract", AsyncMock(return_value=self.extracted)),
             patch.object(pipeline, "_generate_document_summary", AsyncMock(return_value="Synthetic summary")),
+            patch.object(pipeline.graph_store, "create_node", create_node),
+            patch.object(pipeline, "_create_relationship", AsyncMock()),
             patch.object(pipeline, "_process_extraction", resolve),
             patch.object(pipeline, "_process_implied_relationships", AsyncMock()),
             patch.object(pipeline, "invalidate_on_sync"),
@@ -198,11 +225,68 @@ class BatchedEmbeddingTests(unittest.IsolatedAsyncioTestCase):
                 self.purge.assert_not_awaited()  # the previous index stays usable
                 self.set_hash.assert_not_awaited()
 
+    async def test_a_component_pgvector_would_refuse_fails_the_batch_whichever_row_carries_it(self):
+        for value in BAD_COMPONENTS:
+            for row in (0, 1):
+                with self.subTest(value=repr(value), row=row):
+                    texts = ["first", "second"]
+                    with patch.object(store.openai, "embeddings", ProviderFixture(component(value, row))), \
+                            patch("app.retry.asyncio.sleep", AsyncMock()):
+                        with self.assertRaisesRegex(RuntimeError, "Embedding generation failed"):
+                            await store.generate_embeddings(texts)
+
+    async def test_every_supported_component_still_passes_and_keeps_its_place(self):
+        texts = ["first", "second", "third"]
+        for number, value in enumerate(GOOD_COMPONENTS):
+            with self.subTest(value=repr(value)):
+                with patch.object(store.openai, "embeddings", ProviderFixture(component(value, row=number % 3))):
+                    batch = await store.generate_embeddings(texts)
+                self.assertEqual(len(batch), 3)
+                self.assertEqual([v[0] for v in batch], [vector_for(t)[0] for t in texts])  # reversed rows still map by index
+                self.assertEqual(batch[2 - number % 3][3], value)  # the fixture replies in reverse, so reversed row n is input 2 - n
+
     async def test_an_invalid_entity_reply_writes_no_entity_and_never_marks_the_document_complete(self):
         entities = [(f"uuid-{i}", f"Synthetic Entity {i}", "Organization", "d") for i in range(3)]
         def corrupt_entities(rows):
             return short_reply(rows) if len(rows) == 3 else rows
         result = await self.run_document(ProviderFixture(corrupt_entities), "Short source text.", entities=entities)
+        self.assertEqual(result["status"], "error", result)
+        self.assertEqual([w for w in self.pool.writes if w[0] == "entity"], [])
+        self.set_hash.assert_not_awaited()
+
+    RECORDS = [("InsurancePolicy", {"policy_number": "KT-9030", "coverage_type": "auto", "provider": "Bayview Mutual"}),
+               ("MedicalResult", {"test_name": "LDL cholesterol", "value": "131", "unit": "mg/dL", "flag": "H"}),
+               ("InsurancePolicy", {"policy_number": "KT-9030", "coverage_type": "auto", "provider": "Other Mutual"}),
+               ("Contract", {"type": "", "effective_date": ""})]  # no usable field: no name, no vector
+
+    async def test_records_and_entities_share_one_request_and_each_vector_lands_on_its_own_node(self):
+        entities = [(f"uuid-{i}", f"Synthetic Entity {i}", "Organization", f"Description {i}") for i in range(3)]
+        provider = ProviderFixture()  # replies in reverse order, each row carrying its index
+        result = await self.run_document(provider, "Short source text.", entities=entities, records=self.RECORDS)
+        self.assertEqual(result["status"], "processed", result)
+        node_requests = [r for r in provider.requests if any("type: " in t for t in r)]
+        self.assertEqual(len(node_requests), 1)  # three entities and three named records
+        self.assertEqual(len(node_requests[0]), 6)
+        stored = {w[1]: (w[2], w[3]) for w in self.pool.writes if w[0] == "entity"}
+        self.assertEqual(list(stored), ["uuid-0", "uuid-1", "uuid-2", "record-1", "record-2", "record-3"])
+        for uuid, name, kind, description in entities:
+            content = f"{name} | {kind.lower()} | {description} | from doc 7"
+            self.assertEqual(stored[uuid], (content, vector_for(entity_embedding_text(name, kind, content))))
+        # Records: the display name and every field are embedded, whatever order the provider answered in.
+        for number, (label, props) in enumerate(self.RECORDS[:3], start=1):
+            name, text = record_display_name(label, props), record_description(label, props)
+            self.assertEqual(stored[f"record-{number}"], (text, vector_for(entity_embedding_text(name, label, text))))
+        # Two records with one display name are two nodes with their own rows, and none carries a name.
+        self.assertEqual([props.get("display_name") for _, props in self.created],
+                         ["Policy KT-9030 · Auto", "LDL cholesterol 131 mg/dL", "Policy KT-9030 · Auto", None])
+        self.assertTrue(all("name" not in props for _, props in self.created))
+        self.set_hash.assert_awaited_once()
+
+    async def test_an_invalid_reply_for_entities_and_records_writes_neither_and_never_marks_the_document_complete(self):
+        entities = [("uuid-0", "Synthetic Entity 0", "Organization", "d")]
+        def corrupt(rows):
+            return short_reply(rows) if len(rows) == 4 else rows  # the request of one entity and three records
+        result = await self.run_document(ProviderFixture(corrupt), "Short source text.", entities=entities, records=self.RECORDS)
         self.assertEqual(result["status"], "error", result)
         self.assertEqual([w for w in self.pool.writes if w[0] == "entity"], [])
         self.set_hash.assert_not_awaited()

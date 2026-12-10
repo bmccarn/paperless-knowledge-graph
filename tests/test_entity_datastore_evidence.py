@@ -518,7 +518,8 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.resolver.unmerge_entities(merge_id, review_method="entity_review_api")
         self.assertEqual(result["status"], "reverted")
         self.assertEqual((await self.graph.get_node(remove))["properties"],
-                         {"uuid": remove, "full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
+                         {"uuid": remove, "full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701",
+                          "display_name": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
         self.assertEqual((await links(keep), await links(remove)), ([991711], [991712]))
         self.assertEqual((await self.resolver.auto_merge_check(keep, remove))["blocker"], "decision_row")
 
@@ -595,7 +596,9 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.seed_embedding(keep, "Synthetic Existing")
         before = await self.row(keep)
         async with self.graph.driver.session() as session:
-            await session.run("CREATE (:MedicalResult {uuid:$uuid, test_name:'Synthetic test'})", uuid=self.prefix+"unnamed")
+            # A record node has no name; its fields name it. One with no usable field stays out.
+            await session.run("CREATE (:MedicalResult {uuid:$uuid, test_name:'Synthetic test', value:'7', unit:'mg'})", uuid=self.prefix+"record")
+            await session.run("CREATE (:Contract {uuid:$uuid, type:'', effective_date:'None'})", uuid=self.prefix+"empty-record")
             await session.run("CREATE (:Document {uuid:$uuid, name:'Synthetic source'})", uuid=self.prefix+"document")
             await session.run("MATCH (n {uuid:$uuid}) SET n:Searchable", uuid=missing[0])
             await session.run("CREATE (:Organization {uuid:$uuid, name:[1,2]})", uuid=self.prefix+"malformed-list")
@@ -603,13 +606,16 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         model = self.store.generate_embedding
         model.reset_mock()
         report = await backfill_entity_embeddings(self.store, self.graph.driver, batch_size=2)
-        self.assertEqual(report["missing"], 3)
-        self.assertEqual(report["by_label"], {"DocumentRef": 1, "Organization": 1, "Person": 1, "Searchable": 1})
+        self.assertEqual(report["missing"], 4)
+        self.assertEqual(report["by_label"], {"DocumentRef": 1, "MedicalResult": 1, "Organization": 1, "Person": 1, "Searchable": 1})
         model.assert_not_awaited()
         self.assertTrue(all([await self.row(u) is None for u in missing]))
         report = await backfill_entity_embeddings(self.store, self.graph.driver, apply=True, batch_size=2)
-        self.assertEqual(report["inserted"], 3)
-        self.assertEqual(model.await_count, 3)
+        self.assertEqual(report["inserted"], 4)
+        self.assertEqual(model.await_count, 4)
+        record = await self.row(self.prefix + "record")
+        self.assertEqual((record["entity_name"], record["entity_type"]), ("Synthetic test 7 mg", "MedicalResult"))
+        self.assertIsNone(await self.row(self.prefix + "empty-record"))
         self.assertEqual(await self.row(keep), before)
         model.reset_mock()
         self.assertEqual((await backfill_entity_embeddings(self.store, self.graph.driver, apply=True, batch_size=2))["missing"], 0)

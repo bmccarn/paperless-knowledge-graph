@@ -21,14 +21,14 @@ const pages = [
 ];
 type Row = { title: string; href: string };
 type Group = { title: string; rows: Row[]; failed?: boolean };
-type SearchNode = { labels: string[]; properties: { uuid: string; name?: string } };
+type SearchNode = { labels: string[]; properties: { uuid: string; name?: string; display_name?: string } };
 
 async function findEntities(query: string, current: () => boolean): Promise<Row[]> {
   const rows: Row[] = [];
   for (let offset = 0; rows.length < 5 && current(); offset += 50) {
     const data = await graphSearch(query, undefined, 50, offset);
     rows.push(...data.results.filter((node: SearchNode) => !node.labels.includes("Document") && !node.labels.includes("DocumentRef"))
-      .map((node: SearchNode) => ({ title: displayName(node.properties.name ?? "", node.properties.uuid, node.labels[0] ?? ""), href: `/graph?focus=${encodeURIComponent(node.properties.uuid)}` })));
+      .map((node: SearchNode) => ({ title: displayName(node.properties.name ?? node.properties.display_name ?? "", node.properties.uuid, node.labels[0] ?? ""), href: `/graph?focus=${encodeURIComponent(node.properties.uuid)}` })));
     if (!data.has_more) break;
   }
   return rows.slice(0, 5);

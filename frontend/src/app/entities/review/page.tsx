@@ -30,6 +30,8 @@ import {
 } from "@/lib/api";
 import { errMsg } from "@/lib/utils";
 import { AlertCircle, ArrowLeft, CheckCircle2, GitMerge, History, Info, RefreshCw, Split, TriangleAlert, Undo2, UsersRound, X } from "lucide-react";
+import { IdentityManager } from "@/components/identity/identity-manager";
+import { flagWord } from "@/lib/identity-review";
 import { PageTitle } from "@/components/page-title";
 
 interface Entity { uuid: string; name: string; properties: Record<string, unknown> }
@@ -69,7 +71,7 @@ interface StewardResult {
   suggest_review?: number;
 }
 
-type MergeRef = Pick<EntityMerge, "merge_id" | "primary_name" | "duplicate_name">;
+type MergeRef = Pick<EntityMerge, "merge_id" | "primary_name" | "duplicate_name" | "duplicate_names">;
 
 const SUGGESTIONS: Record<string, string> = {
   suggest_merge: "Steward suggests merging",
@@ -77,17 +79,7 @@ const SUGGESTIONS: Record<string, string> = {
   suggest_review: "Steward suggests a closer look",
 };
 const RISK_COLORS: Record<string, string> = { low: "var(--verified)", medium: "var(--partial)", high: "var(--error)" };
-const FLAG_WORDS: Record<string, string> = {
-  shared_source_document: "Shared source document",
-  direct_edge: "Directly linked",
-  conflicting_identifiers: "Conflicting identifiers",
-  different_identity_hints: "Different identity hints",
-  status_carried_over: "Review status carried over",
-};
-
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1).replaceAll("_", " ");
-const flagWord = (flag: string) =>
-  flag.startsWith("scalar_clash:") ? `Different ${flag.slice("scalar_clash:".length).replaceAll("_", " ")}` : FLAG_WORDS[flag] ?? sentence(flag);
 const pairKey = (candidate: Candidate) => `${candidate.left.uuid}:${candidate.right.uuid}`;
 const graphHref = (uuid: string) => `/graph?focus=${encodeURIComponent(uuid)}`;
 const pad = (value: number) => String(value).padStart(2, "0");
@@ -169,6 +161,13 @@ export default function EntityReviewPage() {
     return load();
   };
 
+  const identityChanged = () => {
+    setNotice(null);
+    setToast(null);
+    void refresh();
+    void loadMerges();
+  };
+
   const runSteward = async () => {
     setStewardRunning(true);
     setNotice(null);
@@ -232,7 +231,8 @@ export default function EntityReviewPage() {
   };
 
   const undo = async (merge: MergeRef) => {
-    const duplicate = merge.duplicate_name ?? "the merged entity";
+    const duplicate = merge.duplicate_names && merge.duplicate_names.length > 1
+      ? `${merge.duplicate_names.length} records` : merge.duplicate_name ?? "the merged entity";
     const primary = merge.primary_name ?? "the kept entity";
     setBusyKey(merge.merge_id);
     setBusyAction("undo");
@@ -279,11 +279,12 @@ export default function EntityReviewPage() {
             <PageTitle name="Entities" />
             <h1 className="page-title">Entities</h1>
             <p className="copy-14 text-fg-muted">
-              Review possible duplicates before they merge. You can undo a merge from{" "}
+              Review aliases and combine duplicates. Undo a merge in{" "}
               <a href="#recent-merges" className="text-fg underline underline-offset-4">Recent merges</a>.
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <IdentityManager disabled={locked} onChanged={identityChanged} />
             <Button onClick={runSteward} disabled={loading || locked} loading={stewardRunning} variant="secondary" size="sm">
               <GitMerge />
               Run steward
@@ -371,6 +372,10 @@ export default function EntityReviewPage() {
                           <GitMerge />
                           {busy && busyAction === "merge" ? "Merging..." : "Merge"}
                         </Button>
+                        <IdentityManager disabled={locked} onChanged={identityChanged}
+                          initial={{ uuid: candidate.left.uuid, label: candidate.label, name: candidate.left.name }}
+                          duplicate={{ uuid: candidate.right.uuid, name: candidate.right.name,
+                            documents: Array.isArray(candidate.right.properties.source_doc_ids) ? candidate.right.properties.source_doc_ids.length : 0 }} />
                         <Button
                           size="sm"
                           variant="outline"
@@ -419,6 +424,7 @@ export default function EntityReviewPage() {
             ) : (
               <ul className="divide-y divide-border border-t border-border">
                 {merges.map((row) => {
+                  const group = row.duplicate_names && row.duplicate_names.length > 1 ? row.duplicate_names : null;
                   const duplicate = row.duplicate_name ?? "Unnamed entity";
                   const primary = row.primary_name ?? "Unnamed entity";
                   return (
@@ -426,10 +432,14 @@ export default function EntityReviewPage() {
                       <div className="min-w-0 flex-1 space-y-1">
                         <p className="label-13 break-words text-fg">
                           {/* The merged entity exists again only after a clean undo. */}
-                          {row.status === "reverted" ? <EntityName uuid={row.duplicate_uuid} name={duplicate} /> : duplicate}
+                          {group ? `${group.length} records` : row.status === "reverted" ? <EntityName uuid={row.duplicate_uuid} name={duplicate} /> : duplicate}
                           <span className="text-fg-muted"> into </span>
                           <EntityName uuid={row.primary_uuid} name={primary} />
                         </p>
+                        {group && <details className="label-12 text-fg-muted">
+                          <summary className="cursor-pointer py-1 text-ink">Show merged names</summary>
+                          <p className="break-words">{[...new Set(group)].join(" · ")}</p>
+                        </details>}
                         <p className="label-12 text-fg-muted tabular-nums"><time dateTime={row.created_at}>{when(row.created_at)}</time></p>
                         {row.risk_flags.length > 0 && (
                           <ul aria-label="Risk flags" className="flex flex-wrap gap-x-3 gap-y-1 label-12 text-fg-muted">

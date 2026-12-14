@@ -258,7 +258,7 @@ def nb_summary(uid):
             'records': [{'doc_id': doc, 'inferred': flag, 'confidence': score} for doc, flag, score in records],
             'neighbor': {'id': other, 'label': neighbor_label, 'name': neighbor_name,
                          **{k: v for k, v in nb_fields(other).items() if k != 'is_hub'}}})
-    return {'focus': {'id': uid, 'label': label, 'name': name, 'aliases': [], **nb_fields(uid)},
+    return {'focus': {'id': uid, 'label': label, 'name': name, 'aliases': [], 'can_review': bool(name and label != 'Document'), **nb_fields(uid)},
             'links': sorted(links, key=lambda link: link['key']),
             'documents': {str(doc): TIMELINE_DOCS[str(doc)] if uid == 'nb-timeline' else {key: document(doc)[key] for key in ('title', 'date', 'doc_type')} for doc in sorted(documents)},
             'owner_status': 'chosen',

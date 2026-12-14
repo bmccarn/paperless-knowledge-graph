@@ -75,7 +75,13 @@ def _matches(candidate, node_uuid, snapshot, other_snapshot):
     names = set(candidate.get("names") or [])
     snapshot_names = set(snapshot.get("names") or [])
     if not names & snapshot_names:
-        return False
+        from app.entity_policy import name_key
+        kind = candidate.get("type")
+        # A user can type an inverted name or a punctuated initial when confirming an alias.
+        canonical = snapshot.get("canonical_name")
+        if (not canonical or not candidate.get("canonical_name")
+                or name_key(candidate["canonical_name"], kind) != name_key(canonical, kind)):
+            return False
     # For reviewed same-name entities, a known source can identify the opposite
     # side. An unknown/new source remains ambiguous and cannot authorize merging.
     if snapshot_names & set(other_snapshot.get("names") or []):
@@ -118,12 +124,13 @@ def merge_is_prohibited(left: dict, right: dict, decisions: list[dict]) -> bool:
     return False
 
 
-def carried_vetoes(keep: dict, remove: dict, decisions: list[dict]) -> list[dict]:
+def carried_vetoes(keep: dict, remove: dict, decisions: list[dict], *others: dict) -> list[dict]:
     """Carry every affected veto onto the surviving canonical identity."""
+    identities = (keep, remove, *others)
     combined = {
         **keep,
-        "names": sorted(set(keep.get("names") or []) | set(remove.get("names") or [])),
-        "source_doc_ids": sorted(set(keep.get("source_doc_ids") or []) | set(remove.get("source_doc_ids") or [])),
+        "names": sorted({name for item in identities for name in item.get("names") or []}),
+        "source_doc_ids": sorted({doc for item in identities for doc in item.get("source_doc_ids") or []}),
     }
     carried = []
     for row in decisions:
@@ -133,7 +140,7 @@ def carried_vetoes(keep: dict, remove: dict, decisions: list[dict]) -> list[dict
         snapshots = {side: _snapshot(row.get(f"{side}_identity")) for side in ("left", "right")}
         changed = False
         for side, other in (("left", "right"), ("right", "left")):
-            if any(_matches(candidate, row.get(f"{side}_uuid"), snapshots[side], snapshots[other]) for candidate in (keep, remove)):
+            if any(_matches(candidate, row.get(f"{side}_uuid"), snapshots[side], snapshots[other]) for candidate in identities):
                 result[f"{side}_uuid"] = keep["uuid"]
                 result[f"{side}_identity"] = {
                     **combined,
@@ -178,40 +185,54 @@ def alias_revocations(node: dict) -> list[dict]:
     return records
 
 
+def reviewed_names(decisions: list[dict], kind: str) -> dict[str, set[str]]:
+    """Combine only the names explicitly approved in the same review, even after a rebuild."""
+    from app.entity_policy import EXPLICIT_REVIEW_METHOD, name_key
+    groups = {}
+    for row in decisions:
+        if (row.get("decision") not in {"merged", "alias_confirmed"} or row.get("provenance") != "human_review"
+                or row.get("identity_status") != "active" or not row.get("review_id")
+                or row.get("review_method") != EXPLICIT_REVIEW_METHOD):
+            continue
+        pair = [_snapshot(row.get(side)) for side in ("left_identity", "right_identity")]
+        if any(item.get("type") != kind or not item.get("canonical_name") for item in pair):
+            continue
+        names = {name_key(value, kind) for item in pair
+                 for value in [item["canonical_name"], *(item.get("reviewed_names") or [])]}
+        if "" not in names:
+            groups.setdefault(row["review_id"], set()).update(names)
+    return groups
+
+
 def alias_replay_prohibited(canonical: dict, alias: str, kind: str, decisions: list[dict]) -> bool:
     """Negative pair authority follows explicitly reviewed lineage, not UUIDs."""
-    from app.entity_policy import EXPLICIT_REVIEW_METHOD, name_key
-    canonical_key = name_key(canonical.get("name", ""), kind)
-    alias_key = name_key(alias, kind)
+    from app.entity_policy import name_key
+    canonical_key, alias_key = name_key(canonical.get("name", ""), kind), name_key(alias, kind)
     for row in decisions:
-        if row.get("decision") != "alias_revoked":
+        if row.get("decision") != "alias_revoked" and not (
+                row.get("decision") == "alias_removed" and row.get("identity_status") in {"active", "pending"}):
             continue
         left, right = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
+        if row.get("decision") == "alias_removed" and "change" in left:
+            left, right = right, left
         if left.get("type") != kind or right.get("type") != kind:
             continue
         hints, current_hints = left.get("identity_hints") or [], canonical.get("identity_hints") or []
         if hints and current_hints and not set(hints) & set(current_hints):
             continue
         revoked = name_key(right.get("canonical_name", ""), kind)
+        if revoked not in {alias_key, canonical_key}:
+            continue
         lineage = {name_key(left.get("canonical_name", ""), kind)}
         # Follow positive canonical lineage, but do not traverse the revoked
         # alias itself: that would turn a pair veto into a global name ban.
-        changed = True
-        while changed:
-            changed = False
-            for review in decisions:
-                if (review.get("decision") != "merged" or review.get("provenance") != "human_review"
-                        or review.get("identity_status") != "active"
-                        or review.get("review_method") != EXPLICIT_REVIEW_METHOD or not review.get("review_id")):
-                    continue
-                snapshots = [_snapshot(review.get(f"{side}_identity")) for side in ("left", "right")]
-                if any(snapshot.get("type") != kind for snapshot in snapshots):
-                    continue
-                names = {name_key(name, kind) for snapshot in snapshots
-                         for name in [snapshot.get("canonical_name", ""), *(snapshot.get("reviewed_names") or [])]} - {"", revoked}
-                if names & lineage and not names <= lineage:
-                    lineage |= names
-                    changed = True
+        groups = reviewed_names(decisions, kind).values()
+        size = 0
+        while size < len(lineage):
+            size = len(lineage)
+            for group in groups:
+                if (group - {revoked}) & lineage:
+                    lineage |= group - {revoked}
         if (alias_key == revoked and canonical_key in lineage) or (canonical_key == revoked and alias_key in lineage):
             return True
     return False

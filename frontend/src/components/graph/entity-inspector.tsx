@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { ChevronDown, ChevronRight, CopyCheck, FileText, GitFork, MessageSquareText, Minus, Plus, Table2, X } from "lucide-react";
+import { IdentityManager } from "@/components/identity/identity-manager";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { KindShape, TypeDot } from "@/components/kind-shape";
@@ -162,7 +163,8 @@ function Actions({ name, children }: { name: string; children?: ReactNode }) {
 }
 
 /** The focus entity's kind, name, aliases, actions, key facts and support summary. "facts" leaves out the support summary. */
-export function EntityFacts({ summary, detail = "full", children, onSelectLink }: { summary: NodeSummary; detail?: "full" | "facts"; children?: ReactNode; onSelectLink?: RowEvents["onSelectLink"] }) {
+type IdentityChanged = (kept: string, removed: string[]) => void;
+export function EntityFacts({ summary, detail = "full", children, onSelectLink, onIdentityChanged }: { summary: NodeSummary; onIdentityChanged: IdentityChanged; detail?: "full" | "facts"; children?: ReactNode; onSelectLink?: RowEvents["onSelectLink"] }) {
   const { focus } = summary;
   const name = entityName(focus);
   const facts = keyFacts(summary);
@@ -172,8 +174,17 @@ export function EntityFacts({ summary, detail = "full", children, onSelectLink }
       <p className="flex items-center gap-2 label-13 text-fg-muted">
         <KindShape label={focus.label} className="text-fg-muted" />{focus.is_owner && <span className="inline-flex items-center gap-1 rounded-sm bg-accent-bg px-1.5 py-0.5 label-12 text-ink"><CopyCheck aria-hidden className="size-3.5" />Archive owner</span>}
       </p>
-      {focus.aliases.length > 0 && <p className="label-13 text-fg-muted">Also {focus.aliases.join(", ")}</p>}
-      <Actions name={name}>{children}</Actions>
+      {focus.aliases.length > 3 ? (
+        <details className="mt-1 label-13 text-fg-muted">
+          <summary className="cursor-pointer py-1 text-ink">{plural(focus.aliases.length, "alternate name")}</summary>
+          <p className="break-words">{focus.aliases.join(" · ")}</p>
+        </details>
+      ) : focus.aliases.length > 0 && <p className="label-13 break-words text-fg-muted">Also {focus.aliases.join(", ")}</p>}
+      <Actions name={name}>
+        {children}
+        {focus.can_review &&
+          <IdentityManager initial={{ uuid: focus.id, name, label: focus.label }} onChanged={onIdentityChanged} />}
+      </Actions>
       {facts.length > 0 && (
         <>
           <h3 className={heading}>Key facts</h3>
@@ -201,13 +212,13 @@ export function EntityFacts({ summary, detail = "full", children, onSelectLink }
 }
 
 /** The focus entity: kind, name, aliases, actions, key facts, support summary, links by family and documents. */
-export function FocusInspector({ summary, onClose, onOpenTable, onExplore, ...events }: { summary: NodeSummary; onClose?: () => void; onOpenTable: () => void; onExplore: () => void } & RowEvents) {
+export function FocusInspector({ summary, onClose, onOpenTable, onExplore, onIdentityChanged, ...events }: { summary: NodeSummary; onIdentityChanged: IdentityChanged; onClose?: () => void; onOpenTable: () => void; onExplore: () => void } & RowEvents) {
   const name = entityName(summary.focus);
   const documents = documentsByDate(summary);
   const groups = linksByFamily(summary);
   return (
     <Shell label={`Inspector: ${name}`} onClose={onClose}>
-      <EntityFacts summary={summary} onSelectLink={events.onSelectLink}>
+      <EntityFacts summary={summary} onSelectLink={events.onSelectLink} onIdentityChanged={onIdentityChanged}>
         <Button variant="outline" asChild>
           <Link href={`/documents?entity=${encodeURIComponent(summary.focus.id)}`}><FileText /><span className="tabular-nums">{plural(documents.length, "document")}</span></Link>
         </Button>

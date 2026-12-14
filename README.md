@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/f7b28ffc-746a-4237-bc67-d10b57a2c045
 - **Planned, audited queries.** A [Strands](https://strandsagents.com) planner drives retrieval and synthesis. A full source audit follows, with at most one repair before the app returns an answer limited to what the evidence supports.
 - **Strict mode.** For high-stakes questions, the app builds an evidence pack, a claim ledger, trust scores and repair notes.
 - **Timeline mode.** Change-over-time questions return dated events from the verified answer, sorted by date, with the source wording and links kept.
-- **Entity steward.** The steward suggests merges, splits and review items after manual merges, after each sync and on a schedule. It merges entities by itself only for exact-duplicate pairs of low-risk types and of addresses, and only when `ENTITY_STEWARD_AUTO_MERGE=on`. The default, `shadow`, records those pairs as suggestions and merges nothing.
+- **Entity steward.** The steward suggests merges, splits and review items after a quick pair merge, after each sync and on a schedule. It merges entities by itself only for exact-duplicate pairs of low-risk types and of addresses, and only when `ENTITY_STEWARD_AUTO_MERGE=on`. The default, `shadow`, records those pairs as suggestions and merges nothing.
 - **Concurrent processing.** A semaphore limits how many documents process in parallel.
 - **Retries.** LLM and database calls retry transient errors with exponential backoff and jitter.
 - **Caching.** Query, vector and graph caches use Redis. Set `REDIS_URL` to a value starting with `memory:` to use bounded in-process caches instead.
@@ -298,8 +298,12 @@ Requests without `submission_id` behave as before.
 | `/entity-review/candidates` | GET | Possible duplicate entities with deterministic scores and the latest steward suggestions |
 | `/entity-review/steward/task` | POST | Runs the entity steward as a background task |
 | `/entity-review/merge` | POST | Merges a reviewed duplicate pair, then schedules a focused steward pass |
+| `/entity-review/identity/{node_uuid}` | GET | Lists suggested duplicates, alias status and alias history for a named entity |
+| `/entity-review/alias` | POST | Confirms, removes or undoes an alias change at the reviewed version |
+| `/entity-review/preview` | POST | Compares records, lists documents and relationships, and returns a version for confirmation |
+| `/entity-review/merge-group` | POST | Combines a previewed selection in one graph transaction and records one undo entry |
 | `/entity-review/merges` | GET | Lists journaled merges (`since`, `method`, `status` filters) |
-| `/entity-review/unmerge` | POST | Undoes a journaled merge; if the survivor changed since, resets merged fields and reindexes the duplicate's documents |
+| `/entity-review/unmerge` | POST | Restores a journaled merge. Group undo stops if the graph changed. A quick pair merge can fall back to reindexing the duplicate's documents. |
 | `/entity-review/split` | POST | Marks a pair as distinct |
 | `/entity-review/ignore` | POST | Hides a candidate pair from review |
 | `/logs` | GET | Buffered log lines as JSON, filterable by level and time |
@@ -341,7 +345,15 @@ The graph explorer opens in 2D. You can expand nodes, inspect sources, filter by
 
 ## Evidence-aware entity identity
 
-Entity resolution uses versioned evidence rules and document-local UUID/type bindings. Legacy aliases stay searchable but are not trusted. Similarity alone cannot link two identities or add a trusted alias. The bulk `/resolve-entities` endpoint only reports candidates, and reviewed merges go through `/entity-review/merge`. See the [policy, migration and repair gates](docs/specs/evidence-aware-entity-resolution.md).
+Open **Manage identity** in the graph's Focus view or on **Entities**. Choose **Find duplicates** to compare up to 200 records of one type. Search for a former name if the suggestions miss it. **Preview merge** shows the source documents, relationships and conflicts. The primary record keeps its name and existing details. If a field is missing, the first record in UUID order with that field supplies its value. The merge keeps the source links and leaves the files in Paperless unchanged.
+
+Use **Aliases** to confirm a spelling or former name when there is no separate record to merge. Confirmed names can match future documents. Legacy aliases stay searchable until you remove them and need confirmation before they can match across documents. Removing an alias leaves existing links in place. **History** lets you undo alias changes, newest first.
+
+**Recent merges** on **Entities** lists each group once. Undo later edits and merges that changed the same record or its links first. If a source changed, group undo stops to protect the new evidence. After undo, you can review the records again and choose a different group. Use **Keep split** to mark a pair as distinct. A group merge does not start a steward pass.
+
+The API takes `primary_uuid` and `duplicate_uuids` at `/entity-review/preview`. Send the same selection and the returned `version` to `/entity-review/merge-group`. For an alias edit, send `node_uuid`, the identity response's `version`, and an `action` of `confirm` or `remove` with `alias`, or `undo` with the change's `review_id`. A stale version returns HTTP 409.
+
+Entity resolution uses versioned evidence rules and document-local UUID/type bindings. Similarity alone cannot link two identities or add a trusted alias. The bulk `/resolve-entities` endpoint only reports candidates. See the [policy, migration and repair gates](docs/specs/evidence-aware-entity-resolution.md).
 
 ## Evaluation harness
 

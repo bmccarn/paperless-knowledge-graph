@@ -35,11 +35,22 @@ export function groupResults(rows: EntityRow[]): { title: string; rows: EntityRo
 /** The entity to open for `/graph?q=`: the only row whose name equals the text, ignoring case. */
 export function exactMatch(rows: EntityRow[], text: string, hasMore = false): EntityRow | null {
   const wanted = text.trim().toLowerCase();
+  if (rows.some(row => row.documents > 0 && row.alias?.trim().toLowerCase() === wanted)) return null;
   const matches = rows.filter(row => row.name.trim().toLowerCase() === wanted);
   if (matches.length !== 1) return null;
   // Relevance puts exact names first. Only a following partial match establishes the end of that group.
   if (hasMore && (rows.length < 2 || matches[0] !== rows[0])) return null;
   return matches[0];
+}
+
+/** The API ranks exact matches with documents before empty records. A search-only alias still needs review. */
+export function exactAlias(rows: EntityRow[], text: string, hasMore = false): EntityRow | null {
+  const wanted = text.trim().toLowerCase();
+  const first = rows[0];
+  if (!first?.documents || first.alias?.trim().toLowerCase() !== wanted || (hasMore && rows.length < 2)) return null;
+  if (rows.slice(1).some(row => row.documents > 0 &&
+    [row.name, row.alias].some(name => name?.trim().toLowerCase() === wanted))) return null;
+  return first;
 }
 
 /** The top 10 by evidence documents, without the owner and the other Persons that match the owner setting. */

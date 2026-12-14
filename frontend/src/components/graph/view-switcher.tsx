@@ -142,6 +142,7 @@ export function useViewKeys() {
   // A shortcut can arrive as soon as the new view appears. Bind its parameters before paint.
   useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"]')) return;
       const current = new URLSearchParams(params);
       const view = keyedView(event, isTextField(event.target), parseGraphState(current));
       if (!view) return;

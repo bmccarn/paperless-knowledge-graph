@@ -10,9 +10,10 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { ApiError, getGraphNodeSummary, searchEntities } from "@/lib/api";
+import { getIdentity } from "@/lib/identity-review";
 import { nodeLabelText } from "@/lib/categories";
 import {
-  addRecent, defaultFocus, entityName, exactMatch, groupResults, highlight, parseRecent, RECENT_KEY,
+  addRecent, defaultFocus, entityName, exactAlias, exactMatch, groupResults, highlight, parseRecent, RECENT_KEY,
   type EntityRow, type RecentEntity,
 } from "@/lib/graph-landing";
 import type { NodeSummary } from "@/lib/graph-layout";
@@ -34,7 +35,7 @@ const subscribeRecent = (change: () => void) => {
 
 /** Put a focused entity first in Recent. */
 export const rememberRecent = (entity: RecentEntity) => writeRecent(addRecent(parseRecent(readRecent()), entity));
-const forgetRecent = (id: string) => writeRecent(parseRecent(readRecent()).filter(item => item.id !== id));
+export const forgetRecent = (id: string) => writeRecent(parseRecent(readRecent()).filter(item => item.id !== id));
 
 // The summary `/graph` fetched to check that the last Recent entity still exists; the view uses it once.
 let opened: { id: string; summary: Promise<NodeSummary> } | null = null;
@@ -134,7 +135,8 @@ export function GraphSearch({ className, onFind }: { className?: string; onFind?
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
       if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented
-        || target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+        || target.closest('[role="dialog"], [role="alertdialog"]') || target.isContentEditable
+        || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       event.preventDefault();
       input.current?.focus();
     };
@@ -336,10 +338,17 @@ export function GraphOpener({ query }: { query: string }) {
     };
     (async () => {
       if (text.length >= 2) {
-        // Search ranks matching names first. Two entities distinguish a unique name from duplicates.
+        // Only the primary spelling and confirmed aliases can open directly.
         const page = await searchEntities(text, 2, signal);
         const match = exactMatch(page.rows, text, page.next !== null);
         if (match) return open(match.id, undefined, false);
+        const alias = exactAlias(page.rows, text, page.next !== null);
+        if (alias) {
+          const review = await getIdentity(alias.id, signal).catch(() => null);
+          if (signal.aborted) return;
+          if (review?.aliases.some(row => (row.status === "confirmed" || row.status === "spelling") && [row.name, ...row.forms].some(
+            name => name.trim().toLowerCase() === text.toLowerCase()))) return open(alias.id, undefined, false);
+        }
       }
       const last = parseRecent(readRecent())[0];
       if (last) {

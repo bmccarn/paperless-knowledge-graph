@@ -18,7 +18,8 @@ from typing import Literal, Optional
 from app.config import settings
 from app.retry import QUICK_BACKOFF, QuestionDeadlineExceeded, model_client_options, retry_with_backoff
 from app.embeddings import embeddings_store
-from app.graph import graph_store, _graph_node_id
+from app.graph import MergeDrift, graph_store, _graph_node_id
+from app.identity_review import MAX_SELECTION, hides_pair
 from app.pipeline import (
     deferred_extraction_ids, sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document,
     report_document_result)
@@ -29,7 +30,7 @@ from app.classifier import classifier
 from app.extractor import extractor
 from app.entity_resolver import entity_resolver
 from app.entity_decisions import EntityMergeProhibited
-from app.entity_steward import entity_steward, SUGGESTION_DECISIONS, TERMINAL_DECISIONS
+from app.entity_steward import entity_steward, SUGGESTION_DECISIONS
 from app.cache import get_all_cache_stats, invalidate_on_sync, invalidate_on_sync_async
 from app.strands_orchestrator import strands_orchestrator
 from app import conversations
@@ -658,6 +659,25 @@ class EntityDecisionRequest(BaseModel):
 class EntityMergeRequest(BaseModel):
     primary_uuid: str
     duplicate_uuid: str
+
+
+class IdentitySelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    primary_uuid: str = Field(min_length=1, max_length=200)
+    duplicate_uuids: list[str] = Field(min_length=1, max_length=MAX_SELECTION - 1)
+
+
+class ReviewedSelection(IdentitySelection):
+    version: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+class AliasEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    node_uuid: str = Field(min_length=1, max_length=200)
+    version: str = Field(pattern="^[a-f0-9]{64}$")
+    action: Literal["confirm", "remove", "undo"]
+    alias: str = Field(default="", max_length=256)
+    review_id: str = Field(default="", max_length=100)
 
 
 class EntityUnmergeRequest(BaseModel):
@@ -1691,7 +1711,7 @@ async def entity_review_candidates(limit: int = 50):
     ignored_pairs = {
         tuple(sorted([d["left_uuid"], d["right_uuid"]]))
         for d in decisions
-        if d["decision"] in TERMINAL_DECISIONS
+        if hides_pair(d)
     }
     suggestions = _entity_suggestion_map(decisions)
     candidates = await graph_store.get_entity_review_candidates(ignored_pairs, limit=limit)
@@ -1752,6 +1772,60 @@ async def entity_review_split(req: EntityDecisionRequest):
     return {"status": "split_requested", "decision": decision}
 
 
+@app.get("/entity-review/identity/{node_uuid}")
+async def get_identity_review(node_uuid: str):
+    try:
+        return await entity_resolver.identity_review(node_uuid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/entity-review/preview")
+async def preview_identity_merge(req: IdentitySelection):
+    try:
+        result = await entity_resolver.preview_merge([req.primary_uuid, *req.duplicate_uuids])
+        await readable_documents(result)
+        return result
+    except EntityMergeProhibited as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/entity-review/alias")
+async def edit_identity_alias(req: AliasEdit):
+    async with _graph_mutation("edit-alias"):
+        try:
+            return await entity_resolver.edit_alias(req.node_uuid, req.version, req.action, req.alias,
+                                                    req.review_id, review_method="entity_review_api")
+        except (EntityMergeProhibited, MergeDrift) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await invalidate_on_sync_async()
+            _clear_freshness_cache()
+
+
+@app.post("/entity-review/merge-group")
+async def merge_identity_group(req: ReviewedSelection):
+    """One explicit decision, one graph transaction and one undo. No unrelated steward run."""
+    async with _graph_mutation("merge-entities"):
+        try:
+            merged = await entity_resolver.merge_entities(
+                req.primary_uuid, req.duplicate_uuids[0], additional_uuids=tuple(req.duplicate_uuids[1:]),
+                expected_version=req.version, review_method="entity_review_api")
+            return {"status": "merged", "merge_id": merged["merge_id"], "primary_uuid": req.primary_uuid,
+                    "merged_count": len(req.duplicate_uuids)}
+        except (EntityMergeProhibited, MergeDrift) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await invalidate_on_sync_async()
+            _clear_freshness_cache()
+
+
 @app.post("/entity-review/merge")
 async def entity_review_merge(req: EntityMergeRequest):
     async with _graph_mutation("merge-entities"):
@@ -1776,6 +1850,8 @@ async def entity_review_unmerge(req: EntityUnmergeRequest):
     async with _graph_mutation("unmerge-entities"):
         try:
             result = await entity_resolver.unmerge_entities(req.merge_id, req.note, review_method="entity_review_api")
+        except MergeDrift as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except Exception as e:

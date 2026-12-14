@@ -5,6 +5,7 @@ import {
   defaultFocus,
   entityName,
   entityRow,
+  exactAlias,
   exactMatch,
   groupResults,
   highlight,
@@ -50,6 +51,18 @@ test("typeahead shows at most 8 results grouped by kind in the fixed order", () 
     ["Time", ["8"]], ["Other", ["6"]],
   ]);
   assert.equal(groups.flatMap(group => group.rows).length, 8);
+});
+
+test("?q= checks a supported alternate name before opening a sourceless namesake", () => {
+  const reviewed = { ...row("a", "Person", "Dana Sutton"), alias: "Dana Vale" };
+  const namesake = row("b", "Person", "Dana Vale");
+  const results = [reviewed, { ...namesake, documents: 0 }];
+  assert.equal(exactMatch(results, "Dana Vale"), null);
+  assert.equal(exactAlias(results, " dana vale ", true), reviewed);
+  assert.equal(exactAlias([reviewed, namesake], "Dana Vale"), null);
+  assert.equal(exactAlias([reviewed, { ...reviewed, id: "c" }], "Dana Vale"), null);
+  assert.equal(exactAlias([reviewed], "Dana Vale", true), null);
+  assert.equal(exactAlias([reviewed], "Dana"), null);
 });
 
 test("?q= opens an entity only when exactly one name equals the text", () => {

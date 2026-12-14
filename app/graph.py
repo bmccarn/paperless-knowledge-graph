@@ -15,6 +15,7 @@ from app.retry import retry_db
 from app.relationship_support import merge_support_properties, support_records
 from app.record_names import record_display_name, record_label
 from app.graph_fields import EVIDENCE_TYPES, HUB_LINKS, link_support, owner_matches
+from app.identity_review import aliases, alias_version, can_review, fingerprint
 from app.relationship_families import FAMILIES, classify_relationship
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,38 @@ def _merge_risk_flags(primary: dict, duplicate: dict, edges: list[dict]) -> list
             and any(primary.get(key) != duplicate.get(key) for key in ("resolution_status", "review_anchor")):
         flags.append("status_carried_over")
     return flags
+
+
+def _fill_missing_fields(properties: dict, other: dict) -> None:
+    """Use the same first populated field in the group preview and in the merged record."""
+    for key, value in other.items():
+        if properties.get(key) in (None, "", []):
+            properties[key] = value
+
+
+def selection_flags(image: dict, primary_uuid: str) -> tuple[list[str], dict[str, set[str]]]:
+    """Compare with the primary, using the first populated value by UUID for missing fields."""
+    props = {node["props"]["uuid"]: node["props"] for node in image["nodes"]}
+    combined = dict(props[primary_uuid])
+    flags = set()
+    conflicts = {uid: set() for uid in props}
+    for edge in image["edges"]:
+        pair = {edge["start"].get("uuid"), edge["end"].get("uuid")}
+        if len(pair) == 2 and pair <= props.keys():
+            flags.add("direct_edge")
+            for uid in pair:
+                conflicts[uid].add("direct_edge")
+    docs = set(combined.get("source_doc_ids") or [])
+    for uid, other in props.items():
+        if uid == primary_uuid:
+            continue
+        differences = set(_merge_risk_flags(combined, other, []))
+        flags.update(differences)
+        conflicts[uid].update(differences - {"shared_source_document"})
+        docs.update(other.get("source_doc_ids") or [])
+        _fill_missing_fields(combined, other)
+        combined["source_doc_ids"] = list(docs)
+    return sorted(flags), conflicts
 
 
 def _three_way_fields(before: dict, after: dict, current: dict) -> dict:
@@ -735,8 +768,68 @@ class GraphStore:
         candidates.sort(key=lambda c: c["score"], reverse=True)
         return candidates[:limit]
 
+    async def review_image(self, ids: list[str]) -> dict:
+        async with self.driver.session() as session:
+            image, _ = await session.execute_read(_entity_image, ids)
+            return image
+
+    async def replace_aliases(self, uid: str, kind: str, version: str, fields: dict):
+        async def update(tx):
+            result = await tx.run("""MATCH (n {uuid: $uid}) SET n.uuid = n.uuid
+                                     RETURN labels(n) AS labels, properties(n) AS props""", uid=uid)
+            rows = await result.data()
+            if (len(rows) != 1 or rows[0]["labels"] != [kind] or "paperless_id" in rows[0]["props"]
+                    or alias_version(rows[0]["props"]) != version):
+                raise MergeDrift("This record changed. Reload its aliases before editing.")
+            await (await tx.run("""MATCH (n {uuid: $uid})
+                                   SET n.aliases = $aliases, n.alias_records = $alias_records""",
+                                uid=uid, **fields)).consume()
+
+        async with self.driver.session() as session:
+            await session.execute_write(update)
+
+    async def check_group_undo(self, journal: dict):
+        """Never start a group undo that would overwrite later graph changes."""
+        before = journal["before_image"]
+        current = await self.review_image([node["props"]["uuid"] for node in before["nodes"]])
+        if journal["status"] == "reverting" and _comparable(current) == _comparable(
+                {key: before[key] for key in ("nodes", "edges")}):
+            return
+        if not journal.get("after_image") or _comparable(current) != _comparable(journal["after_image"]):
+            raise MergeDrift("The merged record changed. Undo later changes first. No records were overwritten.")
+
+    async def review_candidates(self, label: str, *, for_alias: bool = False) -> list[dict]:
+        """Project just names and source IDs for one label, including legacy document links."""
+        from app.entity_policy import ENTITY_TYPES
+        if label not in ENTITY_TYPES or label == "Document":
+            raise ValueError("Unsupported entity label")
+        fields = ("n.alias_records AS alias_records" if for_alias else
+                  "n.aliases AS aliases, n.resolution_status AS status, "
+                  "coalesce(n.source_doc_ids, []) + [(n)--(d:Document) | d.paperless_id] AS docs")
+        async with self.driver.session() as session:
+            result = await session.run(f"""
+                MATCH (n:{label}) WHERE n.uuid IS NOT NULL AND n.name IS NOT NULL
+                    AND NOT n:Document AND n.paperless_id IS NULL AND size(labels(n)) = 1
+                    AND (n.entity_type IS NULL OR n.entity_type = $label)
+                RETURN n.uuid AS uuid, n.name AS name, {fields}""", label=label)
+            return await result.data()
+
+    async def review_names(self, image: dict, documents: list[int]) -> tuple[dict, dict]:
+        neighbor_ids = {edge[end]["uuid"] for edge in image["edges"] for end in ("start", "end")
+                        if "uuid" in edge[end]}
+        async with self.driver.session() as session:
+            result = await session.run("""
+                MATCH (n) WHERE n.uuid IN $ids AND NOT n:Document AND n.paperless_id IS NULL
+                RETURN n.uuid AS id, coalesce(n.name, n.display_name, n.title) AS name""", ids=list(neighbor_ids))
+            names = {row["id"]: row["name"] async for row in result}
+            result = await session.run("""
+                MATCH (d:Document) WHERE d.paperless_id IN $ids
+                RETURN d.paperless_id AS id, d.title AS title""", ids=documents)
+            return names, {str(row["id"]): {"title": row["title"]} async for row in result}
+
     async def merge_entities(self, primary_uuid: str, duplicate_uuid: str, *, merge_id: str,
-                             review_id: str | None = None, review_method: str | None = None) -> dict:
+                             review_id: str | None = None, review_method: str | None = None,
+                             additional_uuids: tuple[str, ...] = (), expected_version: str | None = None) -> dict:
         """Atomically preserve canonical identity, aliases and relationship support.
 
         Human review policy is enforced by EntityResolver before calling this
@@ -747,8 +840,11 @@ class GraphStore:
         from app.entity_policy import EXPLICIT_REVIEW_METHOD
         if review_id and review_method != EXPLICIT_REVIEW_METHOD:
             raise ValueError("Trusted alias writes require explicit review origin")
-        if not primary_uuid or not duplicate_uuid or primary_uuid == duplicate_uuid:
+        selected = [primary_uuid, duplicate_uuid, *additional_uuids]
+        if not all(selected) or len(set(selected)) != len(selected):
             raise ValueError("Two different entity UUIDs are required")
+        if additional_uuids and not (review_id and expected_version):
+            raise ValueError("A reviewed preview is required for a group merge.")
 
         async def merge(tx):
             result = await tx.run(
@@ -756,18 +852,20 @@ class GraphStore:
                    WITH n ORDER BY n.uuid
                    SET n.uuid = n.uuid
                    RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props""",
-                uuids=[primary_uuid, duplicate_uuid],
+                uuids=selected,
             )
             nodes = await result.data()
-            if len(nodes) != 2 or {n["props"]["uuid"] for n in nodes} != {primary_uuid, duplicate_uuid}:
+            if len(nodes) != len(selected) or {n["props"]["uuid"] for n in nodes} != set(selected):
                 raise ValueError("Entity pair not found")
             primary = next(n for n in nodes if n["props"]["uuid"] == primary_uuid)
-            duplicate = next(n for n in nodes if n["props"]["uuid"] == duplicate_uuid)
-            if any("Document" in n["labels"] for n in nodes):
+            duplicates = [n for n in nodes if n != primary]
+            if any("Document" in n["labels"] or "paperless_id" in n["props"] for n in nodes):
                 raise ValueError("Document nodes cannot be merged as entities")
-            if set(primary["labels"]) != set(duplicate["labels"]):
+            if any(set(primary["labels"]) != set(n["labels"]) for n in duplicates):
                 raise ValueError("Entity types must match")
-            before, _ = await _entity_image(tx, [primary_uuid, duplicate_uuid])
+            before, _ = await _entity_image(tx, selected)
+            if expected_version and fingerprint(primary_uuid, before) != expected_version:
+                raise MergeDrift("Records changed. Review a fresh preview before merging.")
 
             result = await tx.run(
                 """MATCH (n) WHERE elementId(n) IN $ids
@@ -776,82 +874,94 @@ class GraphStore:
                    RETURN elementId(r) AS id, type(r) AS type,
                           elementId(startNode(r)) AS start, elementId(endNode(r)) AS end,
                           properties(r) AS props""",
-                ids=[primary["id"], duplicate["id"]],
+                ids=[n["id"] for n in nodes],
             )
             grouped = defaultdict(list)
+            removed = {n["id"] for n in duplicates}
             for edge in await result.data():
-                endpoints = tuple(primary["id"] if edge[k] == duplicate["id"] else edge[k] for k in ("start", "end"))
+                endpoints = tuple(primary["id"] if edge[k] in removed else edge[k] for k in ("start", "end"))
                 grouped[(*endpoints, edge["type"])].append(edge)
 
-            props = {**duplicate["props"], **primary["props"]}
-            aliases = set()
+            props = dict(primary["props"])
+            alternate = {n["props"].get("name") for n in duplicates}
+            for node in duplicates:
+                if expected_version:
+                    _fill_missing_fields(props, node["props"])
+                else:
+                    props = {**node["props"], **props}
             source_docs = set()
+            if expected_version:
+                source_docs.update(edge[side]["paperless_id"] for edge in before["edges"] for side in ("start", "end")
+                                   if type(edge[side].get("paperless_id")) is int)
             for node in nodes:
-                value = node["props"].get("aliases") or []
-                aliases.update(value if isinstance(value, list) else [value])
+                alternate.update(aliases(node["props"]))
                 source_docs.update(v for v in node["props"].get("source_doc_ids", []) if type(v) is int)
-            aliases.add(duplicate["props"].get("name"))
-            aliases.discard(primary["props"].get("name"))
-            props["aliases"] = sorted(alias for alias in aliases if isinstance(alias, str) and alias)
+            alternate.discard(primary["props"].get("name"))
+            props["aliases"] = sorted(alias for alias in alternate if isinstance(alias, str) and alias)
             # Preserve unknown legacy strings and records, without blessing them.
             records = [value for node in nodes for value in (node["props"].get("alias_records") or [])]
             if review_id:
                 from app.entity_policy import human_alias_record, trusted_aliases
                 kind = primary["props"].get("entity_type") or primary["labels"][0]
-                record = human_alias_record(primary["props"]["name"], duplicate["props"]["name"], kind, review_id, review_method=review_method)
-                records.append(json.dumps(record, sort_keys=True))
-                for source_node in nodes:
-                    for alias in trusted_aliases(source_node["props"], kind, -1, ""):
-                        records.append(json.dumps(human_alias_record(primary["props"]["name"], alias, kind, review_id, review_method=review_method), sort_keys=True))
+                reviewed = {n["props"]["name"] for n in duplicates}
+                for node in nodes:
+                    reviewed.update(trusted_aliases(node["props"], kind, -1, ""))
+                for alias in sorted(reviewed):
+                    record = human_alias_record(primary["props"]["name"], alias, kind, review_id, review_method=review_method)
+                    records.append(json.dumps(record, sort_keys=True))
             # A record's display name follows the surviving fields, not whichever node had one.
             props.pop("display_name", None)
             if (kind := record_label(primary["labels"])) and (name := record_display_name(kind, props)):
                 props["display_name"] = name
             props["alias_records"] = list(dict.fromkeys(records))
             props["identity_hints"] = sorted({value for node in nodes for value in node["props"].get("identity_hints", [])})
+            if expected_version and props.get("resolution_status") == "ambiguous":
+                props["resolution_status"] = "new"  # the reviewer selected this identity, normal homonym checks still apply
 
+            updated, obsolete = [], []
+            created = defaultdict(list)
             for (start, end, rel_type), edges in grouped.items():
                 combined = merge_support_properties(*(edge["props"] for edge in edges))
                 source_docs.update(combined.get("source_doc_ids") or [])
                 # Keep the existing canonical edge ID whenever possible.
                 survivor = next((e for e in edges if e["start"] == start and e["end"] == end), None)
                 if survivor:
-                    await (await tx.run(
-                        "MATCH ()-[r]->() WHERE elementId(r) = $id SET r = $props",
-                        id=survivor["id"], props=combined,
-                    )).consume()
+                    updated.append({"id": survivor["id"], "props": combined})
                 else:
-                    escaped_type = rel_type.replace("`", "``")
-                    await (await tx.run(
-                        f"MATCH (a), (b) WHERE elementId(a) = $start AND elementId(b) = $end "
-                        f"CREATE (a)-[r:`{escaped_type}`]->(b) SET r = $props",
-                        start=start, end=end, props=combined,
-                    )).consume()
-                removed_ids = [e["id"] for e in edges if not survivor or e["id"] != survivor["id"]]
-                if removed_ids:
-                    await (await tx.run(
-                        "MATCH ()-[r]->() WHERE elementId(r) IN $ids DELETE r", ids=removed_ids,
-                    )).consume()
+                    created[rel_type].append({"start": start, "end": end, "props": combined})
+                obsolete.extend(e["id"] for e in edges if not survivor or e["id"] != survivor["id"])
+            if updated:
+                await (await tx.run("""UNWIND $edges AS e MATCH ()-[r]->() WHERE elementId(r) = e.id
+                                      SET r = e.props""", edges=updated)).consume()
+            for rel_type, edges in created.items():
+                escaped_type = rel_type.replace("`", "``")
+                await (await tx.run(f"""UNWIND $edges AS e
+                    MATCH (a) WHERE elementId(a) = e.start MATCH (b) WHERE elementId(b) = e.end
+                    CREATE (a)-[r:`{escaped_type}`]->(b) SET r = e.props""", edges=edges)).consume()
+            if obsolete:
+                await (await tx.run("MATCH ()-[r]->() WHERE elementId(r) IN $ids DELETE r", ids=obsolete)).consume()
 
             props["source_doc_ids"] = sorted(source_docs)
             result = await tx.run(
-                """MATCH (primary), (duplicate)
-                   WHERE elementId(primary) = $primary AND elementId(duplicate) = $duplicate
-                   SET primary = $props
+                """MATCH (duplicate) WHERE elementId(duplicate) IN $removed
                    DELETE duplicate
+                   WITH count(*) AS removed_count
+                   MATCH (primary) WHERE elementId(primary) = $primary AND removed_count = size($removed)
+                   SET primary = $props
                    RETURN labels(primary) AS labels, properties(primary) AS properties""",
-                primary=primary["id"], duplicate=duplicate["id"], props=props,
+                primary=primary["id"], removed=list(removed), props=props,
             )
             merged = dict(await result.single(strict=True))
             after, _ = await _entity_image(tx, [primary_uuid])
             from app.embeddings import embeddings_store
             await (self.review_store or embeddings_store).insert_merge_journal({
                 "merge_id": merge_id, "review_id": review_id, "primary_uuid": primary_uuid,
-                "duplicate_uuid": duplicate_uuid, "decision": "merged", "review_method": review_method or "",
+                "duplicate_uuid": duplicate_uuid, "decision": "reviewed_group" if expected_version else "merged",
+                "review_method": review_method or "",
                 "before_image": before, "after_image": after,
-                "risk_flags": _merge_risk_flags(primary["props"], duplicate["props"], before["edges"]),
+                "risk_flags": selection_flags(before, primary_uuid)[0],
             })
-            await self._delete_entity_embeddings([duplicate_uuid])
+            await self._delete_entity_embeddings(selected[1:])
             return merged
 
         async with self.driver.session() as session:
@@ -863,20 +973,21 @@ class GraphStore:
         Returns "restored", or "already_restored" when a previous attempt committed.
         Raises MergeDrift, without writing, when anything differs.
         """
-        primary_uuid, duplicate_uuid = journal["primary_uuid"], journal["duplicate_uuid"]
+        primary_uuid = journal["primary_uuid"]
         before, after = journal["before_image"], journal.get("after_image")
+        selected = [node["props"]["uuid"] for node in before["nodes"]]
+        duplicate_keys = {_canonical({"uuid": uid}) for uid in selected if uid != primary_uuid}
 
         async def unmerge(tx):
-            await tx.run("MATCH (n) WHERE n.uuid IN $uuids SET n.uuid = n.uuid", uuids=[primary_uuid, duplicate_uuid])
-            current, ids = await _entity_image(tx, [primary_uuid, duplicate_uuid])
-            if any(node["props"].get("uuid") == duplicate_uuid for node in current["nodes"]):
+            await tx.run("MATCH (n) WHERE n.uuid IN $uuids WITH n ORDER BY n.uuid SET n.uuid = n.uuid", uuids=selected)
+            current, ids = await _entity_image(tx, selected)
+            if any(node["props"].get("uuid") != primary_uuid for node in current["nodes"]):
                 if _comparable(current) == _comparable({k: before[k] for k in ("nodes", "edges")}):
                     return "already_restored"
                 raise MergeDrift("The duplicate entity exists again in another state")
             if not after or _comparable(current) != _comparable(after):
                 raise MergeDrift("The surviving entity changed after the merge")
-            duplicate_key = _canonical({"uuid": duplicate_uuid})
-            if any(_canonical(edge[end]) not in ids and _canonical(edge[end]) != duplicate_key
+            if any(_canonical(edge[end]) not in ids and _canonical(edge[end]) not in duplicate_keys
                    for edge in before["edges"] for end in ("start", "end")):
                 raise MergeDrift("A relationship endpoint no longer exists")
 
@@ -890,7 +1001,7 @@ class GraphStore:
                     raise ValueError("Invalid journaled entity label")
                 result = await tx.run(f"CREATE (n:{':'.join(node['labels'])}) SET n = $props RETURN elementId(n) AS id",
                                       props=_restored_props(node))
-                ids[duplicate_key] = (await result.single(strict=True))["id"]
+                ids[_canonical({"uuid": node["props"]["uuid"]})] = (await result.single(strict=True))["id"]
             by_type = defaultdict(list)
             for edge in before["edges"]:
                 by_type[edge["type"]].append({"start": ids[_canonical(edge["start"])],
@@ -1010,22 +1121,27 @@ class GraphStore:
                 END AS matched_alias""" if graph_fields else ""
             order = ("evidence_doc_count DESC, toLower(coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '')) ASC"
                      if documents else f"{orders[sort]} {direction.upper()}")
+            exact = ""
             if graph_fields and exclude_documents and sort == "relevance":
-                # An entity search can establish a unique name from the first two eligible rows.
+                # Keep exact names and aliases together. A source-backed alias precedes a stale, sourceless name.
                 parameters["name"] = query.strip().lower()
-                order = ("toLower(trim(coalesce(toStringOrNull(n.name), toStringOrNull(n.display_name), ''))) "
-                         "= $name DESC, " + order)
+                exact = """, toLower(trim(coalesce(toStringOrNull(n.name), toStringOrNull(n.display_name), ''))) = $name AS by_name,
+                    head([alias IN coalesce(n.aliases, []) WHERE toLower(trim(toStringOrNull(alias))) = $name]) AS by_alias"""
+                order = ("CASE WHEN by_name AND evidence_doc_count > 0 THEN 3 "
+                         "WHEN by_alias IS NOT NULL AND evidence_doc_count > 0 THEN 2 "
+                         "WHEN by_name THEN 1 ELSE 0 END DESC, " + order)
             result = await session.run(match + f"""
-                WITH n, score
+                WITH n, score{exact}
                 WHERE $doc_type = '' OR coalesce(toStringOrNull(n.doc_type), 'unknown') = $doc_type
-                RETURN labels(n) AS labels, properties(n) AS props{fields}
+                RETURN labels(n) AS labels, properties(n) AS props{fields}{", by_name, by_alias" if exact else ""}
                 ORDER BY {order},
                          coalesce(toStringOrNull(n.date), '') DESC,
                          coalesce(toStringOrNull(n.uuid), toStringOrNull(n.paperless_id), elementId(n)) ASC
                 SKIP $offset LIMIT $limit
             """, **parameters)
             rows = [{"labels": row["labels"], "properties": row["props"],
-                     **({"evidence_doc_count": row["evidence_doc_count"], "matched_alias": row["matched_alias"]}
+                     **({"evidence_doc_count": row["evidence_doc_count"],
+                         "matched_alias": row["by_alias"] if exact and not row["by_name"] and row["by_alias"] else row["matched_alias"]}
                         if graph_fields else {})} async for row in result]
         if not include_page:
             return rows
@@ -1222,6 +1338,7 @@ class GraphStore:
         fields = await self.get_node_fields(list(dict.fromkeys([focus_id, *neighbor_ids])), owner)
         focus = {"id": focus_id, "label": node["labels"][0],
                  "name": _display(node["properties"]),
+                 "can_review": can_review(node["labels"], node["properties"]),
                  "aliases": node["properties"].get("aliases") or [], **fields[focus_id]}
         document_ids = set(node["properties"].get("source_doc_ids") or [])
         if "Document" in node["labels"]:

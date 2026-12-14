@@ -287,6 +287,7 @@ class MergeEntrypointTests(unittest.TestCase):
                     if path.name == "entity_steward.py":
                         self.assertEqual(ast.unparse(method), "AUTO_MERGE_REVIEW_METHOD")
         self.assertEqual(found, {("main.py", "entity_review_merge", "entity_resolver"),
+                                 ("main.py", "merge_identity_group", "entity_resolver"),
                                  ("entity_steward.py", "_auto_merge_pass", "entity_resolver"),
                                  ("entity_resolver.py", "merge_entities", "graph_store")})
 

@@ -712,3 +712,302 @@ class EntityDatastoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.row(entity_uuid))
         self.assertEqual(await self.resolver.resolve_organization("Synthetic Retry", 991711), entity_uuid)
         self.assertIsNotNone(await self.row(entity_uuid))
+
+    async def test_reviewed_group_unions_evidence_and_undo_restores_every_record(self):
+        from app.graph import MergeDrift
+        from app import main
+        keep = await self.seed("current", "Robin Lake", docs=[991711], aliases=["Unverified"])
+        former = await self.seed("former", "Robin Vale", docs=[991712])
+        middle = await self.seed("initial", "Robin M. Lake", docs=[991712], identity_hints=["E-517"])
+        org = await self.seed("employer", "Elm Designs", "Organization")
+        ids = [keep, former, middle]
+        async with self.graph.driver.session() as session:
+            await session.run("""
+                MATCH (a:Person {uuid:$a}), (b:Person {uuid:$b}), (c:Person {uuid:$c}), (o:Organization {uuid:$o})
+                CREATE (d:Document {paperless_id:991711, title:'Visible'}),
+                       (e:Document {paperless_id:991712, title:'Not visible'}),
+                       (d)-[:MENTIONS {source_doc:991711}]->(a), (e)-[:MENTIONS {source_doc:991712}]->(b),
+                       (a)-[:WORKS_AT {source_doc:991711}]->(o),
+                       (b)-[:WORKS_AT {source_doc:991712, inferred:true}]->(o),
+                       (o)-[:EMPLOYS {source_doc:991712}]->(c),
+                       (b)-[:ALSO_KNOWN_AS {source_doc:991712}]->(c)
+            """, a=keep, b=former, c=middle, o=org)
+        before = await self.graph.review_image(ids)
+        selection = main.IdentitySelection(primary_uuid=keep, duplicate_uuids=ids[1:])
+        with patch.object(main, "entity_resolver", self.resolver), patch.object(
+                main.paperless_client, "visible_document_ids", AsyncMock(return_value={991711})):
+            plan = await main.preview_identity_merge(selection)
+        self.assertEqual(plan["documents"], {"991711": {"title": "Visible"}, "991712": {"title": None}})
+        self.assertIn("direct_edge", plan["risk_flags"])
+        self.assertCountEqual([row["uuid"] for row in plan["records"] if "direct_edge" in row["conflicts"]], [former, middle])
+        self.assertNotIn("E-517", json.dumps(plan))
+        self.assertEqual(len(plan["links"]), 3)
+        works = next(r for r in plan["links"] if r["type"] == "WORKS_AT")
+        self.assertEqual(works["documents"], [991711, 991712])
+        self.assertEqual((works["name"], works["support_state"]), ("Elm Designs", "mixed"))
+        self.assertEqual(next(r for r in plan["links"] if r["type"] == "ALSO_KNOWN_AS")["direction"], "self")
+        self.assertEqual(before, await self.graph.review_image(ids))
+        with self.assertRaises(MergeDrift):
+            await self.resolver.merge_entities(former, keep, additional_uuids=(middle,), expected_version=plan["version"],
+                                               review_method="entity_review_api")
+        with patch.object(main, "entity_resolver", self.resolver), patch.object(
+                main, "invalidate_on_sync_async", AsyncMock()) as invalidate, patch.object(
+                main, "_run_entity_steward_task", AsyncMock()) as steward:
+            result = await main.merge_identity_group(main.ReviewedSelection(**selection.model_dump(), version=plan["version"]))
+            self.assertEqual(result["merged_count"], 2)
+            steward.assert_not_awaited()
+            invalidate.assert_awaited_once()
+        journal = await self.store.list_merge_journal()
+        self.assertEqual(len(journal), 1)
+        self.assertCountEqual(journal[0]["duplicate_names"], ["Robin Vale", "Robin M. Lake"])
+        after = await self.graph.review_image(ids)
+        self.assertEqual(len(after["nodes"]), 1)
+        merged = after["nodes"][0]["props"]
+        self.assertEqual(merged["name"], "Robin Lake")
+        self.assertEqual(merged["source_doc_ids"], [991711, 991712])
+        self.assertCountEqual(trusted_aliases(merged, "Person", -1, ""), ["Robin M. Lake", "Robin Vale"])
+        self.assertEqual(len(after["edges"]), 5)
+        with patch.object(self.graph, "record_entity_source", AsyncMock()):
+            for name in ("Robin Lake", "Robin Vale", "Vale, Robin"):
+                self.assertEqual(await self.resolver.resolve_person(name, 991713), keep, name)
+            self.assertEqual(await self.resolver.resolve_person("Robin M Lake", 991713, source="E-517",
+                                                                identity_hint="E-517"), keep)
+            self.assertNotEqual(await self.resolver.resolve_person("Robin Lake", 991713, source="E-726",
+                                                                   identity_hint="E-726"), keep)
+        await self.resolver.unmerge_entities(result["merge_id"], review_method="entity_review_api")
+        self.assertEqual(await self.graph.review_image(ids), before)
+        decisions = await self.store.get_entity_review_decisions()
+        self.assertEqual({row["identity_status"] for row in decisions if row["decision"] == "merged"}, {"reverted"})
+        self.assertFalse(any(row["decision"] == "split" for row in decisions))
+        self.assertIn(middle, [row["uuid"] for row in (await self.resolver.identity_review(keep))["matches"]])
+        with patch.object(main, "embeddings_store", self.store), patch.object(
+                main.graph_store, "get_entity_review_candidates", AsyncMock(return_value=[])) as candidates:
+            self.assertEqual((await main.entity_review_candidates())["ignored_count"], 0)
+            candidates.assert_awaited_once_with(set(), limit=50)
+        corrected = await self.resolver.preview_merge([keep, middle])
+        await self.resolver.merge_entities(keep, middle, expected_version=corrected["version"],
+                                           review_method="entity_review_api")
+        self.assertEqual({n["props"]["uuid"] for n in (await self.graph.review_image(ids))["nodes"]}, {keep, former})
+
+    async def test_unqualified_spelling_cannot_authorize_another_qualified_spelling(self):
+        keep = await self.seed("current", "Robin Lake", identity_hints=["E-517"])
+        former = await self.seed("former", "Robin Vale")
+        namesake = await self.seed("namesake", "Robin Lake", identity_hints=["E-518"])
+        plan = await self.resolver.preview_merge([keep, former])
+        await self.resolver.merge_entities(keep, former, expected_version=plan["version"], review_method="entity_review_api")
+        self.assertNotIn(await self.resolver.resolve_person("Robin Lake", 991711), {keep, namesake})
+        self.assertEqual(await self.resolver.resolve_person("Vale, Robin", 991712), keep)
+
+    async def test_group_preserves_explicit_former_name_when_survivor_has_hints(self):
+        keep = await self.seed("primary", "Robin Lake", identity_hints=["E-517"])
+        other = await self.seed("other", "Robin Vale", aliases=["Robin Snow"])
+        version = (await self.resolver.identity_review(other))["version"]
+        await self.resolver.edit_alias(other, version, "confirm", "Robin Pine", "", review_method="entity_review_api")
+        plan = await self.resolver.preview_merge([keep, other])
+        await self.resolver.merge_entities(keep, other, expected_version=plan["version"], review_method="entity_review_api")
+        self.assertEqual(await self.resolver.resolve_person("Pine, Robin", 991711), keep)
+        self.assertNotEqual(await self.resolver.resolve_person("Robin Snow", 991712), keep)
+
+    async def test_group_preview_counts_legacy_document_edges_and_uses_first_populated_field(self):
+        keep = await self.seed("primary", "Robin Lake", role="")
+        first = await self.seed("a", "Robin L Lake", role="Clerk")
+        last = await self.seed("b", "Robin Vale", role="Director")
+        async with self.graph.driver.session() as session:
+            await session.run("""MATCH (p:Person {uuid:$id})
+                CREATE (:Document {paperless_id:991711})-[:MENTIONS]->(p)""", id=first)
+        plan = await self.resolver.preview_merge([keep, last, first])
+        self.assertEqual(list(plan["documents"]), ["991711"])
+        self.assertEqual(plan["records"][2]["documents"], [991711])
+        self.assertEqual([r["uuid"] for r in plan["records"] if "scalar_clash:role" in r["conflicts"]], [last])
+        merged = await self.resolver.merge_entities(keep, last, additional_uuids=(first,),
+                                                    expected_version=plan["version"], review_method="entity_review_api")
+        self.assertEqual(merged["properties"]["source_doc_ids"], [991711])
+        self.assertEqual(merged["properties"]["role"], "Clerk")
+
+    async def test_group_preview_rechecks_every_veto_and_graph_version(self):
+        from app.entity_decisions import EntityMergeProhibited
+        from app.graph import MergeDrift
+        ids = [await self.seed(str(i), f"Test company {i}", "Organization") for i in range(3)]
+        plan = await self.resolver.preview_merge(ids)
+        await self.graph.record_entity_source(ids[2], 991712)
+        with self.assertRaises(MergeDrift):
+            await self.resolver.merge_entities(ids[0], ids[1], additional_uuids=(ids[2],),
+                                               expected_version=plan["version"], review_method="entity_review_api")
+        plan = await self.resolver.preview_merge(ids)
+        await self.resolver.record_decision(ids[1], ids[2], "split", review_method="entity_review_api")
+        with self.assertRaises(EntityMergeProhibited):
+            await self.resolver.merge_entities(ids[0], ids[1], additional_uuids=(ids[2],),
+                                               expected_version=plan["version"], review_method="entity_review_api")
+        self.assertEqual(len((await self.graph.review_image(ids))["nodes"]), 3)
+        self.assertEqual(await self.store.list_merge_journal(), [])
+
+    async def test_group_undo_blocks_drift_before_any_partial_revert(self):
+        from app.graph import MergeDrift
+        ids = [await self.seed(str(i), f"Test firm {i}", "Organization") for i in range(3)]
+        plan = await self.resolver.preview_merge(ids)
+        merged = await self.resolver.merge_entities(ids[0], ids[1], additional_uuids=(ids[2],),
+                                                    expected_version=plan["version"], review_method="entity_review_api")
+        with patch.object(self.graph, "unmerge_entities", AsyncMock(side_effect=MergeDrift("late change"))):
+            with self.assertRaises(MergeDrift):
+                await self.resolver.unmerge_entities(merged["merge_id"], review_method="entity_review_api")
+        self.assertEqual((await self.store.list_merge_journal())[0]["status"], "applied")
+        self.assertTrue(all(row["decision"] == "merged" and row["identity_status"] == "active"
+                            for row in await self.store.get_entity_review_decisions()))
+        await self.graph.record_entity_source(ids[0], 991712)
+        before = await self.graph.review_image(ids)
+        with self.assertRaises(MergeDrift):
+            await self.resolver.unmerge_entities(merged["merge_id"], review_method="entity_review_api")
+        self.assertEqual(before, await self.graph.review_image(ids))
+        self.assertEqual((await self.store.list_merge_journal())[0]["status"], "applied")
+        self.assertTrue(all(row["decision"] == "merged" and row["identity_status"] == "active"
+                            for row in await self.store.get_entity_review_decisions()))
+
+    async def test_group_undo_can_resume_after_graph_restore_and_preserves_prior_vetoes(self):
+        from app.entity_decisions import EntityMergeProhibited
+        keep, other, separate = [await self.seed(key, "Robin " + key) for key in ("Lake", "Vale", "Wood")]
+        await self.resolver.record_decision(other, separate, "never_merge", review_method="entity_review_api")
+        before = await self.graph.review_image([keep, other, separate])
+        plan = await self.resolver.preview_merge([keep, other])
+        result = await self.resolver.merge_entities(keep, other, expected_version=plan["version"], review_method="entity_review_api")
+        with patch.object(self.store, "revert_group_review", AsyncMock(side_effect=RuntimeError("ledger unavailable"))):
+            with self.assertRaisesRegex(RuntimeError, "ledger unavailable"):
+                await self.resolver.unmerge_entities(result["merge_id"], review_method="entity_review_api")
+        self.assertEqual((await self.store.list_merge_journal())[0]["status"], "reverting")
+        await self.resolver.unmerge_entities(result["merge_id"], review_method="entity_review_api")
+        self.assertEqual(before, await self.graph.review_image([keep, other, separate]))
+        with self.assertRaises(EntityMergeProhibited):
+            await self.resolver.preview_merge([other, separate])
+
+    async def test_restoring_an_unverified_name_preserves_namesake_and_does_not_confirm_it(self):
+        target = await self.seed("current", "Robin Lake", aliases=["Robin Vale"])
+        namesake = await self.seed("other", "Robin Vale")
+        before = await self.graph.review_image([target, namesake])
+        info = await self.resolver.identity_review(target)
+        removed = await self.resolver.edit_alias(target, info["version"], "remove", "Robin Vale", "",
+                                                 review_method="entity_review_api")
+        version = (await self.resolver.identity_review(target))["version"]
+        await self.resolver.edit_alias(target, version, "undo", "", removed["review_id"], review_method="entity_review_api")
+        self.assertEqual(before, await self.graph.review_image([target, namesake]))
+        self.assertEqual((await self.resolver.identity_review(target))["aliases"][0]["status"], "unverified")
+        self.assertEqual(await self.resolver.resolve_person("Robin Vale", 991711), namesake)
+
+    async def test_alias_edits_restore_provenance_block_replay_and_reject_stale_versions(self):
+        from app.entity_decisions import EntityMergeProhibited
+        from app.graph import MergeDrift
+        target = await self.seed("current", "Robin Lake", docs=[991711], aliases=["Robin Vale", "Unknown"])
+        other = await self.seed("collision", "Robin Snow")
+        before = await self.graph.review_image([target])
+        async def edit(action, value="", undo_id="", version=None):
+            current = version or (await self.resolver.identity_review(target))["version"]
+            return await self.resolver.edit_alias(target, current, action, value, undo_id, review_method="entity_review_api")
+        info = await self.resolver.identity_review(target)
+        self.assertEqual(info["aliases"][0]["status"], "unverified")
+        with self.assertRaises(EntityMergeProhibited):
+            await edit("confirm", "Robin Snow")
+        with self.assertRaises(ValueError):
+            await edit("confirm", "Lake, Robin")
+        added = await edit("confirm", "  Robin  Vale  ")
+        with self.assertRaises(MergeDrift):
+            await edit("remove", "Robin Vale", version=info["version"])
+        self.assertEqual((await self.resolver.identity_review(target))["aliases"][0]["status"], "confirmed")
+        with patch.object(self.graph, "record_entity_source", AsyncMock()):
+            self.assertEqual(await self.resolver.resolve_person("Robin Vale", 991711), target)
+            removed = await edit("remove", "Vale, Robin")
+            self.assertFalse(any(row["name"] == "Robin Vale" for row in (await self.resolver.identity_review(target))["aliases"]))
+            with self.assertRaises(MergeDrift):
+                await edit("undo", undo_id=added["review_id"])
+            with self.assertRaises(EntityMergeProhibited):
+                await edit("confirm", "Robin Vale")
+            await edit("undo", undo_id=removed["review_id"])
+            self.assertEqual(await self.resolver.resolve_person("Robin Vale", 991711), target)
+            await edit("undo", undo_id=added["review_id"])
+            self.assertEqual(before, await self.graph.review_image([target]))
+        self.assertTrue(await self.graph.get_node(other))
+        self.assertTrue(all(row["status"] == "reverted" for row in
+                            (await self.resolver.identity_review(target))["alias_history"]))
+
+    async def test_removed_merge_alias_cannot_reappear_on_reindex(self):
+        keep = await self.seed("a", "Elm Design", "Organization")
+        old = await self.seed("b", "Elm Studio", "Organization")
+        await self.resolver.merge_entities(keep, old, review_method="entity_review_api")
+        version = (await self.resolver.identity_review(keep))["version"]
+        await self.resolver.edit_alias(keep, version, "remove", "Elm Studio", "", review_method="entity_review_api")
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n {uuid:$uid}) DELETE n", uid=keep)
+        rebuilt = await self.seed("rebuilt", "Elm Design", "Organization")
+        self.assertNotEqual(await self.resolver.resolve_organization("Elm Studio", 991711), rebuilt)
+
+    async def test_large_review_uses_one_journal_and_restores_quotes_and_batched_vectors(self):
+        ids = [self.prefix + str(i) for i in range(120)]
+        rows = [{"uuid": uid, "name": "Rory Harper" if i == 0 else "Rory J Harper" if i % 2 else "Rory Jun Harper",
+                 "quote": json.dumps([{"quote": f"Rory Harper, Rory J Harper and Rory Jun Harper. Entry {i}."}])}
+                for i, uid in enumerate(ids)]
+        async with self.graph.driver.session() as session:
+            await session.run("""
+                CREATE (d:Document {paperless_id:991711, title:'Roster'})
+                WITH d UNWIND $rows AS row
+                CREATE (n:Person {uuid:row.uuid, name:row.name, source_doc_ids:[991711]}),
+                       (d)-[:MENTIONS {source_doc:991711, evidence_json:row.quote}]->(n)
+            """, rows=rows)
+        await self.store.store_entity_embedding(ids[0], rows[0]["name"], "Person")
+        self.store.generate_embedding.reset_mock()
+        before = await self.graph.review_image(ids)
+        plan = await self.resolver.preview_merge(ids)
+        self.assertEqual(len(plan["records"]), 120)
+        self.assertEqual(list(plan["documents"]), ["991711"])
+        result = await self.resolver.merge_entities(*ids[:2], additional_uuids=tuple(ids[2:]),
+                                                    expected_version=plan["version"], review_method="entity_review_api")
+        self.store.generate_embedding.assert_not_called()
+        self.store.generate_embeddings.assert_not_called()
+        self.assertEqual(len(await self.store.list_merge_journal()), 1)
+        after = await self.graph.review_image(ids)
+        self.assertEqual(len(after["nodes"]), 1)
+        self.assertEqual(len(after["edges"]), 1)
+        self.assertEqual(len(json.loads(after["edges"][0]["props"]["support_records"][0])["evidence_spans"]), 120)
+        await self.resolver.unmerge_entities(result["merge_id"], review_method="entity_review_api")
+        self.assertEqual(await self.graph.review_image(ids), before)
+        self.store.generate_embeddings.assert_awaited_once()
+        self.assertEqual(len(self.store.generate_embeddings.await_args.args[0]), 2)
+        self.assertEqual(len(await self.store.get_entity_embedding_names(ids)), 120)
+
+    async def test_living_group_binds_only_its_own_records_then_replays_in_any_order(self):
+        ids = [await self.seed(str(i), name) for i, name in enumerate(("Robin West", "Robin M West", "Robin Pine"))]
+        other = await self.seed("orphan", "Robin M West")
+        plan = await self.resolver.preview_merge(ids)
+        await self.resolver.merge_entities(*ids[:2], additional_uuids=(ids[2],),
+                                           expected_version=plan["version"], review_method="entity_review_api")
+        for name in ("Robin West", "Robin M. West", "Pine, Robin"):
+            self.assertEqual(await self.resolver.resolve_person(name, 991711), ids[0])
+        async with self.graph.driver.session() as session:
+            await session.run("MATCH (n) WHERE n.uuid IN $ids DELETE n", ids=[ids[0], other])
+        rebuilt = await self.resolver.resolve_person("Robin Pine", 991711)
+        self.assertEqual(await self.resolver.resolve_person("Robin M. West", 991712), rebuilt)
+
+    async def test_confirmed_alias_on_qualified_record_and_removal_remain_scoped(self):
+        target = await self.seed("target", "Robin Vale", identity_hints=["X-701"])
+        async def edit(action, name, undo=""):
+            current = await self.resolver.identity_review(target)
+            return await self.resolver.edit_alias(target, current["version"], action, name, undo,
+                                                  review_method="entity_review_api")
+        await edit("confirm", "Robin Lake")
+        await edit("confirm", "Robin Pine")
+        self.assertEqual(await self.resolver.resolve_person("Robin Lake", 991711), target)
+        self.assertNotEqual(await self.resolver.resolve_person("Robin Lake", 991712, source="X-702", identity_hint="X-702"), target)
+        await edit("remove", "Lake, Robin")
+        self.assertNotEqual(await self.resolver.resolve_person("Robin Lake", 991711), target)
+        self.assertEqual(await self.resolver.resolve_person("Robin Pine", 991712), target)
+
+    async def test_alias_receipt_failure_rolls_back_graph_and_rejects_stale_edits(self):
+        target = await self.seed("target", "Robin Lake")
+        before = await self.graph.review_image([target])
+        version = (await self.resolver.identity_review(target))["version"]
+        write = self.store.set_entity_review_decision_status
+        async def fail_activation(left, right, decision, status):
+            if status == "active":
+                raise RuntimeError("ledger unavailable")
+            await write(left, right, decision, status)
+        with patch.object(self.store, "set_entity_review_decision_status", fail_activation):
+            with self.assertRaisesRegex(RuntimeError, "ledger unavailable"):
+                await self.resolver.edit_alias(target, version, "confirm", "Robin Pine", "", review_method="entity_review_api")
+        self.assertEqual(before, await self.graph.review_image([target]))
+        self.assertEqual((await self.store.get_entity_review_decisions())[0]["identity_status"], "reverted")

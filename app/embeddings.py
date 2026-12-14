@@ -614,6 +614,12 @@ class EmbeddingsStore:
         async with self.pool.acquire() as conn:
             return await conn.fetchval("SELECT entity_name FROM entity_embeddings WHERE entity_uuid = $1", entity_uuid)
 
+    async def get_entity_embedding_names(self, entity_uuids: list[str]) -> dict[str, str]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT entity_uuid, entity_name FROM entity_embeddings WHERE entity_uuid = ANY($1::text[])",
+                                    entity_uuids)
+            return {row["entity_uuid"]: row["entity_name"] for row in rows}
+
     async def delete_entity_embeddings(self, entity_uuids: list[str]):
         async with self.pool.acquire() as conn:
             await conn.execute("DELETE FROM entity_embeddings WHERE entity_uuid = ANY($1::text[])", entity_uuids)
@@ -930,37 +936,56 @@ class EmbeddingsStore:
             )
             return dict(row) if row else None
 
-    async def add_entity_review_decision(self, left_uuid: str, right_uuid: str, decision: str, note: str = "",
-                                         *, left_identity: dict | None = None,
-                                         right_identity: dict | None = None,
-                                         provenance: str = "legacy_unknown",
-                                         identity_status: str = "unassessed", review_id: str | None = None,
-                                         review_method: str = "legacy_unknown") -> dict:
+    _REVIEW_SQL = """
+        INSERT INTO entity_review_decisions (left_uuid, right_uuid, decision, note, left_identity, right_identity, provenance, identity_status, review_id, review_method)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10)
+        ON CONFLICT (left_uuid, right_uuid, decision) DO UPDATE
+        SET note = EXCLUDED.note, created_at = NOW(),
+            left_identity = COALESCE(EXCLUDED.left_identity, entity_review_decisions.left_identity),
+            right_identity = COALESCE(EXCLUDED.right_identity, entity_review_decisions.right_identity),
+            provenance = EXCLUDED.provenance, identity_status = EXCLUDED.identity_status,
+            review_id = COALESCE(EXCLUDED.review_id, entity_review_decisions.review_id),
+            review_method = EXCLUDED.review_method
+        RETURNING *
+        """
+
+    @staticmethod
+    def _review_values(left_uuid: str, right_uuid: str, decision: str, note: str, *,
+                       left_identity=None, right_identity=None, provenance="legacy_unknown",
+                       identity_status="unassessed", review_id=None, review_method="legacy_unknown"):
         from app.entity_policy import EXPLICIT_REVIEW_METHOD
         if provenance == "human_review" and (review_method != EXPLICIT_REVIEW_METHOD or not review_id):
             raise ValueError("Human decision provenance requires explicit review origin and correlation ID")
         ordered = sorted([left_uuid, right_uuid])
         if ordered[0] != left_uuid:
             left_identity, right_identity = right_identity, left_identity
+        return (*ordered, decision, note, json.dumps(left_identity) if left_identity else None,
+                json.dumps(right_identity) if right_identity else None, provenance, identity_status,
+                review_id, review_method)
+
+    async def add_entity_review_decision(self, left_uuid: str, right_uuid: str, decision: str, note: str = "",
+                                         **review) -> dict:
+        values = self._review_values(left_uuid, right_uuid, decision, note, **review)
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO entity_review_decisions (left_uuid, right_uuid, decision, note, left_identity, right_identity, provenance, identity_status, review_id, review_method)
-                VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10)
-                ON CONFLICT (left_uuid, right_uuid, decision) DO UPDATE
-                SET note = EXCLUDED.note, created_at = NOW(),
-                    left_identity = COALESCE(EXCLUDED.left_identity, entity_review_decisions.left_identity),
-                    right_identity = COALESCE(EXCLUDED.right_identity, entity_review_decisions.right_identity),
-                    provenance = EXCLUDED.provenance, identity_status = EXCLUDED.identity_status,
-                    review_id = COALESCE(EXCLUDED.review_id, entity_review_decisions.review_id),
-                    review_method = EXCLUDED.review_method
-                RETURNING *
-                """,
-                ordered[0], ordered[1], decision, note,
-                json.dumps(left_identity) if left_identity else None,
-                json.dumps(right_identity) if right_identity else None, provenance, identity_status, review_id, review_method,
-            )
+            row = await conn.fetchrow(self._REVIEW_SQL, *values)
             return self._decode_review_decision(row)
+
+    async def record_group_review(self, identities: list[dict], review_id: str, note: str, *,
+                                  review_method: str):
+        """One transaction for every pair in a single human review."""
+        keep = identities[0]
+        values = [self._review_values(keep["uuid"], other["uuid"], "merged", note,
+                                     left_identity=keep, right_identity=other, provenance="human_review",
+                                     identity_status="active", review_id=review_id,
+                                     review_method=review_method) for other in identities[1:]]
+        async with self.pool.acquire() as conn:
+            await conn.executemany(self._REVIEW_SQL, values)
+
+    async def revert_group_review(self, review_id: str):
+        """Withdraw this group's matching authority without creating a permanent split."""
+        async with self.pool.acquire() as conn:
+            await conn.execute("""UPDATE entity_review_decisions SET identity_status = 'reverted'
+                                  WHERE review_id = $1 AND decision = 'merged'""", review_id)
 
     async def hydrate_entity_review_identities(self, row: dict, status: str):
         """Update exact historic row in place; do not reorder UUIDs or rewrite history."""
@@ -1063,7 +1088,9 @@ class EmbeddingsStore:
                         WHERE n->'props'->>'uuid' = primary_uuid) AS primary_name,
                        (SELECT n->'props'->>'name' FROM jsonb_array_elements(before_image->'nodes') n
                         WHERE n->'props'->>'uuid' = duplicate_uuid) AS duplicate_name,
-                       jsonb_array_length(before_image->'edges') AS edge_count
+                       jsonb_array_length(before_image->'edges') AS edge_count,
+                       ARRAY(SELECT n->'props'->>'name' FROM jsonb_array_elements(before_image->'nodes') n
+                             WHERE n->'props'->>'uuid' <> primary_uuid) AS duplicate_names
                 FROM entity_merge_journal
                 WHERE ($1::timestamptz IS NULL OR created_at >= $1) AND ($2::text IS NULL OR review_method = $2)
                   AND ($3::text IS NULL OR status = $3)

@@ -35,7 +35,7 @@ import { ExploreView } from "./explore-view";
 import { EntityFacts, FocusInspector, GroupInspector, LinkInspector, NeighborInspector, useReturnFocus } from "./entity-inspector";
 import { GraphLegend, PhoneFamilyKey } from "./graph-legend";
 import { PhoneAsk, PhoneEvidence, PhoneLinks } from "./phone-entity";
-import { focusSummary, GraphHeader, rememberRecent } from "./graph-landing";
+import { focusSummary, forgetRecent, GraphHeader, rememberRecent } from "./graph-landing";
 import { LinkTable } from "./link-table";
 import { TimelineView } from "./timeline-view";
 import { PathView } from "./path-view";
@@ -283,6 +283,17 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     crossCaption = <>{crossCaption} Filters apply to the 600 strongest links between neighbors.</>;
     crossQuiet = false;
   }
+  const identityChanged = (kept: string, removed: string[]) => {
+    removed.forEach(forgetRecent);
+    if (kept !== focusId) {
+      const { href } = graphNavigation(new URLSearchParams(params), { focus: kept, selection: null });
+      router.replace(href, { scroll: false });
+    } else {
+      setCross(null);
+      setCrossAttempt(value => value + 1);
+      setAttempt(value => value + 1);
+    }
+  };
   const switcher = { views: VIEWS, current: shownView(urlState.view), focusName: summary ? entityName(summary.focus) : null, onSwitch: (view: typeof urlState.view) => navigate(phone ? phoneViewChange(view) : { view }) };
 
   useReturnFocus(selected);
@@ -306,7 +317,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
     else if (selectedNodeId && selectedNodeId !== summary.focus.id && (((isTable || isTimeline) && summary.links.some(link => link.neighbor.id === selectedNodeId)) || (!isTable && positions.has(selectedNodeId))))
       inspector = <NeighborInspector summary={summary} neighborId={selectedNodeId} onClose={clearSelection} onFocusEntity={openFocus} {...rowEvents}
         crossLinks={shownCross?.links.filter(link => link.source === selectedNodeId || link.target === selectedNodeId).map(link => asLink(link.link, selectedNodeId))} />;
-    else if (!isTable && !isTimeline && (!detailsHidden || selected || leaf) && (!phoneTabs || (tab === "graph" && selected))) inspector = <FocusInspector onOpenTable={openTable} onExplore={() => switcher.onSwitch("explore")} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
+    else if (!isTable && !isTimeline && (!detailsHidden || selected || leaf) && (!phoneTabs || (tab === "graph" && selected))) inspector = <FocusInspector onIdentityChanged={identityChanged} onOpenTable={openTable} onExplore={() => switcher.onSwitch("explore")} summary={summary} onClose={selected ? clearSelection : undefined} {...rowEvents} />;
   }
   // A selection that the tab has no inspector for must not keep the canvas at its expanded height.
   const expanded = expandedOpen && inspector !== null;
@@ -409,7 +420,7 @@ export function NeighborhoodView({ focusId }: { focusId: string }) {
   const tabs = summary && tab && (
     <Tabs value={tab} onValueChange={value => navigate(phoneTabChange(urlState, value as GraphTab))}
       className={cn("flex min-h-0 flex-1 flex-col gap-0", tab !== "graph" && "overflow-y-auto")}>
-      {tab !== "graph" && <div className="shrink-0 px-4 pb-3 pt-4"><EntityFacts summary={summary} detail="facts" /></div>}
+      {tab !== "graph" && <div className="shrink-0 px-4 pb-3 pt-4"><EntityFacts summary={summary} detail="facts" onIdentityChanged={identityChanged} /></div>}
       <TabsList aria-label={`Sections of ${entityName(summary.focus)}`} className="sticky top-0 z-10 shrink-0 flex-nowrap bg-background [@media(max-height:560px)]:[&>button]:gap-1 [@media(max-height:560px)]:[&>button]:px-1">
         <TabsTrigger value="links" className="flex-1">Links {countOf(drawableLinks(summary).length)}</TabsTrigger>
         <TabsTrigger value="evidence" className="flex-1">Evidence {countOf(documents.length)}</TabsTrigger>

@@ -5,12 +5,14 @@ import re
 import uuid
 
 from app.config import settings
-from app.embeddings import embeddings_store
-from app.graph import MergeDrift, graph_store
+from app.embeddings import embeddings_store, entity_embedding_text
+from app.graph import MergeDrift, graph_store, selection_flags
+from app.identity_review import (alias_change, alias_details, alias_fields, alias_version, fingerprint, latest_alias_event, preview,
+                                 review_selection, subjects, suggestions)
 from app.name_support import supported_names
 from app.entity_decisions import (EntityMergeProhibited, NO_MERGE_DECISIONS,
                                   carried_vetoes, entity_identity, merge_is_prohibited, identity_has_unresolved_veto,
-                                  alias_revocations, alias_replay_prohibited)
+                                  alias_revocations, alias_replay_prohibited, reviewed_names)
 from app.entity_policy import (ENTITY_TYPES, RESOLUTION_POLICY, EXPLICIT_REVIEW_METHOD, display_name, name_key,
     AUTO_MERGE_REVIEW_METHOD, AUTO_MERGE_LABELS, TERMINAL_DECISIONS, auto_merge_blocker, auto_merge_key, auto_merge_survivor,
     context_bound_name, trusted_aliases, source_alias_record, alias_is_quarantined, initialism_expansions,
@@ -166,8 +168,86 @@ class EntityResolver:
                 left_uuid, right_uuid, await self._review_decisions())
         return {"blocker": blocker, "primary_uuid": primary_uuid, "duplicate_uuid": duplicate_uuid}
 
+    async def identity_review(self, node_uuid: str) -> dict:
+        image = await graph_store.review_image([node_uuid])
+        node = subjects(image, [node_uuid])[node_uuid]
+        kind = node["labels"][0]
+        decisions = await self._review_decisions()
+        candidates = await graph_store.review_candidates(kind)
+        return {"uuid": node_uuid, "label": kind, "name": node["properties"]["name"],
+                "matches": suggestions(node, candidates, decisions), **alias_details(node, decisions)}
+
+    async def edit_alias(self, node_uuid: str, version: str, action: str, alias: str, undo_id: str,
+                         *, review_method: str) -> dict:
+        if review_method != EXPLICIT_REVIEW_METHOD:
+            raise ValueError("Explicit review origin is required for aliases.")
+        async with self._mutation_lock:
+            image = await graph_store.review_image([node_uuid])
+            node = subjects(image, [node_uuid])[node_uuid]
+            kind, props = node["labels"][0], node["properties"]
+            if alias_version(props) != version:
+                raise MergeDrift("This record changed. Reload its aliases before editing.")
+            decisions = await self._review_decisions()
+            if action == "undo":
+                event = latest_alias_event(node_uuid, decisions)
+                if not event or event[0]["review_id"] != undo_id:
+                    raise MergeDrift("Undo the latest alias change first.")
+                row, detail = event
+                change = detail["change"]
+                if change["after"] != version:
+                    raise MergeDrift("The aliases changed. Undo the latest change first.")
+                if row["decision"] == "alias_removed":
+                    # Restore a search-only spelling without claiming another record's name.
+                    others = [item for item in decisions if item is not row]
+                    previous = trusted_aliases({**props, **change["before"]}, kind, -1, "")
+                    trusted = any(name_key(value, kind) == name_key(detail["canonical_name"], kind) for value in previous)
+                    candidates = await graph_store.review_candidates(kind, for_alias=True) if trusted else []
+                    alias_change(node, others, detail["canonical_name"], "confirm", undo_id, candidates)
+                await graph_store.replace_aliases(node_uuid, kind, version, change["before"])
+                try:
+                    await embeddings_store.set_entity_review_decision_status(
+                        row["left_uuid"], row["right_uuid"], row["decision"], "reverted")
+                except Exception:
+                    # The ledger still authorizes the old state. Restore it only if the graph has not moved on.
+                    await graph_store.replace_aliases(node_uuid, kind, alias_version({**props, **change["before"]}),
+                                                      alias_fields(props))
+                    raise
+                return {"review_id": undo_id, "status": "reverted"}
+            review_id = str(uuid.uuid4())
+            candidates = await graph_store.review_candidates(kind, for_alias=True) if action == "confirm" else []
+            updates, detail = alias_change(node, decisions, alias, action, review_id, candidates)
+            decision = "alias_confirmed" if action == "confirm" else "alias_removed"
+            other_uuid = f"alias-{review_id}"
+            await embeddings_store.add_entity_review_decision(
+                node_uuid, other_uuid, decision, left_identity=entity_identity(node), right_identity=detail,
+                provenance="human_review", identity_status="pending", review_id=review_id, review_method=review_method)
+            try:
+                await graph_store.replace_aliases(node_uuid, kind, version, updates)
+            except MergeDrift:
+                await embeddings_store.set_entity_review_decision_status(node_uuid, other_uuid, decision, "reverted")
+                raise
+            try:
+                await embeddings_store.set_entity_review_decision_status(node_uuid, other_uuid, decision, "active")
+            except Exception:
+                await graph_store.replace_aliases(node_uuid, kind, detail["change"]["after"], detail["change"]["before"])
+                await embeddings_store.set_entity_review_decision_status(node_uuid, other_uuid, decision, "reverted")
+                raise
+            return {"review_id": review_id, "status": "active"}
+
+    async def preview_merge(self, ids: list[str]) -> dict:
+        image = await graph_store.review_image(ids)
+        nodes = subjects(image, ids)
+        review_selection(nodes, await self._review_decisions())
+        result = preview(image, nodes, *selection_flags(image, ids[0]))
+        names, documents = await graph_store.review_names(image, [int(doc) for doc in result["documents"]])
+        for link in result["links"]:
+            link["name"] = names.get(link["neighbor"])
+        result["documents"].update(documents)
+        return result
+
     async def merge_entities(self, primary_uuid: str, duplicate_uuid: str,
-                             *, review_method: str | None = None, note: str = "") -> dict:
+                             *, review_method: str | None = None, note: str = "",
+                             additional_uuids: tuple[str, ...] = (), expected_version: str | None = None) -> dict:
         """Merge only with explicit review origin, after durably carrying vetoes.
 
         The steward's automatic origin also needs the setting "on" and the full
@@ -180,9 +260,21 @@ class EntityResolver:
             raise ValueError("Explicit review origin is required for entity merge")
         if primary_uuid == duplicate_uuid:
             raise ValueError("An entity merge requires two different entities")
+        if (additional_uuids and not expected_version) or (automatic and (expected_version or additional_uuids)):
+            raise ValueError("Group merges require explicit review of a preview.")
         async with self._mutation_lock:
-            primary = await graph_store.get_node(primary_uuid)
-            duplicate = await graph_store.get_node(duplicate_uuid)
+            options = {}
+            if expected_version:
+                ids = [primary_uuid, duplicate_uuid, *additional_uuids]
+                image = await graph_store.review_image(ids)
+                if expected_version != fingerprint(primary_uuid, image):
+                    raise MergeDrift("Records changed. Review a fresh preview before merging.")
+                nodes = subjects(image, ids)
+                primary, duplicate = nodes[primary_uuid], nodes[duplicate_uuid]
+                options = {"expected_version": expected_version, "additional_uuids": additional_uuids}
+            else:
+                primary = await graph_store.get_node(primary_uuid)
+                duplicate = await graph_store.get_node(duplicate_uuid)
             if not primary or not duplicate:
                 raise ValueError("Entity pair not found")
             keep = entity_identity(primary)
@@ -201,14 +293,20 @@ class EntityResolver:
                 blocker, survivor, _ = await self._auto_merge_gate(primary_uuid, duplicate_uuid, decisions)
                 if blocker or survivor != primary_uuid:
                     raise AutoMergeBlocked(blocker or "survivor")
-            revocations = alias_revocations(primary) + alias_revocations(duplicate)
+            if not expected_version:
+                nodes = {primary_uuid: primary, duplicate_uuid: duplicate}
+            revocations = [row for node in nodes.values() for row in alias_revocations(node)]
             await embeddings_store.preserve_alias_revocations(revocations)
-            decisions += revocations
-            if alias_replay_prohibited(primary["properties"], remove["canonical_name"], keep["type"], decisions):
-                raise EntityMergeProhibited("Alias quarantine requires explicit fresh reauthorization")
-            if merge_is_prohibited(keep, remove, decisions):
-                raise EntityMergeProhibited("Human no-merge decision prohibits this entity pair")
-            for row in carried_vetoes(keep, remove, decisions):
+            if expected_version:
+                identities, carried = review_selection(nodes, decisions)
+            else:
+                decisions += revocations
+                if alias_replay_prohibited(primary["properties"], remove["canonical_name"], keep["type"], decisions):
+                    raise EntityMergeProhibited("Alias quarantine requires explicit fresh reauthorization")
+                if merge_is_prohibited(keep, remove, decisions):
+                    raise EntityMergeProhibited("Human no-merge decision prohibits this entity pair")
+                identities, carried = [keep, remove], carried_vetoes(keep, remove, decisions)
+            for row in carried:
                 await embeddings_store.add_entity_review_decision(
                     row["left_uuid"], row["right_uuid"], row["decision"], row.get("note") or "",
                     left_identity=row.get("left_identity"), right_identity=row.get("right_identity"),
@@ -221,21 +319,23 @@ class EntityResolver:
             merge_id = str(uuid.uuid4())
             props = primary["properties"]
             merged = await graph_store.merge_entities(primary_uuid, duplicate_uuid, merge_id=merge_id,
-                                                       review_id=review_id, review_method=review_method)
-            await embeddings_store.add_entity_review_decision(
-                primary_uuid, duplicate_uuid, "auto_merged" if automatic else "merged", note,
-                left_identity=keep, right_identity=remove,
-                provenance="automated_merge" if automatic else "human_review", identity_status="active",
-                review_id=review_id, review_method=review_method,
-            )
+                                                       review_id=review_id, review_method=review_method, **options)
+            if expected_version:
+                await embeddings_store.record_group_review(identities, review_id, note, review_method=review_method)
+            else:
+                await embeddings_store.add_entity_review_decision(
+                    primary_uuid, duplicate_uuid, "auto_merged" if automatic else "merged", note,
+                    left_identity=keep, right_identity=remove,
+                    provenance="automated_merge" if automatic else "human_review", identity_status="active",
+                    review_id=review_id, review_method=review_method,
+                )
             # After the graph commit, so the survivor's links include the duplicate's mentions.
             await self._ensure_embedding({**props, "entity_type": keep["type"]}, verify=True)
             await embeddings_store.set_merge_journal_status(merge_id, "applied")
             return {**merged, "merge_id": merge_id}
 
     async def unmerge_entities(self, merge_id: str, note: str = "", *, review_method: str | None = None) -> dict:
-        """Undo a journaled merge. PG says "separate" before the graph changes, so a
-        failure leans toward separation and a second call resumes."""
+        """Restore a reviewed group. Only quick pair undo also marks the two records as distinct."""
         if review_method != EXPLICIT_REVIEW_METHOD:
             raise ValueError("Explicit review origin is required for entity unmerge")
         async with self._mutation_lock:
@@ -247,24 +347,32 @@ class EntityResolver:
             primary_uuid, duplicate_uuid = journal["primary_uuid"], journal["duplicate_uuid"]
             nodes = {n["props"]["uuid"]: {"labels": n["labels"], "properties": n["props"]}
                      for n in journal["before_image"]["nodes"]}
-            # The veto must match rebuilt nodes by name and documents, as for a live node.
-            for edge in journal["before_image"]["edges"]:
-                for near, far in (("start", "end"), ("end", "start")):
-                    if edge[near].get("uuid") in nodes:
-                        nodes[edge[near]["uuid"]].setdefault("relationships", []).append(
-                            {"neighbor_props": edge[far], "rel_props": edge["props"]})
-            await embeddings_store.set_merge_journal_status(merge_id, "reverting", reverted_by=review_method, note=note)
-            merged_decision = "auto_merged" if journal.get("review_method") == AUTO_MERGE_REVIEW_METHOD else "merged"
-            await embeddings_store.set_entity_review_decision_status(primary_uuid, duplicate_uuid, merged_decision, "reverted")
-            await embeddings_store.add_entity_review_decision(
-                primary_uuid, duplicate_uuid, "split", note,
-                left_identity=entity_identity(nodes[primary_uuid]), right_identity=entity_identity(nodes[duplicate_uuid]),
-                provenance="human_review", identity_status="active",
-                review_method=review_method, review_id=str(uuid.uuid4()),
-            )
+            group = journal.get("decision") == "reviewed_group"
+            if group:
+                await graph_store.check_group_undo(journal)
+                await embeddings_store.set_merge_journal_status(merge_id, "reverting")
+            else:
+                # The veto must match rebuilt nodes by name and documents, as for a live node.
+                for edge in journal["before_image"]["edges"]:
+                    for near, far in (("start", "end"), ("end", "start")):
+                        if edge[near].get("uuid") in nodes:
+                            nodes[edge[near]["uuid"]].setdefault("relationships", []).append(
+                                {"neighbor_props": edge[far], "rel_props": edge["props"]})
+                await embeddings_store.set_merge_journal_status(merge_id, "reverting", reverted_by=review_method, note=note)
+                merged_decision = "auto_merged" if journal.get("review_method") == AUTO_MERGE_REVIEW_METHOD else "merged"
+                await embeddings_store.set_entity_review_decision_status(primary_uuid, duplicate_uuid, merged_decision, "reverted")
+                await embeddings_store.add_entity_review_decision(
+                    primary_uuid, duplicate_uuid, "split", note,
+                    left_identity=entity_identity(nodes[primary_uuid]), right_identity=entity_identity(nodes[duplicate_uuid]),
+                    provenance="human_review", identity_status="active",
+                    review_method=review_method, review_id=str(uuid.uuid4()),
+                )
             try:
                 await graph_store.unmerge_entities(journal)
             except MergeDrift as drift:
+                if group:
+                    await embeddings_store.set_merge_journal_status(merge_id, journal["status"])
+                    raise
                 logger.warning("Merge %s drifted (%s); resetting fields and reindexing the duplicate's documents",
                                merge_id, drift)
                 primary, duplicate = nodes[primary_uuid]["properties"], nodes[duplicate_uuid]["properties"]
@@ -285,12 +393,34 @@ class EntityResolver:
             # rebuilds it from a supported name. A nameless record keeps its saved row.
             if not (isinstance(nodes[duplicate_uuid]["properties"].get("name"), str) and nodes[duplicate_uuid]["properties"]["name"].strip()):
                 await embeddings_store.restore_merge_embedding(merge_id)
-            for node in nodes.values():
-                props = node["properties"]
-                await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]},
-                                             verify=True, prune=True)  # the links went back to the duplicate
-            await embeddings_store.set_merge_journal_status(merge_id, "reverted")
+            if group:
+                await embeddings_store.revert_group_review(journal["review_id"])
+                await self._restore_group_embeddings(nodes)
+            else:
+                for node in nodes.values():
+                    props = node["properties"]
+                    await self._ensure_embedding({**props, "entity_type": props.get("entity_type") or node["labels"][0]},
+                                                 verify=True, prune=True)  # the links went back to the duplicate
+            await embeddings_store.set_merge_journal_status(merge_id, "reverted", reverted_by=review_method, note=note)
             return {"status": "reverted", "merge_id": merge_id, "reindex_doc_ids": []}
+
+    async def _restore_group_embeddings(self, nodes: dict):
+        """Rebuild only missing, still-quoted names. Request one vector per distinct text, in batches."""
+        indexed = await embeddings_store.get_entity_embedding_names(list(nodes))
+        valid = await supported_names(graph_store.driver, indexed)
+        if stale := sorted(indexed.keys() - valid):
+            await embeddings_store.delete_entity_embeddings(stale)
+        missing = {uid: node["properties"]["name"] for uid, node in nodes.items() if uid not in valid}
+        supported = await supported_names(graph_store.driver, missing)
+        if not supported:
+            return
+        kind = next(iter(nodes.values()))["labels"][0]
+        names = sorted({missing[uid] for uid in supported})
+        vectors = await embeddings_store.generate_embeddings([entity_embedding_text(name, kind, name) for name in names])
+        by_name = dict(zip(names, vectors, strict=True))
+        for uid in supported:
+            await embeddings_store.store_entity_embedding(uid, missing[uid], kind, only_missing=True,
+                                                          embedding=by_name[missing[uid]])
 
     async def resolve_person(self, name: str, source_doc_id: int, role: str = None,
                              description: str = None, **evidence) -> str:
@@ -330,8 +460,19 @@ class EntityResolver:
                 incoming["names"] = sorted(set(incoming["names"]) | set(entity_identity({"name": expansion})["names"]))
             isolated_key = digest(str(source_doc_id) + ":" + digest(source) + ":" + label + ":"
                                   + name_key(name, label) + ":" + identity_hint + ":" + RESOLUTION_POLICY)
+            groups = self._reviewed_groups(name, label, decisions)
+            reviewed = set().union(*groups.values())
             candidates = await graph_store.get_entity_candidates(
-                label, self._candidate_tokens(name, label, expansions, identity_proofs, decisions), isolated_key)
+                label, self._candidate_tokens(name, label, expansions, identity_proofs, decisions, reviewed), isolated_key)
+            # While a reviewed record exists, a different record with the same spelling cannot inherit its review.
+            live = {candidate.get("uuid") for candidate in candidates} - {None}
+            anchored = {}
+            for row in decisions:
+                if (review_id := row.get("review_id")) in groups:
+                    for uid in live.intersection((row.get("left_uuid"), row.get("right_uuid"))):
+                        anchored.setdefault(uid, set()).add(review_id)
+            unbound = groups.keys() - set().union(*anchored.values())
+            replay = set().union(*(groups[rid] for rid in unbound))
             revocations = [row for candidate in candidates for row in alias_revocations(candidate)]
             await embeddings_store.preserve_alias_revocations(revocations)
             decisions += revocations
@@ -360,8 +501,10 @@ class EntityResolver:
                 # The typed snapshot already contains the evidence needed to
                 # reject unrelated identities. Load a full neighborhood only for
                 # a possible match, retaining every source-context veto check.
+                current = anchored.get(candidate["uuid"], ())
+                keys = replay.union(*(groups[rid] for rid in current)) if current else replay
                 reason, span = self._match(name, label, source_doc_id, source, candidate, decisions,
-                                          expansions, local_definition, source_folded, identity_proofs, name_usage)
+                                          expansions, local_definition, source_folded, identity_proofs, name_usage, keys)
                 if not reason:
                     continue
                 if not await self._candidate_allowed(incoming, candidate, decisions):
@@ -374,7 +517,9 @@ class EntityResolver:
                 if identity_hint and hints and identity_hint not in hints:
                     continue
                 # An unqualified mention cannot choose between qualified homonyms.
-                if bool(hints) != bool(identity_hint) and not own_source:
+                if (bool(hints) != bool(identity_hint) and not own_source
+                        and not (not identity_hint and reason == "human_review"
+                                 and self._reviewed_unqualified(name, candidate["uuid"], label, decisions))):
                     continue
                 eligible.append((candidate, reason, span))
             # Prefer an already-bound source only among otherwise proven matches.
@@ -407,23 +552,35 @@ class EntityResolver:
             return await self._ensure_embedding({**props, "uuid": node_uuid})
 
     @staticmethod
-    def _reviewed_pairs(decisions, kind):
-        """The name keys of each active merge that a human reviewed explicitly, for one entity type."""
+    def _reviewed_unqualified(name, uid, kind, decisions):
+        """An explicitly reviewed unqualified spelling stays usable on a combined, qualified record."""
+        key = name_key(name, kind)
         for row in decisions:
-            if (row.get("decision") != "merged" or row.get("provenance") != "human_review"
-                    or row.get("identity_status") != "active" or not row.get("review_id")
-                    or row.get("review_method") != EXPLICIT_REVIEW_METHOD):
+            if (row.get("decision") not in {"merged", "alias_confirmed"} or row.get("identity_status") != "active"
+                    or row.get("provenance") != "human_review" or not row.get("review_id")
+                    or row.get("review_method") != EXPLICIT_REVIEW_METHOD
+                    or uid not in (row.get("left_uuid"), row.get("right_uuid"))):
                 continue
-            a, b = row.get("left_identity") or {}, row.get("right_identity") or {}
-            if a.get("type") != kind or b.get("type") != kind:
+            pair = [row.get(side) or {} for side in ("left_identity", "right_identity")]
+            if not all(identity.get("type") == kind and identity.get("canonical_name") for identity in pair):
                 continue
-            pair = {name_key(value, kind) for snapshot in (a, b)
-                    for value in [snapshot.get("canonical_name", ""), *(snapshot.get("reviewed_names") or [])]}
-            if "" not in pair:
-                yield pair
+            if row["decision"] == "alias_confirmed":
+                if any(item.get("change", {}).get("target") == uid and name_key(item["canonical_name"], kind) == key
+                       for item in pair):
+                    return True
+            elif any(name_key(value, kind) == key for identity in pair if identity.get("unqualified") is True
+                     for value in [identity["canonical_name"], *(identity.get("reviewed_names") or [])]):
+                return True
+        return False
 
     @staticmethod
-    def _candidate_tokens(name, kind, expansions, identity_proofs, decisions):
+    def _reviewed_groups(name, kind, decisions):
+        """Compute once per resolution. Never combine unrelated reviews just because one name matches."""
+        key = name_key(name, kind)
+        return {rid: group for rid, group in reviewed_names(decisions, kind).items() if key in group}
+
+    @staticmethod
+    def _candidate_tokens(name, kind, expansions, identity_proofs, decisions, reviewed=None):
         """One word for each name key a matching node can have, or None when a key has no usable word.
 
         _match_reason accepts a node only when its name key is the incoming key, a source expansion, a name in
@@ -439,9 +596,9 @@ class EntityResolver:
             if isinstance(proof, dict):
                 keys |= {name_key(proof[field], kind) for field in ("left_name", "right_name")
                          if isinstance(proof.get(field), str)}
-        for pair in EntityResolver._reviewed_pairs(decisions, kind):
-            if key in pair:
-                keys |= pair
+        if reviewed is None:
+            reviewed = set().union(*EntityResolver._reviewed_groups(name, kind, decisions).values())
+        keys |= reviewed
         tokens = set()
         for item in keys:
             words = [word for word in re.findall(r"[a-z0-9]+", item) if len(word) >= 3 and word not in LEGAL_FORMS]
@@ -452,9 +609,9 @@ class EntityResolver:
 
     @staticmethod
     def _match(name, kind, doc_id, source, candidate, decisions, expansions, local_definition, source_folded,
-               identity_proofs=None, name_usage=""):
+               identity_proofs=None, name_usage="", reviewed=None):
         reason, span = EntityResolver._match_reason(name, kind, doc_id, source, candidate, decisions, expansions,
-                                                    local_definition, source_folded, identity_proofs, name_usage)
+                                                    local_definition, source_folded, identity_proofs, name_usage, reviewed)
         if not reason:
             return "", None
         # A veto only removes a match, so it needs checking only for a candidate that has a reason. Checking
@@ -473,7 +630,7 @@ class EntityResolver:
 
     @staticmethod
     def _match_reason(name, kind, doc_id, source, candidate, decisions, expansions, local_definition, source_folded,
-                      identity_proofs=None, name_usage=""):
+                      identity_proofs=None, name_usage="", reviewed=None):
         canonical = candidate.get("name") or ""
         key = name_key(name, kind)
         # Source definitions outrank a globally reviewed abbreviation meaning.
@@ -497,9 +654,10 @@ class EntityResolver:
             return "", None
         # Newly human-reviewed merge decisions survive orphan cleanup. Only the
         # reviewed canonical names are authoritative, NOT their legacy aliases.
-        for pair in EntityResolver._reviewed_pairs(decisions, kind):
-            if key in pair and name_key(canonical, kind) in pair:
-                return "human_review", None
+        if reviewed is None:
+            reviewed = set().union(*EntityResolver._reviewed_groups(name, kind, decisions).values())
+        if name_key(canonical, kind) in reviewed:
+            return "human_review", None
         if any(key == name_key(alias, kind) for alias in trusted_aliases(candidate, kind, doc_id, source)):
             return "verified_alias", None
         if direct_span:

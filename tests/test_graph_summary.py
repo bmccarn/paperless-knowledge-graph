@@ -141,7 +141,7 @@ class Neo4jSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(url + '?summary=1')).content, response.content)
         self.assertEqual((await self.client.get(url)).content, before.content)
         self.assertEqual(summary['focus'], {'id': PREFIX + '000000000660', 'label': 'Organization', 'name': 'Summary Co',
-                         'aliases': ['Example alias'], 'evidence_doc_count': 2, 'link_count': 660,
+                         'aliases': ['Example alias'], 'can_review': True, 'evidence_doc_count': 2, 'link_count': 660,
                          'is_hub': True, 'is_owner': False})
         self.assertEqual(summary['owner_status'], 'found')
         self.assertEqual(summary['owner_match_count'], 1)
@@ -173,6 +173,7 @@ class Neo4jSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mention['direction'], 'in')
         document = (await self.client.get(f'/graph/node/doc-{FIRST_ID}?summary=1')).json()
         self.assertEqual(document['focus']['id'], f'doc-{FIRST_ID}')
+        self.assertFalse(document['focus']['can_review'])
         self.assertEqual(document['focus']['link_count'], 0)
         self.assertIn(str(FIRST_ID), document['documents'])
 

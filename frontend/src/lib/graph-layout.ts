@@ -42,7 +42,7 @@ export interface SummaryLink {
 }
 export interface NodeSummary {
   focus: { id: string; label: string; name: string; aliases: string[]; evidence_doc_count: number;
-           link_count: number; is_hub: boolean; is_owner: boolean };
+           link_count: number; is_hub: boolean; is_owner: boolean; can_review?: boolean };
   links: SummaryLink[];
   documents: Record<string, { title: string | null; date: string | null; parsed_date?: string | null; doc_type: string | null }>;
   owner_status: string;

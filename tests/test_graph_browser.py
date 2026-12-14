@@ -144,6 +144,20 @@ class GraphBrowserTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.driver.execute("MATCH (n:SearchAudit) DETACH DELETE n")
 
+    async def test_exact_supported_alias_ranks_before_a_sourceless_namesake_and_partial_matches(self):
+        self.driver.execute("""
+            CREATE (:SearchAudit {uuid:'a', name:'Rory Vale'}),
+                   (:SearchAudit {uuid:'b', name:'Rory West', aliases:['Rory Wood','Rory Vale'], source_doc_ids:[123]}),
+                   (:SearchAudit {uuid:'c', name:'Rory Vale Jr', source_doc_ids:[124,125]})
+        """)
+        try:
+            rows = await self.store().search_nodes('rory VALE', node_type="SearchAudit",
+                                                   exclude_documents=True, graph_fields=True)
+            self.assertEqual([row["properties"]["uuid"] for row in rows], ["b", "a", "c"])
+            self.assertEqual(rows[0]["matched_alias"], "Rory Vale")
+        finally:
+            self.driver.execute("MATCH (n:SearchAudit) DETACH DELETE n")
+
     async def test_search_recognizes_short_form_codes_and_non_latin_names(self):
         self.driver.execute("""
             CREATE (:Document {paperless_id: 100004, title: '2025 W-2'}),

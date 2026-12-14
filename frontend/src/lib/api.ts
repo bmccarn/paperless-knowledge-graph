@@ -399,6 +399,7 @@ export interface EntityMerge {
   duplicate_uuid: string;
   primary_name: string | null;
   duplicate_name: string | null;
+  duplicate_names?: string[];
   status: string;
   created_at: string;
   risk_flags: string[];

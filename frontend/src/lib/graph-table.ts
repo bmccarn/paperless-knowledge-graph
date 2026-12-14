@@ -5,8 +5,8 @@ import { entityName, lowestConfidence, supportText, typeWords } from "./graph-in
 
 export const TABLE_PAGE_SIZE = 50;
 export const TABLE_COLUMNS = [
-  ["onCanvas", "On canvas"], ["family", "Family"], ["relationship", "Relationship"], ["direction", "Direction"],
-  ["name", "Other entity"], ["type", "Type"], ["support", "Support"], ["documents", "Documents"],
+  ["name", "Other entity"], ["relationship", "Relationship"], ["direction", "Direction"], ["family", "Family"],
+  ["type", "Type"], ["support", "Support"], ["onCanvas", "On canvas"], ["documents", "Documents"],
   ["confidence", "Lowest confidence"], ["latest", "Latest document"],
 ] as const;
 export type TableColumn = typeof TABLE_COLUMNS[number][0];
@@ -27,15 +27,21 @@ export interface LinkTableRow {
 export function tableRows(summary: NodeSummary, layout: NeighborhoodLayout): LinkTableRow[] {
   const drawn = new Set(layout.links.filter(link => link.link).map(link => link.key));
   return summary.links.filter(link => link.family !== "evidence" && link.neighbor.label !== "Document").map(link => {
-    const dates = link.records.map(record => summary.documents[String(record.doc_id)]?.date).filter((date): date is string => Boolean(date));
+    let latest: string | null = null;
+    const ids = new Set<number>();
+    for (const { doc_id } of link.records) {
+      ids.add(doc_id);
+      const date = summary.documents[doc_id]?.date;
+      if (date && (!latest || date > latest)) latest = date;
+    }
     return {
       link, onCanvas: drawn.has(link.key),
       family: FAMILIES.find(([key]) => key === link.family)?.[1] ?? "Other",
       relationship: typeWords(link.type), direction: link.direction === "in" ? "In" : "Out",
       name: entityName(link.neighbor), type: nodeLabelText(link.neighbor.label), support: supportText(link),
-      documents: new Set(link.records.map(record => record.doc_id)).size,
+      documents: ids.size,
       confidence: lowestConfidence(link),
-      latest: dates.sort().pop() ?? null,
+      latest,
     };
   });
 }

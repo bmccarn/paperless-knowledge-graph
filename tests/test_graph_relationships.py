@@ -11,6 +11,7 @@ from tests.runtime import configure_test_environment
 configure_test_environment()
 from app import main
 from app.graph import GraphStore
+from app.relationship_support import merge_support_properties
 
 
 def row(source, kind, target, **props):
@@ -25,6 +26,7 @@ def records(*docs, inferred=False):
 def rows(result):
     mock = MagicMock()
     mock.__aiter__.return_value = result
+    mock.single = AsyncMock(return_value=result[0] if result else None)
     return mock
 
 
@@ -133,6 +135,14 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(inferred['version'], first['version'])
         self.assertNotEqual((await self.body('/graph/relationships', owner='a'))['version'], first['version'])
 
+    async def test_paging_detects_changed_confidence_even_when_the_document_ids_are_unchanged(self):
+        versions = []
+        for confidence in (0.9, 0.6):
+            body = await self.body('/graph/relationships?limit=1',
+                                   archive=ARCHIVE + [row('c', 'PAID_TO', 'a', source_doc=8, confidence=confidence)])
+            versions.append(body['version'])
+        self.assertNotEqual(*versions)
+
     async def test_parallel_edges_merge_in_a_fixed_order(self):
         store = GraphStore()
         session = AsyncMock()
@@ -144,9 +154,8 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ORDER BY elementId(r)', session.run.call_args_list[0].args[0])
 
     async def test_summary_contract_unchanged_beside_paged_result(self):
-        node = lambda key: dict(id=key, label='Organization', name=key.upper(), evidence_doc_count=1, link_count=1,
-                                entity_links=1, document_links=0)
-        summary = await self.body('/graph/overview', overview=[[node('a'), node('b'), node('owner')], ARCHIVE])
+        nodes = [[key, 'Organization', key.upper(), 1, 1] for key in ('a', 'b', 'owner')]
+        summary = await self.body('/graph/overview', overview=[[{'nodes': nodes, 'unlinked': 0}], ARCHIVE])
         self.assertEqual(set(summary), {'version', 'columns', 'nodes', 'links', 'link_columns', 'owner', 'unlinked', 'truncated'})
         # The summary merges the three A/B relationships into one pair; the paged result keeps them apart.
         self.assertEqual(len(summary['links']), 2)
@@ -202,13 +211,110 @@ class Neo4jRelationshipTests(unittest.IsolatedAsyncioTestCase):
         for item in reversed(self.patches):
             item.stop()
         async with self.store.driver.session() as session:
-            await (await session.run('MATCH (n) WHERE n.uuid STARTS WITH $p DETACH DELETE n', p=PREFIX)).consume()
+            await (await session.run('MATCH (n) WHERE n.uuid STARTS WITH $p OR n.path_test = $p DETACH DELETE n', p=PREFIX)).consume()
         await self.store.close()
 
     async def keys(self, query=''):
         response = await self.client.get(f'/graph/relationships?entity={PREFIX}a&{query}')
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    async def test_parallel_support_agrees_across_focus_subgraph_and_link_detail(self):
+        a, b = PREFIX + 'a', PREFIX + 'b'
+        key = f'{a}~EMPLOYED_BY~{b}'
+        page = await self.keys()
+        expected = next(link for link in page['relationships'] if link['key'] == key)
+        detail = await self.store.get_link(a, 'EMPLOYED_BY', b)
+        self.assertEqual([record['doc_id'] for record in detail['records']], [1, 2, 3])
+        for graph in (await self.store.get_node_summary(a), await self.store.get_node_summary(b),
+                      await self.store.get_links_among([a, b])):
+            with self.subTest(focus=graph.get('focus', {}).get('id', 'subgraph')):
+                matches = [link for link in graph['links'] if link['key'] == key]
+                self.assertEqual(len(matches), 1)
+                for field in ('records', 'support_state', 'stated_count', 'inferred_count'):
+                    self.assertEqual(matches[0][field], expected[field])
+
+    async def test_parallel_edges_count_as_one_link_in_node_fields_and_overview(self):
+        b = PREFIX + 'b'
+        summary = await self.store.get_node_summary(b)
+        overview = await self.store.get_overview()
+        row = next(row for row in overview['nodes'] if row[0] == b)
+        # EMPLOYED_BY, PAID_TO and COVERS. The extra EMPLOYED_BY edge supplies another document.
+        self.assertEqual((summary['focus']['link_count'], row[overview['columns'].index('link_count')]), (3, 3))
+
+    async def test_paths_rank_distinct_links_by_their_combined_support_before_the_cutoff(self):
+        a, b = PREFIX + 'a', PREFIX + 'b'
+        key = f'{a}~EMPLOYED_BY~{b}'
+        response = await self.client.get('/graph/paths', params={'a': a, 'b': b, 'k': 3})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual([path['links'] for path in body['paths']],
+                         [[key], [f'{b}~COVERS~{a}'], [f'{a}~PAID_TO~{b}']])
+        self.assertEqual(body['paths'][0]['weakest_weight'], 3)
+        self.assertEqual(body['links_detail'][key]['stated_count'], 3)
+        without_inferred = (await self.client.get('/graph/paths', params={
+            'a': b, 'b': a, 'k': 3, 'allow_inferred': 0,
+        })).json()
+        self.assertEqual([path['links'] for path in without_inferred['paths']],
+                         [[key], [f'{b}~COVERS~{a}']])
+
+    async def test_paths_skip_intermediate_nodes_without_a_graph_id(self):
+        a, b = PREFIX + 'a', PREFIX + 'b'
+        async with self.store.driver.session() as session:
+            await (await session.run("""
+                MATCH (a {uuid: $a}), (b {uuid: $b})
+                CREATE (a)-[:COVERS]->(:Organization {path_test: $p})-[:PAYS]->(b)
+            """, a=a, b=b, p=PREFIX)).consume()
+        response = await self.client.get('/graph/paths', params={'a': a, 'b': b})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([path['nodes'] for path in response.json()['paths']], [[a, b]] * 3)
+        summary = await self.store.get_node_summary(b)
+        self.assertEqual(summary['focus']['link_count'], 3)
+        self.assertEqual({link['neighbor']['id'] for link in summary['links']}, {a})
+
+    async def test_inferred_only_records_do_not_exhaust_the_stated_path_budget(self):
+        a, b = PREFIX + 'start', PREFIX + 'end'
+        first = {'source_doc': 1, 'inferred': True, 'evidence_spans': [{'quote': 'Synthetic'}]}
+        async with self.store.driver.session() as session:
+            await (await session.run("""
+                CREATE (a:Person {uuid: $a}), (b:Organization {uuid: $b}),
+                       (a)-[r:OWNS]->(:Organization {uuid: $p + 'one'})-[:PAYS]->(b),
+                       (a)-[s:OWNS]->(:Organization {uuid: $p + 'two'})-[:PAYS]->(b),
+                       (a)-[:WORKS_AT]->(:Organization {uuid: $p + 'x'})-[:COVERS]->
+                       (:Organization {uuid: $p + 'y'})-[:PAYS]->(b)
+                SET r = $single, s = $multiple
+            """, a=a, b=b, p=PREFIX, single=merge_support_properties(first),
+                multiple=merge_support_properties(first, {'source_doc': 2, 'inferred': True}))).consume()
+        with patch('app.graph.PATH_CANDIDATES', 2):
+            body = (await self.client.get('/graph/paths', params={'a': a, 'b': b, 'allow_inferred': 0})).json()
+        self.assertEqual([path['nodes'] for path in body['paths']], [[a, PREFIX + 'x', PREFIX + 'y', b]])
+        self.assertTrue(body['exhausted'])
+
+    async def test_supported_paths_use_the_same_per_document_flags_as_focus(self):
+        a, b = PREFIX + 'a', PREFIX + 'b'
+        async with self.store.driver.session() as session:
+            await (await session.run("""
+                MATCH (a {uuid: $a}), (b {uuid: $b})
+                CREATE (a)-[:EMPLOYED_BY {source_doc: 1, inferred: true}]->(b),
+                       (a)-[:PAID_TO {source_doc: 4}]->(b),
+                       (a)-[:ISSUED_BY {support_records: $compact}]->(b),
+                       (b)-[:PAYS {inferred: true, support_records: $inferred, source_doc_ids: [1]}]->(a)
+            """, a=a, b=b, compact=[json.dumps({'source_doc': 6, 'inferred': False}, separators=(',', ':'))],
+                inferred=[json.dumps({'inferred': True, 'source_doc': 10})])).consume()
+        path = (await self.client.get('/graph/paths', params={'a': a, 'b': b, 'allow_inferred': 0})).json()
+        # A repeated document with conflicting flags stays inferred. A different stated document still counts.
+        self.assertEqual({link['type'] for link in path['links_detail'].values()},
+                         {'EMPLOYED_BY', 'COVERS', 'ISSUED_BY', 'PAYS'})
+        unfiltered = (await self.client.get('/graph/paths', params={'a': a, 'b': b})).json()
+        focus = await self.store.get_node_summary(b)
+        semantic = [link for link in focus['links'] if link['type'] != 'MENTIONS']
+        self.assertEqual(set(unfiltered['links_detail']), {link['key'] for link in semantic})
+        for link in semantic:
+            detail = unfiltered['links_detail'][link['key']]
+            for field in ('support_state', 'stated_count', 'inferred_count'):
+                self.assertEqual(detail[field], link[field], link['type'])
+            if link['support_state'] != 'inferred':
+                self.assertEqual(path['links_detail'][link['key']], detail)
 
     async def test_real_queries_count_page_and_hide_owner(self):
         body = await self.keys()

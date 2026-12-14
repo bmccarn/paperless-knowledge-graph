@@ -28,7 +28,9 @@ import {
   type Box,
   type LabelRule,
 } from "@/lib/graph-encoding";
-import { paintShape, readColors, type Colors } from "./canvas-paint";
+import { typeWords } from "@/lib/graph-inspector";
+import { familyInk, type LayoutSector } from "@/lib/graph-layout";
+import { mapBackground, nodeInk, paintOrigin, paintSectors, paintShape, readColors, type Colors } from "./canvas-paint";
 
 type RenderNode = NodeObject<ExplorerNode>;
 type RenderLink = LinkObject<
@@ -63,7 +65,9 @@ interface Props {
   skipOverlaps?: boolean;
   /** Fixed positions: no simulation, no node drag, one fit on the first draw. */
   positions?: ReadonlyMap<string, { x: number; y: number }>;
-  /** The focus entity: labeled in 500 weight; other labels sit on the side away from it. */
+  /** Focus draws one arc per relationship family, in the same coordinates as the fixed nodes. */
+  sectors?: readonly LayoutSector[];
+  /** Other labels sit on the side away from the focus. */
   focusId?: string | null;
   /** The node whose inspector row has keyboard focus. */
   keyboardNodeId?: string | null;
@@ -79,7 +83,7 @@ interface Props {
   /** After the first fit, pan without zooming when new nodes land off screen. */
   panToNew?: boolean;
   /**
-   * The largest zoom a fit may choose, so a small start leaves room to grow. Keep it below 1: force-graph re-zooms
+   * The largest zoom a fit may choose, so a small start leaves room to grow. Avoid exactly 1: force-graph re-zooms
    * a canvas left at exactly 1, its untouched default, on the next data update (force-graph.mjs:1287 in 1.52.0).
    */
   maxZoom?: number;
@@ -122,6 +126,7 @@ export function ForceGraphClient({
   onReady,
   positions,
   focusId = null,
+  sectors,
   keyboardNodeId = null,
   markedLinkIds,
   name,
@@ -138,12 +143,34 @@ export function ForceGraphClient({
   const handleRef = useRef<GraphHandle | null>(null);
   const renderNodes = useRef(new Map<string, RenderNode>());
   const initialFitPending = useRef(true);
+  const userMoved = useRef(false);
   /** The zoom a running camera move ends at, so a second press builds on it. */
   const zoomTarget = useRef({ k: 0, until: 0 });
   /** The canvas transform of the last painted frame. */
   const painted = useRef<DOMMatrix | null>(null);
+  // Offsets in screen pixels from each node to the name visible in the last frame.
+  const nameBoxes = useRef(new Map<string, Box>());
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
+  // Base the key on the drawing area. An open inspector takes 380 px even on a small laptop.
+  const compact = phone || dimensions.width < 750 || dimensions.height < 535;
+  const short = dimensions.height < 360;
+  const small = short || dimensions.width < 420;
+  // The compact Focus controls sit in their own row, outside the observed canvas.
+  const docked = phone && Boolean(sectors) && dimensions.height < 480;
+  // On short screens spread radial branches into the available width. Keep symbols circular
+  // and project the sector arcs by the same amount as their nodes and pointer targets.
+  const stretch = short && (sectors || dimensions.width > 410) && dimensions.width > 0 && dimensions.height > 0
+    ? Math.max(1, Math.min(2.55, docked
+      ? (dimensions.width - 36) / Math.max(1, dimensions.height - 24)
+      : (dimensions.width - inset - 86) / dimensions.height)) : 1;
+  const rise = phone && !short && dimensions.width > 0
+    ? Math.max(1, Math.min(1.36, (dimensions.height - 84) / dimensions.width)) : 1;
+  const radius = useCallback((node: ExplorerNode) => {
+    const size = nodeRadius(nodeDocs(node));
+    if (node.id === focusId) return small ? Math.min(size, 16) : phone ? size : size + 5;
+    return small ? Math.max(6, Math.round(size * (short ? 0.68 : 0.8))) : size;
+  }, [focusId, phone, small, short]);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [paint, setPaint] = useState<{ colors: Colors; font: string } | null>(null);
   const [renderer, setRenderer] = useState<{
@@ -184,6 +211,7 @@ export function ForceGraphClient({
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
       const { width, height } = entry.contentRect;
+      if (!userMoved.current) initialFitPending.current = true;
       setDimensions({ width: Math.round(width), height: Math.round(height) });
     });
     observer.observe(element);
@@ -215,7 +243,10 @@ export function ForceGraphClient({
   // Mutable force coordinates belong only to the renderer, never graph metadata.
   const data = useMemo(() => {
     const nodes: RenderNode[] = graph.nodes.map((node) => {
-      const at = positions?.get(node.id);
+      const position = positions?.get(node.id);
+      // A name is wider than a shape. Give groups near the left and right more clearance.
+      const expand = node.label === "Aggregate" && !compact ? 1.15 : stretch;
+      const at = position && { x: position.x * expand, y: position.y * rise };
       return { ...node, props: { ...node.props }, ...(at && { x: at.x, y: at.y, fx: at.x, fy: at.y }) };
     });
     // The handle is a node at its owner's center, so it takes the pointer; it is painted beside the owner.
@@ -232,30 +263,41 @@ export function ForceGraphClient({
       links: graph.links.map((link) => {
         const index = seen.get(pair(link)) ?? 0;
         seen.set(pair(link), index + 1);
-        const curvature = (Number(link.props.curvature) || 0)
-          + ((pairs.get(pair(link)) ?? 1) > 1 ? 0.15 * (index % 2 ? -1 : 1) * (link.source < link.target ? 1 : -1) : 0);
+        const count = pairs.get(pair(link))!;
+        // Fan out every parallel relationship. Alternating two offsets hides the third behind the first.
+        const offset = (index - (count - 1) / 2) * Math.min(0.3, 1.2 / count);
+        const bend = link.props.aggregate || link.props.curvature !== undefined ? 0
+          : link.source === focusId ? 0.075 : link.target === focusId ? -0.075 : 0;
+        const curvature = (Number(link.props.curvature) || bend) + offset * (link.source < link.target ? 1 : -1);
         return { ...link, props: { ...link.props }, curvature };
       }),
     };
-  }, [graph, positions, handleOf, handles]);
+  }, [graph, positions, handleOf, handles, focusId, compact, stretch, rise]);
 
   useLayoutEffect(() => {
+    const next = new Map<string, RenderNode>();
     for (const node of data.nodes) {
       const previous = renderNodes.current.get(node.id);
       // Fixed layouts keep their own positions; the cache still serves selection centering.
       if (!positions) Object.assign(node, { x: previous?.x, y: previous?.y, fx: previous?.fx, fy: previous?.fy });
-      renderNodes.current.set(node.id, node);
+      next.set(node.id, node);
     }
+    renderNodes.current = next;
   }, [data, positions]);
 
-  const font = useCallback((weight: number) => `${weight} ${LABEL_FONT}px ${paint?.font}`, [paint]);
+  const font = useCallback((weight: number, origin = false) =>
+    `${weight} ${origin && !phone ? 15 : LABEL_FONT}px ${paint?.font}`, [paint, phone]);
 
-  // A 390 px canvas has no room for nine full pills: on phone a pill shows "+N", and selecting it names the family.
-  const pillText = useCallback((node: ExplorerNode) => (phone ? node.name.split(" ")[0] : node.name), [phone]);
+  // A narrow canvas has no room for nine full pills. Selecting a compact count names its family.
+  const pillText = useCallback((node: RenderNode, scale: number) => {
+    // Full horizontal names can cover two neighbors after the camera fits an expanded family.
+    const narrow = scale < 0.95 && Math.abs(node.x ?? 0) > 125;
+    return compact || narrow ? node.name.split(" ")[0] : node.name;
+  }, [compact]);
   /** A "+N Family" pill box around (0, 0) in screen pixels. */
-  const pillWidth = useCallback((ctx: CanvasRenderingContext2D, node: ExplorerNode) => {
-    ctx.font = font(400);
-    return ctx.measureText(pillText(node)).width + 24;
+  const pillWidth = useCallback((ctx: CanvasRenderingContext2D, node: RenderNode, scale: number) => {
+    ctx.font = font(500);
+    return ctx.measureText(pillText(node, scale)).width + 24;
   }, [font, pillText]);
 
   /** The handle's box around its owner in screen pixels: straight out from the focus, else the first free turn. */
@@ -264,10 +306,10 @@ export function ForceGraphClient({
     const focus = data.nodes.find(item => item.id === focusId);
     ctx.font = font(600);
     const width = ctx.measureText(node.name).width + 20;
-    const extent = shapeExtent(owner.label, nodeRadius(nodeDocs(owner)));
+    const extent = shapeExtent(owner.label, radius(owner));
     const out = focus && focus !== owner ? Math.atan2(owner.y! - focus.y!, owner.x! - focus.x!) : -Math.PI / 2;
     const others = data.nodes.filter(item => item !== owner && item.label !== HANDLE && item.x !== undefined).map(item => {
-      const size = shapeExtent(item.label, nodeRadius(nodeDocs(item))) + 4;
+      const size = shapeExtent(item.label, radius(item)) + 4;
       const x = (item.x! - owner.x!) * scale, y = (item.y! - owner.y!) * scale;
       return { x0: x - size, y0: y - size, x1: x + size, y1: y + size };
     });
@@ -280,39 +322,54 @@ export function ForceGraphClient({
     });
     const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
     return boxes.find(box => !others.some(other => overlaps(box, other))) ?? boxes[0];
-  }, [data, focusId, font]);
+  }, [data, focusId, font, radius]);
 
   /** Center and zoom so every node and pill, at its screen size, sits inside the canvas. */
-  const fit = useCallback((duration: number) => {
+  const fit = useCallback((duration: number, initial = false) => {
     const handle = handleRef.current;
     const ctx = document.createElement("canvas").getContext("2d");
     if (!handle || !ctx || !dimensions.width || !dimensions.height) return;
     const items = data.nodes.filter(node => node.x !== undefined && node.y !== undefined && node.label !== HANDLE).map(node => {
       const [halfWidth, halfHeight] = node.label === "Aggregate"
-        ? [pillWidth(ctx, node) / 2, PILL_HEIGHT / 2]
-        : Array(2).fill(shapeExtent(node.label, nodeRadius(nodeDocs(node))) + 3);
-      return { x: node.x!, y: node.y!, halfWidth, halfHeight };
+        ? [pillWidth(ctx, node, 1) / 2, PILL_HEIGHT / 2]
+        : Array(2).fill(shapeExtent(node.label, radius(node)) + 3);
+      return { id: node.id, x: node.x!, y: node.y!, halfWidth, halfHeight };
     });
     if (!items.length) return;
-    // Room for the controls over the canvas: on phone the Legend button (top) and zoom buttons (bottom) in the
-    // height a width-bound ring leaves spare; on desktop the zoom buttons at the right, where a wide canvas has room.
-    const pad = phone ? { top: 64, right: 16, bottom: 152, left: 16 + inset } : { top: 48, right: 64, bottom: 48, left: 48 + inset };
-    const roomy = fitView(items, dimensions.width, dimensions.height, pad);
-    // A short phone canvas (the inspector open) has no spare height: fit to its edges instead of shrinking the zoom.
-    const tight = phone ? fitView(items, dimensions.width, dimensions.height, { top: 16, right: 16, bottom: 16, left: 16 }) : roomy;
-    let view = roomy.k < tight.k ? tight : roomy;
+    // The zoom controls run along the bottom on phones, down the right edge elsewhere.
+    const pad = docked ? { top: 10, right: 12, bottom: 10, left: 12 }
+      : short && dimensions.width > 410 ? { top: 14, right: 60, bottom: 14, left: 50 + inset }
+      : phone ? { top: sectors ? 64 : 16, right: 16, bottom: 68, left: 16 }
+      : sectors ? { top: 56, right: 20, bottom: 48, left: 20 }
+      : { top: 64, right: 64, bottom: 48, left: 48 + inset };
+    let view = fitView(items, dimensions.width, dimensions.height, pad);
     if (view.k > maxZoom) {
       // Center the items' extent, keeping the padding's offset.
       const xs = items.map(item => item.x), ys = items.map(item => item.y);
       view = { k: maxZoom, x: (Math.min(...xs) + Math.max(...xs)) / 2 - (pad.left - pad.right) / 2 / maxZoom,
         y: (Math.min(...ys) + Math.max(...ys)) / 2 - (pad.top - pad.bottom) / 2 / maxZoom };
     }
+    // A link can open directly with a short inspector. Frame both ends of
+    // the branch. Fit view still shows the entire neighborhood.
+    const selected = initial && phone && short && selectedNodeId
+      ? data.nodes.find(node => node.id === selectedNodeId) : undefined;
+    if (selected?.x !== undefined && selected.y !== undefined) {
+      const k = Math.max(view.k, Math.min(maxZoom, 0.52));
+      view = { x: selected.x, y: selected.y, k };
+      if (docked && selected.id !== focusId) {
+        const branch = items.filter(item => item.id === focusId || item.id === selected.id ||
+          (dimensions.height >= 200 && item.id === `pill:${selected.props.family}`));
+        const framed = fitView(branch, dimensions.width, dimensions.height,
+          { top: dimensions.height < 200 ? 24 : 12, right: 30, bottom: 12, left: 30 });
+        view = { ...framed, k: Math.min(k, framed.k) };
+      }
+    }
     handle.centerAt(view.x, view.y, duration);
     handle.zoom(view.k, duration);
     zoomTarget.current = { k: view.k, until: performance.now() + duration };
-  }, [data, dimensions, phone, pillWidth, inset, maxZoom]);
+  }, [data, dimensions, phone, pillWidth, inset, maxZoom, radius, sectors, short, selectedNodeId, docked, focusId]);
 
-  // Fixed layouts have no engine-stop event: fit once, when the first layout is drawn, after the label
+  // Fixed layouts have no engine-stop event: fit the first layout and untouched resizes after the label
   // font has loaded, so pill widths and the fitted zoom are the same on every load.
   const fixed = Boolean(positions);
   useEffect(() => {
@@ -322,7 +379,7 @@ export function ForceGraphClient({
       frame = requestAnimationFrame(() => {
         if (!initialFitPending.current || !handleRef.current) return;
         initialFitPending.current = false;
-        fit(0);
+        fit(0, true);
       });
     };
     // A face in the stack that cannot load rejects; the fit then runs with the faces that did.
@@ -334,16 +391,25 @@ export function ForceGraphClient({
   useEffect(() => {
     if (!renderer.Component || !selectedNodeId ||
         dimensions.width <= 0 || dimensions.height <= 0 || !selectedDrawn) return;
-    // The inspector and responsive layout resize the canvas. Center after its
-    // new dimensions are applied, retaining zoom and renderer-owned positions.
+    // Preserve context when the inspector opens. Only pan if a resize or
+    // keyboard selection leaves the selected point outside the usable field.
     const frame = requestAnimationFrame(() => {
       const node = renderNodes.current.get(selectedNodeId);
       if (!node || typeof node.x !== "number" || typeof node.y !== "number" ||
           !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
-      handleRef.current?.centerAt(node.x, node.y, 0);
+      const handle = handleRef.current;
+      if (!handle) return;
+      const { x, y } = handle.graph2ScreenCoords(node.x, node.y);
+      const { width, height } = dimensions;
+      const center = handle.centerAt(), k = handle.zoom();
+      const shift = (at: number, low: number, high: number) => at - Math.max(low, Math.min(high, at));
+      const margin = node.label === "Aggregate" ? 66 : 34;
+      const dx = shift(x, Math.min(width / 2, inset + margin), width - (docked ? margin : Math.max(margin, 62)));
+      const dy = shift(y, Math.min(height / 2, docked ? 40 : 64), height - (docked ? 40 : 68));
+      if (dx || dy) handle.centerAt(center.x + dx / k, center.y + dy / k, 0);
     });
     return () => cancelAnimationFrame(frame);
-  }, [selectedNodeId, dimensions.width, dimensions.height, renderer.Component, selectedDrawn]);
+  }, [selectedNodeId, dimensions, renderer.Component, selectedDrawn, inset, docked]);
 
   // Explore: once the first fit is done, a new branch off screen pans the camera into view without zooming.
   const seenIds = useRef(new Set<string>());
@@ -369,7 +435,7 @@ export function ForceGraphClient({
   useEffect(() => {
     const duration = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 300);
     // A button press takes the camera, as a gesture does.
-    const take = () => { initialFitPending.current = false; };
+    const take = () => { initialFitPending.current = false; userMoved.current = true; };
     onReady({
       zoomBy: factor => {
         take();
@@ -387,6 +453,48 @@ export function ForceGraphClient({
   // A selected pill does not fade the other nodes and links; a selected entity does.
   const entitySelected = Boolean(selectedNodeId) && !graph.nodes.some(node => node.id === selectedNodeId && node.label === "Aggregate");
 
+  // Following a node preserves its direct neighbors and mutes unrelated branches.
+  const traceId = keyboardNodeId ?? (entitySelected ? selectedNodeId : hoveredId);
+  const connected = useMemo(() => {
+    if (!traceId || !graph.nodes.some(node => node.id === traceId)) return null;
+    const ids = new Set([traceId]);
+    for (const link of graph.links) {
+      if (link.source === traceId) ids.add(link.target);
+      if (link.target === traceId) ids.add(link.source);
+    }
+    return ids;
+  }, [graph, traceId]);
+  const paintField = useCallback((ctx: CanvasRenderingContext2D, scale: number) => {
+    if (!paint) return;
+    const { colors } = paint;
+    // A pool of light at each branch point gives depth without suggesting an extra connection.
+    // Its size is in screen pixels, just like the symbols. Skip invisible and unrelated entities.
+    const { a, d, e, f } = ctx.getTransform();
+    for (const node of data.nodes) {
+      if (node.x === undefined || node.y === undefined || node.label === "Aggregate" || node.label === HANDLE) continue;
+      if (connected && !connected.has(node.id)) continue;
+      const anchor = node.id === focusId || node.id === traceId;
+      const spread = anchor ? 162 : sectors ? 32 : 46;
+      const margin = spread * devicePixelRatio;
+      const x = a * node.x + e, y = d * node.y + f;
+      if (x < -margin || x > ctx.canvas.width + margin || y < -margin || y > ctx.canvas.height + margin) continue;
+      const r = spread / scale;
+      const tint = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, r);
+      tint.addColorStop(0, colors[nodeInk(node.label)]);
+      tint.addColorStop(1, "transparent");
+      ctx.fillStyle = tint;
+      ctx.globalAlpha = anchor ? 0.17 : connected ? 0.22 : 0.12;
+      ctx.fillRect(node.x - r, node.y - r, r * 2, r * 2);
+    }
+    ctx.globalAlpha = 1;
+    if (!sectors) return;
+    const family = graph.nodes.find(node => node.id === (traceId ?? selectedNodeId))?.props.family;
+    ctx.save();
+    ctx.scale(stretch, rise);
+    paintSectors(ctx, scale, colors, sectors, typeof family === "string" ? family : undefined);
+    ctx.restore();
+  }, [sectors, paint, graph, data, traceId, selectedNodeId, connected, focusId, stretch, rise]);
+
   // Every shape is drawn in screen pixels around its node's center, so it keeps its size at every zoom.
   const paintNode = useCallback(
     (node: RenderNode, ctx: CanvasRenderingContext2D, scale: number) => {
@@ -397,12 +505,12 @@ export function ForceGraphClient({
       ctx.scale(1 / scale, 1 / scale);
       if (node.label === HANDLE) {
         const box = handleBox(ctx, node, scale);
-        ctx.fillStyle = colors.fg;
+        ctx.fillStyle = colors["accent-solid"];
         ctx.beginPath();
         ctx.roundRect(box.x0, box.y0, box.x1 - box.x0, HANDLE_HEIGHT, HANDLE_HEIGHT / 2);
         ctx.fill();
         ctx.font = font(600);
-        ctx.fillStyle = colors.bg;
+        ctx.fillStyle = colors["on-accent"];
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.translate((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2);
@@ -411,7 +519,7 @@ export function ForceGraphClient({
         return;
       }
       if (node.label === "Aggregate") {
-        const width = pillWidth(ctx, node);
+        const width = pillWidth(ctx, node, scale);
         const pill = new Path2D();
         pill.roundRect(-width / 2 + 0.5, -PILL_HEIGHT / 2 + 0.5, width - 1, PILL_HEIGHT - 1, (PILL_HEIGHT - 1) / 2);
         const selected = node.id === selectedNodeId;
@@ -423,22 +531,37 @@ export function ForceGraphClient({
         }
         ctx.fillStyle = colors.surface;
         ctx.fill(pill);
-        ctx.strokeStyle = selected ? colors.fg : colors["border-strong"];
+        const ink = colors[familyInk(String(node.props.family))];
+        ctx.fillStyle = ink;
+        ctx.globalAlpha = 0.11;
+        ctx.fill(pill);
+        ctx.globalAlpha = selected ? 1 : 0.77;
+        ctx.strokeStyle = selected ? colors.fg : ink;
         ctx.lineWidth = selected ? 2 : 1;
         ctx.stroke(pill);
+        ctx.globalAlpha = 1;
         ctx.fillStyle = colors.fg;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(pillText(node), 0, 0.5);
+        ctx.fillText(pillText(node, scale), 0, 0.5);
         ctx.restore();
         return;
       }
       const selected = node.id === selectedNodeId;
-      paintShape(ctx, node.label, nodeRadius(nodeDocs(node)), colors, { selected, faded: entitySelected && !selected,
+      if (!sectors && node.id !== focusId && (!connected || connected.has(node.id))) {
+        ctx.fillStyle = colors[nodeInk(node.label)];
+        ctx.globalAlpha = connected ? 0.2 : 0.11;
+        ctx.beginPath();
+        ctx.arc(0, 0, shapeExtent(node.label, radius(node)) + 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      if (node.id === focusId) paintOrigin(ctx, shapeExtent(node.label, radius(node)), colors[nodeInk(node.label)], colors);
+      paintShape(ctx, node.label, radius(node), colors, { selected, faded: !!connected && !connected.has(node.id),
         hovered: node.id === hoveredId, keyboard: node.id === keyboardNodeId, ringed: ringed(node) });
       ctx.restore();
     },
-    [paint, pillWidth, pillText, selectedNodeId, entitySelected, hoveredId, keyboardNodeId, handleBox, font],
+    [paint, sectors, pillWidth, pillText, selectedNodeId, connected, hoveredId, keyboardNodeId, handleBox, font, radius, focusId],
   );
 
   const selectedLink = (link: RenderLink) => link.id === selectedLinkId || Boolean(markedLinkIds?.has(link.id));
@@ -486,10 +609,22 @@ export function ForceGraphClient({
       trace();
       ctx.lineCap = "butt";
       ctx.setLineDash((aggregate ? [3, 3] : link.props.implied === true ? [6, 4] : []).map(value => value / scale));
-      ctx.strokeStyle = aggregate ? colors["border-strong"]
-        : entitySelected && !nodeLinked(link) ? colors.border : colors["graph-edge"];
-      ctx.lineWidth = width / scale;
+      const traced = traceId === start.id || traceId === end.id;
+      const active = traced || selectedLink(link);
+      if (connected && !active) ctx.strokeStyle = colors.border;
+      else if (aggregate) ctx.strokeStyle = colors[familyInk(String(end.props.family))];
+      else if (active) ctx.strokeStyle = colors.accent;
+      else {
+        const gradient = ctx.createLinearGradient(start.x!, start.y!, end.x!, end.y!);
+        gradient.addColorStop(0, colors[nodeInk(start.label)]);
+        gradient.addColorStop(0.5, colors["graph-edge"]);
+        gradient.addColorStop(1, colors[nodeInk(end.label)]);
+        ctx.strokeStyle = gradient;
+      }
+      ctx.globalAlpha = active ? 1 : aggregate || link.props.curvature !== undefined ? 0.65 : 0.88;
+      ctx.lineWidth = (width + (active ? 0.75 : 0)) / scale;
       ctx.stroke();
+      ctx.globalAlpha = 1;
       ctx.setLineDash([]);
       if (!aggregate && (selectedLink(link) || nodeLinked(link))) {
         // A 6 px arrowhead at 90% along the link.
@@ -510,7 +645,7 @@ export function ForceGraphClient({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [paint, selectedNodeId, selectedLinkId, markedLinkIds, nodeLinked, entitySelected],
+    [paint, selectedNodeId, selectedLinkId, markedLinkIds, nodeLinked, traceId, connected],
   );
 
   // Labels go last, in one pass, so no node paints over them and the skip rule sees every label.
@@ -528,21 +663,39 @@ export function ForceGraphClient({
           const box = handleBox(ctx, node, scale);
           obstacles.push({ x0: x + box.x0, y0: y + box.y0, x1: x + box.x1, y1: y + box.y1 });
         } else if (node.label === "Aggregate") {
-          const width = pillWidth(ctx, node);
+          const width = pillWidth(ctx, node, scale);
           obstacles.push({ x0: x - width / 2, y0: y - PILL_HEIGHT / 2, x1: x + width / 2, y1: y + PILL_HEIGHT / 2 });
         } else {
-          const extent = shapeExtent(node.label, nodeRadius(nodeDocs(node))) + 3;
+          const extent = shapeExtent(node.label, radius(node)) + 3;
           obstacles.push({ x0: x - extent, y0: y - extent, x1: x + extent, y1: y + extent });
         }
       }
-      type Label = { x: number; y: number; text: string; weight: number; color: string; chip: boolean;
+      // The visible canvas in the same space: graph units times the zoom, origin at the graph origin.
+      const { a, e, f: top } = ctx.getTransform();
+      const ratio = a / scale, left = -e / ratio, upper = -top / ratio;
+      const right = left + dimensions.width, bottom = upper + dimensions.height;
+      if (!docked) {
+        obstacles.push(phone && !(short && dimensions.width > 410)
+          ? { x0: right - 152, x1: right, y0: bottom - 64, y1: bottom }
+          : { x0: right - 60, x1: right, y0: bottom - (phone ? 152 : 120), y1: bottom });
+        if (!sectors && short) obstacles.push({ x0: left, x1: left + 100, y0: upper, y1: upper + 60 });
+        if (phone) {
+          obstacles.push({ x0: right - (sectors ? 234 : 62), x1: right, y0: upper, y1: upper + 62 });
+          if (sectors && !selectedNodeId && !selectedLinkId) obstacles.push({ x0: left, x1: left + 126, y0: bottom - 64, y1: bottom });
+        } else {
+          obstacles.push({ x0: left, x1: left + 136, y0: bottom - 56, y1: bottom });
+          if (sectors) obstacles.push({ x0: right - 233, x1: right, y0: upper, y1: upper + 48 });
+        }
+      }
+      const bounds = { x0: left, y0: upper, x1: right, y1: bottom };
+      type Label = { nodeId?: string; origin?: boolean; lines?: string[]; x: number; y: number; text: string; weight: number; color: string; chip: boolean;
         candidates: Box[]; rule: LabelRule };
       const labels: Label[] = [];
       // The selected link and the selected node's links: "TYPE · N docs" on a chip near the middle.
       for (const link of data.links) {
         if (link.props.aggregate === true || !(selectedLink(link) || nodeLinked(link))) continue;
         if (typeof link.source !== "object" || (link.source as RenderNode).x === undefined) continue;
-        const text = `${link.type} · ${docs(linkDocs(link))}`;
+        const text = `${typeWords(link.type)} · ${docs(linkDocs(link))}`;
         ctx.font = font(500);
         const width = ctx.measureText(text).width + 6;
         const spots = [0.55, 0.4, 0.7].map((t) => along(link, t));
@@ -552,42 +705,76 @@ export function ForceGraphClient({
       }
       const important = (node: RenderNode) =>
         node.id === focusId || node.id === selectedNodeId || node.id === hoveredId || node.id === keyboardNodeId;
-      const all = nodes.length <= LABEL_ALL && showLabels && !phone && !skipOverlaps;
+      const all = nodes.length <= LABEL_ALL && showLabels && !compact && !skipOverlaps;
       const ranked = nodes.filter((node) => node.label !== "Aggregate" && node.label !== HANDLE)
         .sort((a, b) => Number(important(b)) - Number(important(a)) || nodeDocs(b) - nodeDocs(a) || a.id.localeCompare(b.id));
       for (const node of ranked) {
         if (!important(node) && !showLabels) continue;
         const text = nodeLabel(node.name, node.id, node.label);
-        const weight = node.id === focusId ? 500 : 400;
-        ctx.font = font(weight);
+        const origin = node.id === focusId;
+        const weight = origin || node.id === traceId ? 600 : 400;
+        ctx.font = font(weight, origin);
         const x = node.x! * scale, y = node.y! * scale;
         const outward: [number, number] | null = focus && node !== focus ? [node.x! - focus.x!, node.y! - focus.y!] : null;
-        const extent = shapeExtent(node.label, nodeRadius(nodeDocs(node)));
-        const dim = entitySelected && node.id !== selectedNodeId;
-        labels.push({ x: node.x!, y: node.y!, text, weight, color: dim ? colors["fg-subtle"] : colors.fg, chip: false,
-          candidates: labelCandidates(x, y, extent, ctx.measureText(text).width, outward),
+        const extent = shapeExtent(node.label, radius(node));
+        const dim = connected && !connected.has(node.id);
+        const width = ctx.measureText(text).width;
+        let candidates = origin ? labelCandidates(x, y, extent + 6, width + 12, null, 22) : labelCandidates(x, y, extent, width, outward);
+        let lines: string[] | undefined;
+        // Fit the whole name plate, including its padding. On a narrow branch
+        // a second line can preserve both the name and its flanking symbols.
+        if (origin && !placeLabels([{ candidates, rule: "optional" }], obstacles, bounds)[0]) {
+          let narrowest = width;
+          for (const match of text.matchAll(/\s+/g)) {
+            const pair = [text.slice(0, match.index), text.slice(match.index + match[0].length)];
+            const span = Math.max(...pair.map(line => ctx.measureText(line).width));
+            if (span <= narrowest) { narrowest = span; lines = pair; }
+          }
+          if (lines) {
+            const wrapped = labelCandidates(x, y, extent + 6, narrowest + 6, null, 36);
+            if (placeLabels([{ candidates: wrapped, rule: "optional" }], obstacles, bounds)[0]) candidates = wrapped;
+            else lines = undefined;
+          }
+        }
+        // Hover raises priority. Keep the name under the pointer if its previous position still fits.
+        const previous = node.id === hoveredId && nameBoxes.current.get(node.id);
+        if (previous) {
+          const same = candidates.find(box => Math.abs(box.x0 - x - previous.x0) < 0.5 && Math.abs(box.y0 - y - previous.y0) < 0.5);
+          if (same) candidates.unshift(same);
+        }
+        labels.push({ nodeId: node.id, origin, lines, x: node.x!, y: node.y!, text, weight, color: dim ? colors["fg-subtle"] : colors.fg, chip: false,
+          candidates,
           rule: important(node) ? "force" : all ? "all" : "optional" });
       }
-      // The visible canvas in the same space: graph units times the zoom, origin at the graph origin.
-      const { a, e, f: top } = ctx.getTransform();
-      const ratio = a / scale, left = -e / ratio, upper = -top / ratio;
-      const boxes = placeLabels(labels, obstacles, { x0: left, y0: upper, x1: left + dimensions.width, y1: upper + dimensions.height });
+      // Give both endpoint names first choice on a short phone. A connection
+      // caption can yield when the inspector already lists the same link.
+      if (docked && selectedNodeId) labels.sort((a, b) => Number(b.rule === "force") - Number(a.rule === "force"));
+      const boxes = placeLabels(labels, obstacles, bounds);
       ctx.save();
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
       ctx.lineJoin = "round";
+      nameBoxes.current.clear();
       labels.forEach((label, index) => {
         const box = boxes[index];
         if (!box) return;
         // Text is drawn with the context at the label's node (or the link label's box) in screen pixels.
         const anchorX = label.chip ? (box.x0 + box.x1) / 2 : label.x * scale;
         const anchorY = label.chip ? (box.y0 + box.y1) / 2 : label.y * scale;
+        if (label.nodeId) nameBoxes.current.set(label.nodeId, {
+          x0: box.x0 - anchorX, x1: box.x1 - anchorX, y0: box.y0 - anchorY, y1: box.y1 - anchorY,
+        });
         ctx.save();
         ctx.scale(1 / scale, 1 / scale);
         ctx.translate(anchorX, anchorY);
         const left = box.x0 - anchorX + (label.chip ? 3 : 0), middle = (box.y0 + box.y1) / 2 - anchorY;
-        ctx.font = font(label.weight);
-        if (label.chip) {
+        ctx.font = font(label.weight, label.origin);
+        if (label.origin) {
+          ctx.fillStyle = colors.bg;
+          ctx.beginPath();
+          ctx.roundRect(left, box.y0 - anchorY, box.x1 - box.x0, box.y1 - box.y0, 5);
+          ctx.fill();
+        } else if (label.chip) {
           ctx.fillStyle = colors.bg;
           ctx.beginPath();
           ctx.roundRect(box.x0 - anchorX, box.y0 - anchorY, box.x1 - box.x0, box.y1 - box.y0, 4);
@@ -598,13 +785,20 @@ export function ForceGraphClient({
           ctx.strokeText(label.text, left, middle);
         }
         ctx.fillStyle = label.color;
-        ctx.fillText(label.text, left, middle);
+        if (label.origin) {
+          ctx.textAlign = "center";
+          const center = left + (box.x1 - box.x0) / 2;
+          if (label.lines) {
+            ctx.fillText(label.lines[0], center, middle - 7);
+            ctx.fillText(label.lines[1], center, middle + 7);
+          } else ctx.fillText(label.text, center, middle);
+        } else ctx.fillText(label.text, left, middle);
         ctx.restore();
       });
       ctx.restore();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [paint, data, focusId, selectedNodeId, selectedLinkId, markedLinkIds, entitySelected, hoveredId, keyboardNodeId, showLabels, phone, skipOverlaps, nodeLinked, pillWidth, font, dimensions, handleBox],
+    [paint, data, focusId, selectedNodeId, selectedLinkId, markedLinkIds, radius, connected, traceId, hoveredId, keyboardNodeId, showLabels, compact, skipOverlaps, nodeLinked, pillWidth, font, dimensions, handleBox, phone, sectors, short, docked],
   );
 
   /**
@@ -618,19 +812,36 @@ export function ForceGraphClient({
     const ctx = event.target instanceof HTMLCanvasElement ? event.target.getContext("2d") : null;
     if (!m || !ctx) return null;
     const rect = ctx.canvas.getBoundingClientRect(), ratio = devicePixelRatio, scale = m.a / ratio;
-    /** Inside a capsule of radius r around the segment from x0 to x1 at height cy, as roundRect paints it. */
+    // A precise symbol or name wins. For touch, extend each circle or capsule
+    // to a 44 px target, resolving overlapping extensions by the closest centerline.
+    const touch = event instanceof PointerEvent && event.pointerType === "touch";
+    let nearest: RenderNode | null = null, distance = Infinity;
+    let named: RenderNode | null = null;
+    const hits = (node: RenderNode, offset: number, r: number) => {
+      if (offset <= r) return true;
+      if (touch && offset <= 22 && offset < distance) {
+        nearest = node;
+        distance = offset;
+      }
+      return false;
+    };
     const capsule = (x: number, y: number, x0: number, x1: number, cy: number, r: number) =>
-      Math.hypot(x - Math.min(Math.max(x, x0 + r), x1 - r), y - cy) <= r;
+      Math.hypot(x - Math.min(Math.max(x, x0 + r), x1 - r), y - cy);
     return data.nodes.findLast(node => {
       if (node.x === undefined || node.y === undefined) return false;
       const x = event.clientX - rect.left - (m.a * node.x + m.e) / ratio, y = event.clientY - rect.top - (m.d * node.y + m.f) / ratio;
       if (node.label === HANDLE) {
         const box = handleBox(ctx, node, scale);
-        return capsule(x, y, box.x0, box.x1, box.y0 + HANDLE_HEIGHT / 2, HANDLE_HEIGHT / 2);
+        return hits(node, capsule(x, y, box.x0, box.x1, box.y0 + HANDLE_HEIGHT / 2, HANDLE_HEIGHT / 2), HANDLE_HEIGHT / 2);
       }
-      if (node.label === "Aggregate") return capsule(x, y, -pillWidth(ctx, node) / 2, pillWidth(ctx, node) / 2, 0, PILL_HEIGHT / 2);
-      return Math.hypot(x, y) <= shapeExtent(node.label, nodeRadius(nodeDocs(node))) + 2;
-    }) ?? null;
+      if (node.label === "Aggregate") {
+        const half = pillWidth(ctx, node, scale) / 2;
+        return hits(node, capsule(x, y, -half, half, 0, PILL_HEIGHT / 2), PILL_HEIGHT / 2);
+      }
+      const box = nameBoxes.current.get(node.id);
+      if (!named && box && x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1) named = node;
+      return hits(node, Math.hypot(x, y), shapeExtent(node.label, radius(node)) + 2);
+    }) ?? named ?? nearest;
   };
   /** A node under the click wins; force-graph's own pick (a link or the background) runs only when there is none. */
   const click = (event: MouseEvent, otherwise: () => void) => {
@@ -651,7 +862,10 @@ export function ForceGraphClient({
   }, [handles]);
 
   const preserveUserView = (event: { target: EventTarget }) => {
-    if (event.target instanceof HTMLCanvasElement) initialFitPending.current = false;
+    if (event.target instanceof HTMLCanvasElement) {
+      initialFitPending.current = false;
+      userMoved.current = true;
+    }
   };
 
   const { Component, error } = renderer;
@@ -686,7 +900,8 @@ export function ForceGraphClient({
           graphData={data}
           width={dimensions.width}
           height={dimensions.height}
-          backgroundColor={paint.colors.bg}
+          backgroundColor={mapBackground}
+          onRenderFramePre={paintField}
           nodeCanvasObjectMode={() => "replace"}
           nodeCanvasObject={paintNode}
           nodeLabel={(node) =>
@@ -695,7 +910,7 @@ export function ForceGraphClient({
               : `${escapeGraphLabel(fullName(node))} · ${escapeGraphLabel(nodeLabelText(node.label))}`
           }
           linkLabel={(link) =>
-            `${escapeGraphLabel(link.type)}${link.props.implied ? " · inferred" : ""}`
+            `${escapeGraphLabel(typeWords(link.type))}${link.props.implied ? " · inferred" : ""}`
           }
           linkCurvature="curvature"
           linkWidth={(link) => (link.props.aggregate ? 1 : linkWidth(linkDocs(link)))}
@@ -710,9 +925,13 @@ export function ForceGraphClient({
               const box = handleBox(ctx, node, scale);
               ctx.roundRect(node.x + box.x0 / scale, node.y + box.y0 / scale, (box.x1 - box.x0) / scale, HANDLE_HEIGHT / scale, HANDLE_HEIGHT / 2 / scale);
             } else if (node.label === "Aggregate") {
-              const width = pillWidth(ctx, node) / scale;
+              const width = pillWidth(ctx, node, scale) / scale;
               ctx.roundRect(node.x - width / 2, node.y - PILL_HEIGHT / 2 / scale, width, PILL_HEIGHT / scale, PILL_HEIGHT / 2 / scale);
-            } else ctx.arc(node.x, node.y, (shapeExtent(node.label, nodeRadius(nodeDocs(node))) + 2) / scale, 0, Math.PI * 2);
+            } else {
+              ctx.arc(node.x, node.y, (shapeExtent(node.label, radius(node)) + 2) / scale, 0, Math.PI * 2);
+              const box = nameBoxes.current.get(node.id);
+              if (box) ctx.rect(node.x + box.x0 / scale, node.y + box.y0 / scale, (box.x1 - box.x0) / scale, (box.y1 - box.y0) / scale);
+            }
             ctx.fill();
           }}
           onNodeHover={hover}

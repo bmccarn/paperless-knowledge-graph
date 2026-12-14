@@ -1,12 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Check, ChevronDown } from "lucide-react";
+import { Check, ChevronDown, Focus, GitFork, Map, Route, ChartGantt, Table2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { GRAPH_VIEWS, graphNavigation, keyedView, parseGraphState, phoneViewChange, rovingIndex, type GraphView, type GraphViewInfo } from "@/lib/graph-url-state";
+
+const icons = { focus: Focus, explore: GitFork, overview: Map, path: Route, timeline: ChartGantt, table: Table2 };
+function ViewIcon({ view }: { view: GraphView }) {
+  const Icon = icons[view];
+  return <Icon className="size-4 shrink-0" strokeWidth={1.7} aria-hidden />;
+}
 
 const NO_FOCUS = "Pick an entity on the map or search first.";
 const keyOf = (id: GraphView) => GRAPH_VIEWS.findIndex(view => view.id === id) + 1;
@@ -53,7 +59,7 @@ export function ViewSwitcher(props: SwitcherProps) {
   return (
     // className also hides the live region, so a hidden switcher never announces.
     <div className={cn("contents", className)}>
-      <div role="toolbar" aria-label="View" className="inline-flex items-center gap-0.5 rounded-(--r-ctl) border border-border-strong p-0.5"
+      <div role="toolbar" aria-label="View" className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-sunken p-1"
         onKeyDown={event => {
           const index = rovingIndex(views.findIndex(view => view.id === tabStop), event.key, views.length);
           if (index === null) return;
@@ -66,10 +72,10 @@ export function ViewSwitcher(props: SwitcherProps) {
             {view.id === "overview" && index > 0 && <span aria-hidden="true" className="mx-1 h-5 w-px bg-border-strong" />}
             <button ref={element => { buttons.current[index] = element; }} type="button"
               data-graph-view={view.id} aria-pressed={view.id === current} aria-disabled={unavailable(view) || undefined}
-              tabIndex={view.id === tabStop ? 0 : -1} title={`${view.label}, key ${keyOf(view.id)}`}
+              tabIndex={view.id === tabStop ? 0 : -1} title={`${view.question} (Key ${keyOf(view.id)})`} aria-keyshortcuts={String(keyOf(view.id))}
               onFocus={() => setActive(view.id)} onClick={() => choose(view)}
-              className="h-[30px] rounded-[4px] px-3 text-[13px] font-medium text-fg-muted outline-none transition-colors hover:bg-raised hover:text-fg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background aria-pressed:bg-accent-solid aria-pressed:text-on-accent aria-disabled:cursor-not-allowed aria-disabled:text-fg-subtle aria-disabled:hover:bg-transparent aria-disabled:hover:text-fg-subtle">
-              {view.label}
+              className="flex h-8 items-center gap-2 rounded-md px-2.5 label-13 font-medium text-fg-muted outline-none transition-colors hover:bg-raised hover:text-fg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background aria-pressed:bg-accent-solid aria-pressed:text-on-accent aria-disabled:cursor-not-allowed aria-disabled:text-fg-subtle aria-disabled:hover:bg-transparent aria-disabled:hover:text-fg-subtle">
+              <ViewIcon view={view.id} />{view.label}
             </button>
           </span>
         ))}
@@ -108,7 +114,8 @@ export function ViewSheet(props: SwitcherProps) {
               <li key={view.id} className="border-b border-border">
                 <button type="button" data-graph-view={view.id} aria-pressed={view.id === current} aria-disabled={unavailable(view) || undefined}
                   onClick={() => { choose(view); if (!unavailable(view)) setOpen(false); }}
-                  className="grid min-h-14 w-full grid-cols-[minmax(0,1fr)_20px] items-center gap-3 px-1 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:text-fg-subtle">
+                  className="grid min-h-14 w-full grid-cols-[20px_minmax(0,1fr)_20px] items-center gap-3 px-1 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:text-fg-subtle">
+                  <ViewIcon view={view.id} />
                   <span>
                     <span className={cn("block text-[15px] leading-5", view.id === current ? "font-semibold" : "font-medium")}>{view.label}</span>
                     <span className="block label-12 text-fg-muted">{view.question}</span>
@@ -132,7 +139,8 @@ const isTextField = (target: EventTarget | null) =>
 export function useViewKeys() {
   const router = useRouter();
   const params = useSearchParams();
-  useEffect(() => {
+  // A shortcut can arrive as soon as the new view appears. Bind its parameters before paint.
+  useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const current = new URLSearchParams(params);
       const view = keyedView(event, isTextField(event.target), parseGraphState(current));

@@ -39,6 +39,19 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.store.close()
 
+    async def test_exact_search_treats_percent_underscore_and_backslash_as_literal_text(self):
+        rows = [(1, 'rate 5% due'), (2, 'rate 50 due'), (3, 'tag A_B'), (4, 'tag AXB'),
+                (5, r'folder A\B'), (6, 'folder AB')]
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", rows)
+            await conn.executemany("INSERT INTO entity_embeddings (entity_uuid, entity_name, content) VALUES ($1, $2, $2)",
+                                   [(str(i), content) for i, content in rows])
+        for term, expected in [('5%', 1), ('a_b', 3), (r'a\b', 5)]:
+            for search, key in [(self.store.keyword_search, 'document_id'), (self.store.entity_keyword_search, 'entity_uuid')]:
+                with self.subTest(term=term, key=key):
+                    matches = await search(term, strict=True)
+                    self.assertEqual([int(row[key]) for row in matches if row['rank_score'] == 1.0], [expected])
+
     async def test_historical_index_query_uses_raw_completed_unflagged_sources(self):
         from app.history_coverage import subject_terms, choose_documents
         async with self.store.pool.acquire() as conn:

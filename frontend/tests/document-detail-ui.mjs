@@ -121,3 +121,47 @@ test("an extracted entity without a name is listed by its type and a short ident
   await extracted.getByRole("link", { name: "Organization 5d0e8a", exact: true }).waitFor();
   assert.equal(await page.getByText("5d0e8a44-0000-4000-8000-000000000003").count(), 0);
 });
+
+test("document details show whole dates and distinguish incoming links and per-document support", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(4000);
+  await page.route("**/api/document/101/detail", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.paperless.created = "September 21, 2026";
+    body.graph.relationships = [
+      { direction: "in", rel_type: "ISSUED", props: { name: "Example Utility" },
+        rel_props: { inferred: true, support_records: [{ source_doc: 101, inferred: false }] } },
+      { direction: "out", rel_type: "MENTIONS", props: { name: "Alex Example" },
+        rel_props: { source_doc_ids: [101, 102], support_records: [{ source_doc: 102, inferred: true }] } },
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto(`${base}/documents/101`);
+  await page.getByText("Date: 21 Sep 2026", { exact: true }).waitFor();
+  const extracted = page.getByRole("region", { name: "Extracted from this document" });
+  const incoming = extracted.getByRole("listitem").filter({ hasText: "Example Utility" }).filter({ hasText: /issued/i });
+  assert.match(await incoming.innerText(), /Example Utility issued this document/);
+  await incoming.getByText("Supported", { exact: true }).waitFor();
+  await extracted.getByText("Stated in 1, inferred in 1", { exact: true }).waitFor();
+});
+
+test("a successful reindex with a failed refresh warns about the stale document", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(4000);
+  await page.goto(`${base}/documents/101`);
+  const reindex = page.getByRole("button", { name: "Reindex", exact: true });
+  await reindex.waitFor();
+  await page.route("**/api/reindex/101", route => route.fulfill({ json: { status: "completed" } }));
+  await page.route("**/api/document/101/detail", route => route.fulfill({ status: 503, json: { detail: "Unavailable" } }));
+  await reindex.click();
+  const warning = page.getByRole("alert").filter({ hasText: "503" });
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /out of date/i);
+  assert.equal(await page.getByText(/Inspect the extracted facts/).count(), 0);
+  await page.unroute("**/api/document/101/detail");
+  await warning.getByRole("button", { name: "Reload document" }).click();
+  await warning.waitFor({ state: "hidden" });
+});

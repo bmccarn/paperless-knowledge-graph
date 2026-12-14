@@ -77,7 +77,8 @@ function useOverviewMap(filters: GraphFilters) {
   useEffect(() => {
     if (!response || !key) return;
     if (!arranged.has(response)) arranged.set(response, new Map());
-    const cached = arranged.get(response)!.get(shape);
+    const cache = arranged.get(response)!;
+    const cached = cache.get(shape);
     if (cached) {
       queueMicrotask(() => setArrange({ key, map: cached }));
       return;
@@ -88,7 +89,9 @@ function useOverviewMap(filters: GraphFilters) {
       if (data.map) {
         // The real-archive trial reads this measure: worker round trip, with the worker's own group and layout times.
         performance.measure("overview-arrange", { start, end: performance.now(), detail: { entities: data.map.nodes.length, ...data.map.timings } });
-        arranged.get(response)?.set(shape, data.map);
+        // Keep recent layouts for backtracking without retaining a whole archive per filter change.
+        if (cache.size >= 4) cache.delete(cache.keys().next().value!);
+        cache.set(shape, data.map);
       }
       setArrange({ key, ...data });
       worker.terminate();
@@ -256,11 +259,18 @@ function OverviewLegend({ map, detail, density }: { map: OverviewMap; detail: bo
         {detail && line(undefined, "Supported")}
         {detail && inferred && line("6 4", "Inferred")}
         {map.layer && line(undefined, "Document mentions", "var(--cat-docs)")}
-        {!detail && between && (density === "full" ? line(undefined, "Links between groups", "var(--border)") : line("2 3", "Strongest links between groups", "var(--border)"))}
+        {!detail && between && (density === "full" ? line(undefined, "Links between groups", "var(--border-strong)") : line("2 3", "Strongest links between groups", "var(--border-strong)"))}
       </ul>
       <p className="label-12 text-fg-muted">
         {detail ? "Size: evidence documents. Zoom out for the map of groups." : "Dots show kind by color. Zoom in for shapes, sizes and names."}
       </p>
+      {!detail && <p className="flex items-center gap-2 label-12 text-fg-muted">
+        <svg aria-hidden className="size-5 shrink-0 -rotate-90" viewBox="0 0 20 20" fill="none" strokeWidth="2.5">
+          <circle cx="10" cy="10" r="8" stroke="var(--cat-org)" strokeDasharray="28 51" />
+          <circle cx="10" cy="10" r="8" stroke="var(--cat-people)" strokeDasharray="18 51" strokeDashoffset="-30" />
+        </svg>
+        Each colored arc shows that kind’s share of a group.
+      </p>}
     </GraphLegend>
   );
 }
@@ -601,6 +611,19 @@ export function OverviewPage() {
     camera.current?.revealNode(at);
   };
 
+  // A focus alone changes the view switcher but would leave the map unchanged.
+  // Search selects the result on the map, or opens Focus for an off-map match.
+  const findEntity = (id: string) => {
+    const at = drawnAt(id);
+    const current = new URLSearchParams(params);
+    current.delete("q");
+    const { href, method } = graphNavigation(current, { focus: id, view: at < 0 ? "focus" : "overview", selection: at < 0 ? null : id });
+    setNotice(null);
+    setOmittedOpen(false);
+    router[method](href, { scroll: false });
+    if (at >= 0) camera.current?.showNode(at);
+  };
+
   const selectMention = (at: number) => {
     const pairs = map!.layer!.mentions;
     navigate({ selection: mentionSelection(Number(map!.nodes[pairs[at * 2]].id.slice(4)), map!.nodes[pairs[at * 2 + 1]].id) });
@@ -723,7 +746,7 @@ export function OverviewPage() {
       onClick={() => { changeDensity("full"); if (matches.error) matches.retry(true); else matches.all(); }}>
       {matches.error ? "Retry loading matches" : "Show every match"}
     </Button>);
-  const side = shownInspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-background max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{shownInspector}</aside>;
+  const side = shownInspector && <aside ref={aside} tabIndex={-1} aria-label="Evidence inspector" className="h-[min(300px,40dvh)] shrink-0 overflow-y-auto outline-none border-t border-border bg-surface max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">{shownInspector}</aside>;
   let body;
   if (error) body = (
     <Message>
@@ -744,7 +767,7 @@ export function OverviewPage() {
       </p>
     </Message>);
   else if (!layered && !text!.drawn && filtering && total) body = (
-    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+    <div className="graph-inspection flex min-h-0 flex-1 flex-col lg:flex-row">
       <Message>
         <p className="copy-14 text-fg-muted">Your filters hide every link on the map.</p>
         <div className="flex flex-wrap justify-center gap-2">
@@ -758,7 +781,7 @@ export function OverviewPage() {
       {side}
     </div>);
   else if (!layered && !text!.drawn) body = (
-    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+    <div className="graph-inspection flex min-h-0 flex-1 flex-col lg:flex-row">
       <Message>
         <p className="max-w-sm text-balance font-(family-name:--font-geist-serif-regular) text-xl text-fg">
           {response.nodes.length && ownerOff ? "Every link between entities runs through the owner." : "No links between entities yet."}
@@ -781,7 +804,7 @@ export function OverviewPage() {
         : `No group has 4 or more entities yet. The archive has ${plural(map.small.length, "small group")} of 2 or 3 entities.`} />);
   else {
     body = (
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div className="graph-inspection flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <section aria-label="Graph workspace" className="relative min-h-0 min-w-0 flex-1">
             {list
@@ -827,8 +850,8 @@ export function OverviewPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      <GraphHeader controls={<><HeaderViewSwitcher {...switcher} />{filterSheet}</>}>
-        {text && <p role="status" className="mt-1 max-w-3xl text-sm text-muted-foreground max-md:sr-only">{text.text}</p>}
+      <GraphHeader onFind={findEntity} controls={<><HeaderViewSwitcher {...switcher} />{filterSheet}</>}>
+        {text && <p role="status" className="mt-1 text-pretty label-13 tabular-nums text-fg-muted max-md:sr-only">{text.text}</p>}
       </GraphHeader>
       <GraphFilterChips filters={filters} onChange={changeFilters} />
       {body}

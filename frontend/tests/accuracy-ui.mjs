@@ -62,7 +62,7 @@ try {
   record('graph_search_results', 'Searching 120 matching entities lists the first 8, grouped as Organizations.');
 
   await page.goto(`${base}/graph?focus=person-1`);
-  await visible('Alex Example: 1 links in 1 families.');
+  await visible('Alex Example: 1 link in 1 family.');
   // The inspector opens on the focus and names the link's support; it shows no raw description.
   const inspector = page.getByRole('region', { name: 'Inspector: Alex Example', exact: true });
   await inspector.getByText('Customer of', { exact: true }).first().waitFor();

@@ -55,6 +55,7 @@
   --color-fg: var(--fg);
   --color-fg-muted: var(--fg-muted);
   --color-fg-subtle: var(--fg-subtle);
+  --color-ink: var(--accent);
   --color-accent-solid: var(--accent-solid);
   --color-on-accent: var(--on-accent);
   --color-accent-bg: var(--accent-bg);
@@ -98,58 +99,58 @@
   --color-doc-medical-lab: var(--doc-medical-lab);
 }
 
-/* Direction C tokens. globals.css is the token source; docs/design/tokens.css is the frozen mockup input. */
+/* Collection atlas. globals.css is the token source; docs/design/tokens.css is the frozen mockup input. */
 :root {
-  --bg: oklch(0.99 0.002 90);
-  --surface: oklch(1 0 0);
-  --raised: oklch(0.98 0.003 230);
-  --overlay: oklch(1 0 0);
-  --sunken: oklch(0.965 0.004 230);
-  --border: oklch(0.90 0.006 230);
-  --border-strong: oklch(0.60 0.010 230);
-  --fg: oklch(0.19 0.010 230);
-  --fg-muted: oklch(0.42 0.012 230);
-  --fg-subtle: oklch(0.50 0.012 230);
-  --accent: oklch(0.19 0.010 230);
-  --accent-solid: oklch(0.22 0.012 230);
-  --on-accent: oklch(0.99 0.002 90);
-  --accent-bg: oklch(0.95 0.006 230);
-  --ring: oklch(0.45 0.12 250);
+  --bg: #f6f7f2;
+  --surface: #fffefa;
+  --raised: #eef3ef;
+  --overlay: #fffefa;
+  --sunken: #e7efed;
+  --border: #d6dfdb;
+  --border-strong: #788b8c;
+  --fg: #132833;
+  --fg-muted: #40575e;
+  --fg-subtle: #51666b;
+  --accent: #006858;
+  --accent-solid: #006858;
+  --on-accent: #ffffff;
+  --accent-bg: #d9eee6;
+  --ring: #006858;
   --mark: oklch(0.94 0.10 105);
   --on-mark: oklch(0.20 0.02 105);
-  --mark-line: oklch(0.60 0.14 100);
-  --verified: oklch(0.50 0.10 170);
+  --mark-line: #97700c;
+  --verified: #126149;
   --verified-bg: oklch(0.96 0.03 165);
-  --verified-line: oklch(0.55 0.11 170);
+  --verified-line: #178164;
   --qualified: oklch(0.42 0.08 265);
   --qualified-bg: oklch(0.96 0.02 255);
-  --qualified-line: oklch(0.62 0.15 255);
+  --qualified-line: #426dbe;
   --partial: oklch(0.40 0.075 55);
   --partial-bg: oklch(0.96 0.04 80);
-  --partial-line: oklch(0.63 0.15 68);
+  --partial-line: #a15621;
   --withheld: oklch(0.33 0.03 270);
   --withheld-bg: oklch(0.95 0.008 270);
   --withheld-line: oklch(0.40 0.03 270);
-  --error: oklch(0.54 0.19 30);
+  --error: #a02b32;
   --error-bg: oklch(0.96 0.02 25);
   --error-line: oklch(0.52 0.20 28);
 
-  --graph-edge: oklch(0.58 0.035 250);
-  --graph-faded: oklch(0.82 0.006 230);
+  --graph-edge: #5e7984;
+  --graph-faded: #a3b6b9;
   --shadow-overlay: 0 8px 24px -4px oklch(0.2 0.01 230 / 0.16), 0 2px 6px oklch(0.2 0.01 230 / 0.08);
 
-  --cat-people: oklch(0.55 0.172 294);
-  --cat-org: oklch(0.31 0.162 272);
-  --cat-place: oklch(0.61 0.085 177);
-  --cat-money: oklch(0.38 0.067 92);
-  --cat-agree: oklch(0.52 0.090 67);
-  --cat-thing: oklch(0.43 0.075 214);
-  --cat-health: oklch(0.30 0.122 346);
-  --cat-time: oklch(0.63 0.120 97);
-  --cat-docs: oklch(0.36 0.010 255);
+  --cat-people: #7252c3;
+  --cat-org: #135f98;
+  --cat-place: #167865;
+  --cat-money: #946109;
+  --cat-agree: #a14725;
+  --cat-thing: #276389;
+  --cat-health: #b23161;
+  --cat-time: #897209;
+  --cat-docs: #465974;
   /* Icon ink on a filled graph node: each icon reaches 3:1 on its fill (from the graph mockup). */
-  --on-cat-people: var(--bg); --on-cat-org: var(--bg); --on-cat-place: var(--fg); --on-cat-money: var(--bg);
-  --on-cat-agree: var(--bg); --on-cat-thing: var(--bg); --on-cat-health: var(--bg); --on-cat-time: var(--fg); --on-cat-docs: var(--bg);
+  --on-cat-people: var(--bg); --on-cat-org: var(--bg); --on-cat-place: var(--bg); --on-cat-money: var(--bg);
+  --on-cat-agree: var(--bg); --on-cat-thing: var(--bg); --on-cat-health: var(--bg); --on-cat-time: var(--bg); --on-cat-docs: var(--bg);
 
   --doc-financial-invoice: oklch(0.30 0.050 82);
   --doc-government-tax: oklch(0.31 0.174 275);
@@ -184,21 +185,21 @@
 }
 
 .dark {
-  --bg: oklch(0.16 0.006 230);
-  --surface: oklch(0.185 0.007 230);
-  --raised: oklch(0.215 0.008 230);
-  --overlay: oklch(0.245 0.009 230);
-  --sunken: oklch(0.14 0.006 230);
-  --border: oklch(0.29 0.008 230);
-  --border-strong: oklch(0.57 0.010 230);
-  --fg: oklch(0.94 0.006 90);
-  --fg-muted: oklch(0.77 0.008 230);
-  --fg-subtle: oklch(0.67 0.010 230);
-  --accent: oklch(0.94 0.006 90);
-  --accent-solid: oklch(0.92 0.006 90);
-  --on-accent: oklch(0.18 0.008 230);
-  --accent-bg: oklch(0.26 0.008 230);
-  --ring: oklch(0.88 0.14 105);
+  --bg: #0c141e;
+  --surface: #121e2a;
+  --raised: #1a2b38;
+  --overlay: #192938;
+  --sunken: #09111a;
+  --border: #283b49;
+  --border-strong: #617889;
+  --fg: #eff5f5;
+  --fg-muted: #b6c8d4;
+  --fg-subtle: #94aaba;
+  --accent: #84e0c7;
+  --accent-solid: #85e1c8;
+  --on-accent: #092b29;
+  --accent-bg: #183c3d;
+  --ring: #89ead4;
   --mark: oklch(0.36 0.07 105);
   --on-mark: oklch(0.96 0.03 105);
   --mark-line: oklch(0.86 0.15 105);
@@ -207,31 +208,31 @@
   --verified-line: oklch(0.80 0.14 160);
   --qualified: oklch(0.90 0.06 225);
   --qualified-bg: oklch(0.27 0.04 245);
-  --qualified-line: oklch(0.60 0.12 262);
+  --qualified-line: #819cf2;
   --partial: oklch(0.82 0.15 80);
   --partial-bg: oklch(0.28 0.05 75);
   --partial-line: oklch(0.80 0.15 80);
   --withheld: oklch(0.74 0.025 270);
   --withheld-bg: oklch(0.26 0.015 270);
   --withheld-line: oklch(0.60 0.03 270);
-  --error: oklch(0.72 0.16 20);
+  --error: #ff8890;
   --error-bg: oklch(0.28 0.07 25);
   --error-line: oklch(0.60 0.19 25);
 
-  --graph-edge: oklch(0.60 0.038 250);
-  --graph-faded: oklch(0.36 0.008 230);
+  --graph-edge: #7392a8;
+  --graph-faded: #40586b;
   --shadow-overlay: 0 16px 40px -8px oklch(0 0 0 / 0.5);
 
-  --cat-people: oklch(0.56 0.181 285);
-  --cat-org: oklch(0.80 0.120 229);
-  --cat-place: oklch(0.92 0.057 177);
-  --cat-money: oklch(0.89 0.164 96);
-  --cat-agree: oklch(0.55 0.116 75);
-  --cat-thing: oklch(0.66 0.115 240);
-  --cat-health: oklch(0.66 0.180 5);
-  --cat-time: oklch(0.73 0.151 98);
-  --cat-docs: oklch(0.82 0.010 255);
-  --on-cat-people: oklch(0.97 0.004 90); --on-cat-org: var(--bg); --on-cat-place: var(--bg); --on-cat-money: var(--bg);
+  --cat-people: #bb9aff;
+  --cat-org: #66c6f5;
+  --cat-place: #66e2bf;
+  --cat-money: #ffd06b;
+  --cat-agree: #ff9e68;
+  --cat-thing: #889fff;
+  --cat-health: #ff82aa;
+  --cat-time: #e1dd77;
+  --cat-docs: #adc5dd;
+  --on-cat-people: var(--bg); --on-cat-org: var(--bg); --on-cat-place: var(--bg); --on-cat-money: var(--bg);
   --on-cat-agree: var(--bg); --on-cat-thing: var(--bg); --on-cat-health: var(--bg); --on-cat-time: var(--bg); --on-cat-docs: var(--bg);
 
   --doc-financial-invoice: oklch(0.84 0.168 94);
@@ -247,6 +248,7 @@
 
 :root {
   --radius: 0.625rem;
+  --map-dot: color-mix(in srgb, var(--graph-edge) 19%, transparent);
   --background: var(--bg);
   --foreground: var(--fg);
   --card: var(--surface);
@@ -286,8 +288,10 @@
 @utility heading-16 { font-size: 16px; line-height: 24px; font-weight: 600; text-wrap: balance; }
 @utility page-title {
   font-family: var(--font-geist-serif-regular);
-  font-size: 22px;
-  line-height: 28px;
+  font-size: 24px;
+  line-height: 30px;
+  letter-spacing: -0.025em;
+  @media (width >= 48rem) { font-size: 28px; line-height: 34px; }
   font-weight: 400;
   text-wrap: balance;
 }
@@ -320,6 +324,29 @@
   }
   body {
     @apply bg-background text-foreground font-sans;
+    caret-color: var(--accent);
+    text-underline-offset: 0.18em;
+  }
+  ::selection {
+    color: var(--on-accent);
+    background: var(--accent-solid);
+  }
+  * {
+    scrollbar-color: var(--border-strong) transparent;
+    scrollbar-width: thin;
+  }
+  button:enabled, [role="button"]:not([aria-disabled="true"]), summary {
+    cursor: pointer;
+  }
+  :is(input, textarea)::placeholder {
+    color: var(--fg-subtle);
+  }
+  :where(thead th, time) {
+    font-variant-numeric: tabular-nums;
+  }
+  :where(thead th) {
+    background-color: var(--raised);
+    color: var(--fg-muted);
   }
   table {
     font-variant-numeric: tabular-nums;
@@ -372,5 +399,139 @@ tr:focus-visible {
 @media (min-width: 768px) {
   .app-scroll {
     scroll-padding-bottom: var(--composer-height, 0px);
+  }
+}
+
+/* A phone in landscape has room along the right edge for zoom. */
+.map-workspace {
+  container-type: size;
+}
+
+@media (max-width: 767px) {
+  /* A separate row keeps the controls off the drawing, including after a tap opens the inspector. */
+  @container (height < 480px) {
+    .map-tools:not(:empty) {
+      display: flex;
+      flex: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 4px clamp(5px, 2cqw, 12px);
+      border-top: 1px solid var(--border);
+      background-color: var(--surface);
+    }
+    .map-tools > * {
+      position: static;
+    }
+    .map-tools .map-zoom {
+      flex: none;
+    }
+    .map-key {
+      min-width: 0;
+      padding-inline: 4px;
+      white-space: nowrap;
+    }
+    .map-key > span {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .map-options {
+      flex: none;
+      gap: 4px;
+    }
+    .map-cross {
+      width: 72px;
+      white-space: nowrap;
+      padding: 0;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+    }
+    .map-cross > span:nth-child(2) {
+      display: none;
+    }
+    .map-cross > span:last-child {
+      display: inline;
+    }
+  }
+}
+
+@container (width > 410px) and (height < 360px) {
+  .map-workspace > .map-zoom {
+    flex-direction: column;
+  }
+  .map-workspace > .map-zoom > button:not(:first-child) {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+/* A short landscape screen has room beside the graph for details, even on a phone. */
+@media (min-width: 560px) and (max-height: 560px) and (max-width: 1023px) {
+  .graph-inspection {
+    flex-direction: row;
+  }
+  .graph-inspection > aside {
+    width: clamp(218px, 34vw, 320px);
+    height: auto;
+    border-radius: 0;
+    border-top: none;
+    border-left: 1px solid var(--border);
+    box-shadow: none;
+  }
+}
+
+@media (min-width: 560px) and (max-width: 767px) and (max-height: 500px) {
+  /* Reuse the navigation rail so fixed phone bars do not cover the canvas. */
+  [data-app-rail] {
+    display: flex;
+    width: 80px;
+    padding-inline: 4px;
+  }
+  [data-phone-header],
+  [data-app-rail] ~ [data-phone-tabs] {
+    display: none;
+  }
+  #main-content {
+    padding-block: 0;
+  }
+  .graph-toolbar {
+    display: flex;
+    align-items: stretch;
+    border-bottom: 1px solid var(--border);
+    background-color: var(--surface);
+  }
+  .graph-toolbar > header {
+    min-width: 0;
+    flex: 1;
+    padding-inline: 10px;
+    border: 0;
+  }
+  .graph-toolbar > header h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .graph-toolbar > div {
+    gap: 6px;
+    padding-inline: 0 10px;
+    border: 0;
+  }
+}
+
+@media (min-width: 560px) and (max-width: 660px) and (max-height: 500px) {
+  .graph-toolbar > header > div {
+    gap: 6px;
+  }
+  .graph-toolbar > div > a {
+    width: 91px;
+    line-height: 16px;
+  }
+  .graph-toolbar [data-graph-view="sheet"] > span {
+    position: absolute;
+    clip-path: inset(50%);
   }
 }

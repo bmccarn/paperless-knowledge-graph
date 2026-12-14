@@ -9,9 +9,10 @@ EVIDENCE_TYPES = sorted(t for t, family in EXPLICIT_FAMILIES.items() if family =
 HUB_LINKS = 100
 
 
-def link_support(props: dict) -> dict:
-    records = support_records(props).values()
-    inferred = sum(1 for r in records if r["inferred"])
+def link_support(props: dict, *, records: dict[int, dict] | None = None) -> dict:
+    if records is None:
+        records = support_records(props)
+    inferred = sum(1 for r in records.values() if r["inferred"])
     stated = len(records) - inferred
     if not records:
         state = "inferred" if props.get("inferred") or props.get("implied") else "supported"

@@ -11,7 +11,7 @@ export function entityRow(raw: unknown): EntityRow | null {
     matched_alias?: string | null; is_owner?: boolean; owner_match?: boolean };
   const label = row.labels?.[0] ?? "";
   const id = row.properties?.uuid;
-  if (typeof id !== "string" || !id || nodeKind(label).kind === "docs") return null;
+  if (typeof id !== "string" || !id || row.labels?.some(item => nodeKind(item).kind === "docs")) return null;
   return { id, label, name: String(row.properties?.name ?? row.properties?.display_name ?? ""), documents: Number(row.evidence_doc_count) || 0,
     alias: row.matched_alias || null, owner: row.is_owner === true, ownerMatch: row.owner_match === true };
 }
@@ -33,10 +33,13 @@ export function groupResults(rows: EntityRow[]): { title: string; rows: EntityRo
 }
 
 /** The entity to open for `/graph?q=`: the only row whose name equals the text, ignoring case. */
-export function exactMatch(rows: EntityRow[], text: string): EntityRow | null {
-  const wanted = text.trim().toLocaleLowerCase();
-  const matches = rows.filter(row => row.name.trim().toLocaleLowerCase() === wanted);
-  return matches.length === 1 ? matches[0] : null;
+export function exactMatch(rows: EntityRow[], text: string, hasMore = false): EntityRow | null {
+  const wanted = text.trim().toLowerCase();
+  const matches = rows.filter(row => row.name.trim().toLowerCase() === wanted);
+  if (matches.length !== 1) return null;
+  // Relevance puts exact names first. Only a following partial match establishes the end of that group.
+  if (hasMore && (rows.length < 2 || matches[0] !== rows[0])) return null;
+  return matches[0];
 }
 
 /** The top 10 by evidence documents, without the owner and the other Persons that match the owner setting. */

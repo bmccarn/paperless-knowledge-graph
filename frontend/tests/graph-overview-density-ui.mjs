@@ -142,17 +142,28 @@ try {
     await p.waitForFunction(() => window.__overviewFrame.texts.some(text => text.size === 15));
     await settle();
   };
-  /** Every row of the omitted list: shows each client page, then loads each server page. */
+  /** Load each server page, then visit every client page. Bound the number of mounted rows. */
   async function omittedKeys() {
     const panel = p.getByRole('region', { name: 'Inspector: omitted relationships' });
     for (;;) {
-      const more = panel.getByRole('button', { name: /^(Show more|Load more)/ });
+      const more = panel.getByRole('button', { name: /^Load more/ });
       if (!(await more.count())) break;
       await more.click();
-      await p.waitForTimeout(50);
-      await panel.getByRole('status').waitFor({ state: 'detached' }).catch(() => {});
+      await panel.getByRole('status').waitFor({ state: 'detached' });
     }
-    return panel.getByRole('list', { name: 'Omitted relationships' }).getByRole('button').evaluateAll(rows => rows.map(row => row.dataset.key));
+    const keys = [];
+    const visible = panel.getByRole('list', { name: 'Omitted relationships' }).getByRole('button');
+    const next = panel.getByRole('button', { name: 'Next omitted page' });
+    for (;;) {
+      const pageRows = await visible.evaluateAll(rows => rows.map(row => row.dataset.key));
+      assert.ok(pageRows.length && pageRows.length <= 100, 'each page mounts at most 100 links');
+      keys.push(...pageRows);
+      if (!(await next.count()) || await next.isDisabled()) break;
+      await next.click();
+    }
+    await panel.getByRole('button', { name: 'First omitted page' }).click();
+    assert.equal(await visible.first().getAttribute('data-key'), keys[0]);
+    return keys;
   }
 
   // 1. Low density: counts distinguish loaded, drawn and omitted; the omitted list is every match without a line.

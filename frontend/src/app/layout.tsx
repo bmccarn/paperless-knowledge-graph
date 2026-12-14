@@ -22,7 +22,10 @@ const sourceSerif = Source_Serif_4({
 export const metadata: Metadata = {
   description: "Paperless Knowledge Graph Explorer",
   icons: {
-    icon: "/favicon.ico",
+    icon: [
+      { url: "/favicon.ico", sizes: "16x16 32x32" },
+      { url: "/archive.svg", type: "image/svg+xml", sizes: "any" },
+    ],
     apple: "/apple-touch-icon.png",
   },
   manifest: "/site.webmanifest",

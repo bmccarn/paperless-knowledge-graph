@@ -1204,10 +1204,85 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result['status'], result['total'], result['errors']), ('cancelled', 0, 0))
         self.assertFalse(result['checkpoint_advanced'])
 
+    async def test_batch_progress_keeps_titles_and_errors_with_the_finishing_document(self):
+        from app import main
+        task = {'status': 'running'}
+        release = asyncio.Event()
+
+        async def finish_in_reverse(doc, **kwargs):
+            if doc['id'] == 1:
+                await release.wait()
+                self.assertEqual(task['current_doc'], 'Document 1')
+                return {'doc_id': 1, 'status': 'error', 'error': 'unreadable'}
+            release.set()
+            return {'doc_id': 2, 'status': 'processed', 'chunks': 9, 'entities_extracted': 0}
+
+        with patch.object(main, '_tasks', {'test': task}), patch.object(main, '_last_failed_extraction', None), \
+             patch.object(pipeline.settings, 'max_concurrent_docs', 2), patch.object(pipeline, 'process_document', finish_in_reverse):
+            results = await pipeline._process_document_batch(
+                [document(1), document(2)], set(), main._make_progress_callback('test'), asyncio.Event(), set())
+            self.assertEqual([r['doc_id'] for r in results], [1, 2])
+            self.assertEqual([r['title'] for r in task['recent_results']], ['Document 2', 'Document 1'])
+            self.assertEqual(main._last_failed_extraction['title'], 'Document 1')
+            self.assertEqual(main._last_failed_extraction['error'], 'unreadable')
+            self.assertEqual(task['current_doc'], '')
+
+    async def test_record_only_document_warns_about_missing_named_entities(self):
+        # Documents counts non-document nodes, including records. A record alone
+        # must not hide an empty name extraction from the operator.
+        async def record(*args, bindings):
+            bindings.records.append(('record-1', 'Statement', 'FinancialItem', 'Statement amount'))
+
+        with patch.object(pipeline, '_process_extraction', record), \
+             patch.object(self.embeddings, 'store_entity_embedding', AsyncMock(), create=True), \
+             self.assertLogs(pipeline.logger, 'WARNING') as logs:
+            result = await pipeline.process_document(document())
+        self.assertEqual(result['status'], 'processed')
+        self.assertEqual(result['entities_extracted'], 1)
+        self.assertTrue(any('Doc 1: no named entities extracted' in line for line in logs.output))
+
+    async def test_progress_counts_distinct_indexed_entities_and_links_instead_of_fields_and_chunks(self):
+        from app import main
+        task = {'status': 'running'}
+        source = 'Rowan Vale directed Vale Works.'
+        self.paperless.documents[1] = document(content=source)
+        extraction = await self.extractor.extract('', source, 'generic')
+        spans = [{'start': 0, 'end': len(source), 'quote': source}]
+        extraction.update(date='2026-01-01', all_entities=[
+            {'name': 'Rowan Vale', 'type': 'Person', 'evidence': spans},
+            {'name': 'Vale Works', 'type': 'Organization', 'evidence': spans},
+            {'name': 'Rowan Vale', 'type': 'Person', 'evidence': spans},
+        ])
+        with patch.object(main, '_tasks', {'test': task}), patch.object(main, '_last_failed_extraction', None), \
+             patch.object(self.extractor, 'extract', AsyncMock(return_value=extraction)), \
+             patch.object(self.resolver, 'resolve', AsyncMock(side_effect=lambda name, *a, **kw: name), create=True), \
+             patch.object(self.embeddings, 'store_entity_embedding', AsyncMock(), create=True):
+            results = await pipeline.sync_documents(progress_callback=main._make_progress_callback('test'))
+        entry = task['recent_results'][0]
+        self.assertEqual(entry['status'], 'processed')
+        self.assertEqual((entry['entities'], entry['relationships']), (2, 2))
+        self.assertEqual(results['avg_entities_per_doc'], 2)
+        self.assertEqual(results['results'], [{'doc_id': 1, 'status': 'processed', 'doc_type': 'generic',
+                                               'entities_extracted': 2, 'chunks': 1, 'confidence': 0.9}])
+
+    async def test_cancelled_skips_preserve_an_unresolved_failure_and_name_the_skipped_document(self):
+        from app import main
+        failure = {'doc_id': 2, 'title': 'Document 2', 'error': 'unreadable'}
+        task = {'current_doc': 'Document 1'}
+        cancel = asyncio.Event()
+        cancel.set()
+        with patch.object(main, '_tasks', {'test': task}), patch.object(main, '_last_failed_extraction', failure):
+            await pipeline._process_document_batch(
+                [document(2)], set(), main._make_progress_callback('test'), cancel, set())
+            self.assertEqual(main._last_failed_extraction, failure)
+            self.assertEqual(task['recent_results'][0]['title'], 'Document 2')
+
     async def test_owner_cancellation_also_drains_admitted_writer(self):
         self.extractor.started, self.extractor.release = asyncio.Event(), asyncio.Event()
         running = asyncio.create_task(pipeline.sync_documents())
         await self.extractor.started.wait()
+        running.cancel()
+        await asyncio.sleep(0)
         running.cancel()
         await asyncio.sleep(0)
         self.assertFalse(running.done())

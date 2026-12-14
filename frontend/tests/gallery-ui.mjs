@@ -25,6 +25,8 @@ for (const theme of ["dark", "light"]) for (const width of [1440, 390]) {
       assert.equal(await page.getByRole("heading", { name, exact: true }).count(), 1);
     }
     assert.ok(await page.locator("[data-slot=button]").evaluateAll(buttons => buttons.every(button => button.textContent.trim() || button.getAttribute("aria-label"))));
+    const states = page.getByRole("region", { name: "Answer states", exact: true });
+    assert.equal(await states.getByText("Interrupted", { exact: true }).count(), 2);
     const save = page.getByTestId("loading-button");
     const sizedButtons = page.getByRole("button", { name: /^Size / });
     const beforeSizes = await sizedButtons.evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().width));
@@ -97,7 +99,8 @@ test("graph view switcher: one Tab stop, arrow keys, aria-pressed, announcements
   const pressed = async bar => bar.locator("[aria-pressed=true]").textContent();
   const focused = () => page.evaluate(() => document.activeElement?.textContent);
   assert.deepEqual(await toolbar.getByRole("button").allTextContents(), ["Focus", "Explore", "Timeline", "Table", "Paths"]);
-  assert.equal(await toolbar.getByRole("button", { name: "Focus" }).getAttribute("title"), "Focus, key 1");
+  assert.equal(await toolbar.getByRole("button", { name: "Focus" }).getAttribute("title"), "What is this entity linked to, and how do those things link to each other? (Key 1)");
+  assert.equal(await toolbar.getByRole("button", { name: "Focus" }).getAttribute("aria-keyshortcuts"), "1");
   for (const button of await toolbar.getByRole("button").all()) assert.ok(["true", "false"].includes(await button.getAttribute("aria-pressed")));
   // One Tab stop: Tab enters on the pressed button and the next Tab leaves the toolbar.
   await toolbar.getByRole("button", { name: "Focus" }).focus();

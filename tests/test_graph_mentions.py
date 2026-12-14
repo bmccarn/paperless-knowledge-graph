@@ -77,9 +77,8 @@ class MentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('1~a', {item['key'] for item in relationships['relationships']})
 
     async def test_overview_summary_unchanged_beside_mentions(self):
-        node = lambda key: dict(id=key, label='Organization', name=key.upper(), evidence_doc_count=1, link_count=1,
-                                entity_links=1, document_links=1)
-        queued = [[node('a'), node('b'), node('owner')], ARCHIVE]
+        nodes = [[key, 'Organization', key.upper(), 1, 1] for key in ('a', 'b', 'owner')]
+        queued = [[{'nodes': nodes, 'unlinked': 0}], ARCHIVE]
         summary = await self.body('/graph/overview', mentions=MENTIONS, overview=queued)
         self.assertEqual(set(summary), {'version', 'columns', 'nodes', 'links', 'link_columns', 'owner', 'unlinked', 'truncated'})
         self.assertEqual((len(summary['nodes']), len(summary['links'])), (3, 2))

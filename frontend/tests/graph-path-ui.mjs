@@ -90,7 +90,11 @@ try {
   await quote.waitFor();
   assert.equal((await quote.innerText()).trim(), '“Policy HM-2208 (auto) issued by Harbor Mutual Insurance, as listed in this record.”');
   assert.deepEqual(await quote.locator('mark').allTextContents(), ['Policy HM-2208 (auto)', 'Harbor Mutual Insurance']);
+  await steps.locator('blockquote').nth(2).waitFor();
   assert.equal(await steps.locator('blockquote').count(), 3);
+  assert.equal(await steps.getByRole('link', { name: /^Open source/ }).count(), 3);
+  assert.match(await quote.locator('..').getByRole('link', { name: /^Open source/ }).getAttribute('href'), /^\/documents\/\d+$/);
+  for (const label of await page.locator('[data-path-label]').allTextContents()) assert.ok(!label.includes('_'), 'labels use readable words');
 
   // The inferred-link control and Most links are filters too.
   await page.getByRole('button', { name: 'Inferred links', exact: true }).click();
@@ -116,6 +120,19 @@ try {
   await page.getByRole('heading', { name: 'Best of the paths checked', exact: true }).waitFor();
   assert.match(await inspector.innerText(), /The search stopped before it checked every path of at most 4 links\. These are the strongest 2\./);
   await page.unroute('**/api/graph/paths?**');
+
+  // A capped search can discard every candidate after merging support. It cannot rule out other paths.
+  for (const exhausted of [false, true]) {
+    await page.route('**/api/graph/paths?**', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), paths: [], links_detail: {}, exhausted } });
+    });
+    await page.goto(`${base}/graph?focus=nb-money-0&view=path&a=nb-money-0&b=nb-places-1&support=supported`);
+    const empty = await page.getByRole('status').filter({ hasText: 'Harbor Mutual Insurance and Port Ellery' }).innerText();
+    assert.match(empty, exhausted ? /^No path of at most 4 links/ : /^The search stopped early\./);
+    assert.match(empty, /Inferred links are left out\./);
+    await page.unroute('**/api/graph/paths?**');
+  }
 
   // The 5 s budget answers 503; the view says so and Retry searches again.
   await page.route('**/api/graph/paths?**', route => route.fulfill({ status: 503, json: { detail: 'path_search_timeout' } }));
@@ -181,6 +198,22 @@ try {
   await page.getByRole('heading', { name: 'Other paths', exact: true }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.screenshot({ path: path.join(artifacts, 'path-phone.png'), fullPage: true });
+  // An unbroken record name must fit in the steps and the choices at either width.
+  await page.route('**/api/graph/paths?**', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    for (const node of Object.values(data.nodes)) node.name = 'PolicyRecord'.repeat(8);
+    await route.fulfill({ response, json: data });
+  });
+  for (const width of [390, 1024]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.reload();
+    for (const name of ['Steps of the path', 'Paths']) {
+      const rows = page.getByRole('list', { name, exact: true });
+      await rows.getByText(/PolicyRecord/).first().waitFor();
+      assert.ok(await rows.evaluate(list => list.scrollWidth <= list.clientWidth), name);
+    }
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

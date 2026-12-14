@@ -57,9 +57,9 @@ try {
   // A summary link key restores the renderer's selected link and its label after reload.
   const key = "nb-rowan~COVERS~nb-coverage-1";
   await page.goto(`${base}/graph?${new URLSearchParams({ focus: "nb-rowan", sel: key })}`);
-  await page.waitForFunction(() => window.__graphLabels.includes("COVERS · 4 docs"));
+  await page.waitForFunction(() => window.__graphLabels.includes("Covers · 4 docs"));
   await page.reload();
-  await page.waitForFunction(() => window.__graphLabels.includes("COVERS · 4 docs"));
+  await page.waitForFunction(() => window.__graphLabels.includes("Covers · 4 docs"));
   assert.equal(new URL(page.url()).searchParams.get("sel"), key);
 
   // Selection replaces the current entry. Closing the inspector also replaces the entry.

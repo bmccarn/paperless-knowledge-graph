@@ -29,7 +29,7 @@ import {
   type EntityMerge,
 } from "@/lib/api";
 import { errMsg } from "@/lib/utils";
-import { AlertCircle, GitMerge, Info, RefreshCw, Split, TriangleAlert, Undo2, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, CheckCircle2, GitMerge, History, Info, RefreshCw, Split, TriangleAlert, Undo2, UsersRound, X } from "lucide-react";
 import { PageTitle } from "@/components/page-title";
 
 interface Entity { uuid: string; name: string; properties: Record<string, unknown> }
@@ -107,7 +107,7 @@ function Dot({ color, children }: { color: string; children: ReactNode }) {
 
 function EntityName({ uuid, name }: { uuid: string; name: string }) {
   return (
-    <Link href={graphHref(uuid)} className="underline decoration-border-strong underline-offset-4 hover:decoration-fg">
+    <Link href={graphHref(uuid)} className="underline decoration-border-strong underline-offset-4 hover:text-ink hover:decoration-ink">
       {name}
     </Link>
   );
@@ -126,23 +126,31 @@ export default function EntityReviewPage() {
   const [mergeTarget, setMergeTarget] = useState<Candidate | null>(null);
   const [merges, setMerges] = useState<EntityMerge[]>([]);
   const [mergesError, setMergesError] = useState("");
+  const mergeVersion = useRef(0);
+  const candidateVersion = useRef(0);
 
   const showToast = (text: string, action?: ToastMessage["action"]) => setToast({ id: ++toastId.current, text, action });
 
   // Separate from load(): a failed merge list must not hide the candidates.
   const loadMerges = () => {
+    const version = ++mergeVersion.current;
     return getEntityMerges().then((data) => {
+      if (version !== mergeVersion.current) return;
       setMerges(data.merges || []);
       setMergesError("");
     }).catch((err) => {
+      if (version !== mergeVersion.current) return;
       setMergesError(errMsg(err, "Could not load recent merges."));
     });
   };
 
   const load = (showSpinner = true) => {
+    const version = ++candidateVersion.current;
     return getEntityReviewCandidates(75).then((data) => {
+      if (version !== candidateVersion.current) return;
       setCandidates(data.candidates || []);
     }).catch((err) => {
+      if (version !== candidateVersion.current) return;
       const message = errMsg(err, "Could not load review candidates.");
       if (showSpinner) {
         setError(message);
@@ -151,7 +159,7 @@ export default function EntityReviewPage() {
         setNotice((prev) => ({ kind: "error", text: prev?.kind === "error" ? `${prev.text} The refresh also failed: ${message}` : `Action succeeded, but refresh failed: ${message}` }));
       }
     }).finally(() => {
-      if (showSpinner) setLoading(false);
+      if (version === candidateVersion.current) setLoading(false);
     });
   };
 
@@ -168,7 +176,7 @@ export default function EntityReviewPage() {
     try {
       const start = await runEntitySteward(75);
       showToast("Entity steward started. It reviews the candidates in the background.");
-      const task = await waitForTask(start.task_id);
+      const task = await waitForTask(start.task_id, undefined, undefined, leftPage.current?.signal);
       const result: StewardResult = task.result || {};
       showToast(
         `Entity steward reviewed ${result.reviewed_count || 0} candidates: ${result.suggest_merge || 0} merge, ${result.suggest_split || 0} split, ${result.suggest_review || 0} review.`,
@@ -261,7 +269,7 @@ export default function EntityReviewPage() {
     });
   };
 
-  const locked = busyKey !== "";
+  const locked = busyKey !== "" || stewardRunning;
 
   return (
     <div className="h-full overflow-y-auto">
@@ -276,11 +284,11 @@ export default function EntityReviewPage() {
             </p>
           </div>
           <div className="flex gap-2">
-            <Button onClick={runSteward} disabled={loading || stewardRunning || locked} loading={stewardRunning} variant="secondary" size="sm">
+            <Button onClick={runSteward} disabled={loading || locked} loading={stewardRunning} variant="secondary" size="sm">
               <GitMerge />
               Run steward
             </Button>
-            <Button onClick={refresh} disabled={loading} variant="outline" size="sm">
+            <Button onClick={refresh} disabled={loading || locked} variant="outline" size="sm">
               <RefreshCw />
               Refresh
             </Button>
@@ -296,7 +304,8 @@ export default function EntityReviewPage() {
 
         <div className="grid items-start gap-8 min-[1180px]:grid-cols-[minmax(0,1fr)_340px]">
           <section aria-labelledby="queue-title" className="min-w-0">
-            <div className="flex items-baseline gap-2 border-b border-border pb-2">
+            <div className="flex items-center gap-2 border-b border-border pb-3">
+              <UsersRound aria-hidden className="size-4 text-ink" />
               <h2 id="queue-title" className="heading-16">Duplicate candidates</h2>
               {!loading && !error && <span className="label-13 text-fg-muted tabular-nums">{candidates.length}</span>}
             </div>
@@ -325,7 +334,7 @@ export default function EntityReviewPage() {
                   const key = pairKey(candidate);
                   const busy = busyKey === key;
                   const { deterministic, agent, decision } = candidate.steward || {};
-                  const reasons = (agent?.reasons || deterministic?.reasons || []).slice(0, 3);
+                  const reasons = agent?.reasons?.length ? agent.reasons : deterministic?.reasons ?? [];
                   return (
                     <article key={key} aria-label={`${candidate.left.name} and ${candidate.right.name}`} className="space-y-3 py-5">
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 label-13 text-fg-muted">
@@ -336,19 +345,24 @@ export default function EntityReviewPage() {
                           <Dot color={RISK_COLORS[deterministic.risk] ?? "var(--fg-muted)"}>{sentence(deterministic.risk)} risk</Dot>
                         )}
                       </div>
-                      <div className="grid gap-3 md:grid-cols-2">
-                        {([[candidate.left, "Kept"], [candidate.right, "Merged into it"]] as const).map(([entity, role]) => (
-                          <div key={entity.uuid} className="min-w-0 space-y-1 rounded-[10px] border border-border bg-surface px-4 py-3">
-                            <p className="label-12 text-fg-muted">{role}</p>
-                            <p className="heading-16 break-words"><EntityName uuid={entity.uuid} name={entity.name} /></p>
+                      <div className="grid overflow-hidden rounded-lg border bg-surface md:grid-cols-2">
+                        {[candidate.left, candidate.right].map((entity, index) => (
+                          <div key={entity.uuid} className={`relative min-w-0 space-y-1 px-4 py-4 [overflow-wrap:anywhere] ${index ? "border-t pt-5 md:border-t-0 md:border-l md:pt-4 md:pl-7" : "bg-accent-bg/55 md:pr-6"}`}>
+                            {index === 1 && <span aria-hidden className="absolute top-0 left-1/2 flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong bg-background text-ink md:top-1/2 md:left-0">
+                              <ArrowLeft className="size-4 max-md:rotate-90" />
+                            </span>}
+                            <p className={`flex items-center gap-1.5 label-12 ${index ? "text-fg-muted" : "text-ink"}`}>
+                              {index ? "Merged into it" : <><CheckCircle2 className="size-3.5" aria-hidden />Kept</>}
+                            </p>
+                            <p className="heading-16"><EntityName uuid={entity.uuid} name={entity.name} /></p>
                             {typeof entity.properties.description === "string" && entity.properties.description && (
-                              <p className="copy-14 line-clamp-2 text-fg-muted">{entity.properties.description}</p>
+                              <p className="copy-14 text-fg-muted">{entity.properties.description}</p>
                             )}
                           </div>
                         ))}
                       </div>
                       {reasons.length > 0 && (
-                        <ul className="list-disc space-y-1 pl-5 copy-14 text-fg-muted">
+                        <ul className="list-disc space-y-1 pl-5 copy-14 text-fg-muted marker:text-ink [overflow-wrap:anywhere]">
                           {reasons.map((reason, index) => <li key={index}>{reason}</li>)}
                         </ul>
                       )}
@@ -394,14 +408,14 @@ export default function EntityReviewPage() {
             aria-labelledby="recent-title"
             className="scroll-mt-4 rounded-[10px] border border-border bg-surface min-[1180px]:sticky min-[1180px]:top-0 min-[1180px]:max-h-[calc(100dvh-80px)] min-[1180px]:overflow-y-auto"
           >
-            <h2 id="recent-title" className="heading-16 px-4 pt-3 pb-2">Recent merges</h2>
+            <h2 id="recent-title" className="flex items-center gap-2 px-4 pt-4 pb-3 heading-16"><History aria-hidden className="size-4 text-ink" />Recent merges</h2>
             {mergesError ? (
               <div role="alert" className="flex flex-wrap items-center gap-3 px-4 pb-4 copy-14 text-error">
                 <span>{mergesError}</span>
                 <Button variant="outline" size="sm" onClick={() => loadMerges()}>Retry</Button>
               </div>
             ) : merges.length === 0 ? (
-              <p className="px-4 pb-4 copy-14 text-fg-muted">No merges yet.</p>
+              <p className="border-t px-4 py-4 copy-14 text-fg-muted">No merges yet.</p>
             ) : (
               <ul className="divide-y divide-border border-t border-border">
                 {merges.map((row) => {

@@ -13,7 +13,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => errors.push(error.message));
+  let loading;
   await page.route('**/api/graph/node/nb-renewal?summary=1', async route => {
+    if (loading) await loading.promise;
     const response = await route.fetch();
     const summary = await response.json();
     const [stated, inferred] = summary.links[0].records;
@@ -31,22 +33,28 @@ try {
   await sheet.getByLabel('From', { exact: true }).fill('2026-01');
   await page.waitForURL(url => url.searchParams.get('from') === '2026-01');
   assert.equal(await page.evaluate(() => window.history.length), history, 'Filters replace the current history entry');
-  await sheet.getByRole('button', { name: 'Show 1 links', exact: true }).click();
-  assert.equal(await table.locator('tbody tr[data-link-key] td').nth(6).innerText(), 'Supported');
-  assert.equal(await table.locator('tbody tr[data-link-key] td').nth(7).innerText(), '1');
-  assert.equal(await table.locator('tbody tr[data-link-key] td').nth(8).innerText(), '0.90');
+  await sheet.getByRole('button', { name: 'Show 1 link', exact: true }).click();
+  for (const [name, expected] of [['Support', 'Supported'], ['Documents', '1'], ['Lowest confidence', '0.90']]) {
+    const column = await table.getByRole('columnheader', { name, exact: true }).evaluate(header => header.cellIndex);
+    assert.equal(await table.locator('tbody tr[data-link-key] td').nth(column).innerText(), expected, name);
+  }
   await table.locator('tbody tr[data-link-key]').click();
   const evidence = page.getByRole('region', { name: 'Inspector: link', exact: true });
   await evidence.getByRole('article', { name: 'Current statement', exact: true }).waitFor();
   assert.equal(await evidence.getByRole('article').count(), 1, 'Full link evidence keeps only the date-matched source');
   assert.equal(await evidence.getByRole('article', { name: 'Previous statement', exact: true }).count(), 0);
-  await page.reload();
+  loading = Promise.withResolvers();
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('group', { name: 'Active filters' }).getByRole('button', { name: 'Remove From 2026-01' }).waitFor();
-  await page.getByRole('button', { name: 'Filters', exact: false }).filter({ visible: true }).first().click();
+  const restored = page.getByRole('button', { name: /^Filters\s*1$/ }).filter({ visible: true });
+  assert.ok(await restored.isDisabled(), 'The filter button keeps its place while the summary loads');
+  loading.resolve();
+  await restored.click();
+  await sheet.getByText('1 link matches', { exact: true }).waitFor();
   assert.equal(await sheet.getByLabel('From', { exact: true }).inputValue(), '2026-01');
   await sheet.getByLabel('From', { exact: true }).fill('2027-01');
   await sheet.getByRole('button', { name: 'Show 0 links', exact: true }).click();
-  await page.getByText('Your filters hide all 1 links.', { exact: true }).waitFor();
+  await page.getByText('Your filters hide the only link.', { exact: true }).waitFor();
   await page.getByRole('group', { name: 'Active filters' }).getByRole('button', { name: /^Remove From/ }).click();
   await table.locator('tbody tr[data-link-key]').waitFor();
 
@@ -58,7 +66,7 @@ try {
   await page.keyboard.press('Home');
   for (let index = 0; index < 14; index++) await page.keyboard.press('ArrowRight');
   await page.waitForURL(url => url.searchParams.get('minconf') === '0.70');
-  assert.ok(await sheet.getByRole('button', { name: 'Show 1 links', exact: true }).isVisible(), 'No score remains included');
+  assert.ok(await sheet.getByRole('button', { name: 'Show 1 link', exact: true }).isVisible(), 'No score remains included');
   await sheet.getByRole('checkbox', { name: /^Include links with no score/ }).click();
   await page.waitForURL(url => url.searchParams.get('noscore') === '0');
   await sheet.getByRole('button', { name: 'Show 0 links', exact: true }).waitFor();
@@ -109,7 +117,7 @@ try {
     await page.screenshot({ path: path.join(artifacts, `filters-${width}-${theme}.png`) });
     await sheet.getByRole('group', { name: 'Document type', exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(artifacts, `filter-types-${width}-${theme}.png`) });
-    await sheet.getByRole('button', { name: /^Show \d+ links$/ }).click();
+    await sheet.getByRole('button', { name: /^Show \d+ links?$/ }).click();
     await page.screenshot({ path: path.join(artifacts, `filtered-focus-${width}-${theme}.png`) });
     await page.keyboard.press('t');
     // On phone the table key opens the Links tab, which lists the filtered links.

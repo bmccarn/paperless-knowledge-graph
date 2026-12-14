@@ -55,3 +55,15 @@ export function TypeDot({ type, className }: { type: string; className?: string 
     </span>
   );
 }
+
+/** The folded page matches the Document mark on the graph. The adjacent text names its type. */
+export function DocumentGlyph({ type, className }: { type: string; className?: string }) {
+  return (
+    <svg aria-hidden viewBox="0 0 32 38" fill="none" stroke="currentColor" strokeLinejoin="round" strokeLinecap="round"
+      className={cn("shrink-0", className)} style={{ color: documentType(type).color }}>
+      <path d="M6 3h13l8 8v22a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" fill="currentColor" fillOpacity=".09" strokeWidth="1.7" />
+      <path d="M19 3v8h8" fill="currentColor" fillOpacity=".32" strokeWidth="1.7" />
+      <path d="M9 17h13m-13 5h13m-13 5h7" strokeWidth="1.8" />
+    </svg>
+  );
+}

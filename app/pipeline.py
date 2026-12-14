@@ -198,13 +198,7 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
 
         bindings = DocumentBindings(doc_id, extracted, content, entity_resolver)
 
-        # Log extraction confidence
         extraction_confidence = extracted.get("confidence", 1.0)
-        entity_count = _count_entities(extracted)
-        logger.info(f"Doc {doc_id} extracted {entity_count} fields (confidence={extraction_confidence})")
-
-        if entity_count == 0:
-            logger.warning(f"Doc {doc_id} '{title}': no entities extracted (type={doc_type}, classification_conf={classification['confidence']:.2f})")
 
         # Prepare all required document vectors before deleting usable state.
         # Keep the complete OCR text; boilerplate heuristics must not remove facts.
@@ -253,13 +247,18 @@ async def process_document(doc: dict, *, force: bool = False, skip_tag_ids: set[
         logger.info(f"Doc {doc_id}: stored {len(chunks)} embedding chunks")
 
         # Step 6b: Store entity embeddings for resolved entities (ALL entity types)
-        await _store_entity_embeddings(doc_id, bindings)
+        entity_count = await _store_entity_embeddings(doc_id, bindings)
+        if not bindings.resolved:
+            logger.warning("Doc %s: no named entities extracted (type=%s, classification_conf=%.2f)",
+                           doc_id, doc_type, classification["confidence"])
+        logger.info("Doc %s: indexed %s entities and %s relationships (confidence=%s)",
+                    doc_id, entity_count, len(bindings.relationship_support), extraction_confidence)
 
         # Step 7: Update hash
         await embeddings_store.set_doc_hash(doc_id, content_hash, ingestion_fingerprint=fingerprint)
 
         return {"doc_id": doc_id, "status": "processed", "doc_type": doc_type,
-                "entities_extracted": entity_count,
+                "entities_extracted": entity_count, "_relationships": len(bindings.relationship_support),
                 "chunks": len(chunks),
                 "confidence": extraction_confidence}
 
@@ -497,7 +496,7 @@ Summary:"""
             await client.close()
 
 
-async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings):
+async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings) -> int:
     """Use UUID/type bindings; fuzzy search can attach vectors to the wrong node.
 
     Resolved entities and this document's record nodes share the batched requests. Every vector is
@@ -513,6 +512,7 @@ async def _store_entity_embeddings(doc_id: int, bindings: DocumentBindings):
     vectors = await embeddings_store.generate_embeddings([entity_embedding_text(*row) for row in rows.values()])
     for (uuid, (name, kind, content)), vector in zip(rows.items(), vectors, strict=True):
         await embeddings_store.store_entity_embedding(uuid, name, entity_type=kind, content=content, embedding=vector)
+    return len(rows)
 
 
 async def _process_implied_relationships(doc_id: int, extracted: dict, *, bindings: DocumentBindings | None = None):
@@ -874,48 +874,49 @@ def _extract_date(doc: dict, extracted: dict) -> str:
     return ""
 
 
-def _count_entities(extracted: dict) -> int:
-    """Count entities extracted from the document."""
-    count = 0
-    for key, val in extracted.items():
-        if key in ("confidence", "extraction_method", "implied_relationships", "all_entities"):
-            continue
-        if isinstance(val, list):
-            count += len(val)
-        elif isinstance(val, str) and val:
-            count += 1
-    return count
+def report_document_result(progress_callback, result, title):
+    """Only the progress log needs titles and link counts. Keep the stored task result compact."""
+    relationships = result.pop("_relationships", 0)
+    if progress_callback:
+        progress_callback("result", {**result, "title": title, "relationships": relationships})
 
 
 async def _process_document_batch(docs, force_ids, progress_callback, cancel_event, skip_tag_ids):
-    semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_docs))
+    # Consume in input order without creating a suspended asyncio task per archive document.
+    remaining = enumerate(docs)
+    results = [None] * len(docs)
 
-    async def process(doc):
-        async with semaphore:
+    async def worker():
+        for index, doc in remaining:
+            doc_id = doc["id"]
+            title = doc.get("title") or f"Document {doc_id}"
             if cancel_event.is_set():
-                result = {"doc_id": doc["id"], "status": "skipped", "reason": "cancelled"}
+                result = {"doc_id": doc_id, "status": "skipped", "reason": "cancelled"}
             else:
                 if progress_callback:
-                    progress_callback("current", {"title": doc.get("title", f"Document {doc['id']}")})
+                    progress_callback("current", {"doc_id": doc_id, "title": title})
                 try:
-                    result = await process_document(doc, force=doc["id"] in force_ids, skip_tag_ids=skip_tag_ids)
+                    result = await process_document(doc, force=doc_id in force_ids, skip_tag_ids=skip_tag_ids)
                 except Exception as exc:
-                    logger.exception("Unexpected error processing document %s", doc["id"])
-                    result = {"doc_id": doc["id"], "status": "error", "error": str(exc)}
-            if progress_callback:
-                progress_callback("result", result)
-            return result
+                    logger.exception("Unexpected error processing document %s", doc_id)
+                    result = {"doc_id": doc_id, "status": "error", "error": str(exc)}
+            report_document_result(progress_callback, result, title)
+            results[index] = result
 
-    # Cooperative cancellation stops new work; already admitted writers drain.
-    # Also drain when our owning task is cancelled directly during shutdown.
-    tasks = [asyncio.create_task(process(doc)) for doc in docs]
-    pending = asyncio.gather(*tasks)
+    # Stop admitting work and finish all writes even if shutdown cancels the owner more than once.
+    concurrency = min(len(docs), max(1, settings.max_concurrent_docs))
+    pending = asyncio.gather(*(worker() for _ in range(concurrency)))
     try:
-        return await asyncio.shield(pending)
+        await asyncio.shield(pending)
     except asyncio.CancelledError:
         cancel_event.set()
-        await pending
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                pass
         raise
+    return results
 
 
 async def _ingest_documents(*, force=False, progress_callback=None, cancel_event=None):
@@ -959,11 +960,12 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
     results = await _process_document_batch(docs, force_ids, progress_callback, cancel_event, skip_tag_ids)
     deleted_count = 0
     for doc_id in sorted(deleted_ids):
+        title = f"Removing stale document #{doc_id}"
         if cancel_event.is_set():
             result = {"doc_id": doc_id, "status": "skipped", "reason": "cancelled"}
         else:
             if progress_callback:
-                progress_callback("current", {"title": f"Removing stale document #{doc_id}"})
+                progress_callback("current", {"doc_id": doc_id, "title": title})
             try:
                 result = await purge_stale_document(doc_id, held=doc_id in held_ids, skip_tag_ids=skip_tag_ids)
                 deleted_count += result["status"] == "processed"
@@ -971,8 +973,7 @@ async def _ingest_documents(*, force=False, progress_callback=None, cancel_event
                 logger.exception("Failed to purge stale document %s", doc_id)
                 result = {"doc_id": doc_id, "status": "error", "error": str(exc)}
         results.append(result)
-        if progress_callback:
-            progress_callback("result", result)
+        report_document_result(progress_callback, result, title)
 
     errors = sum(result["status"] == "error" for result in results)
     processed = sum(result["status"] == "processed" for result in results) - deleted_count

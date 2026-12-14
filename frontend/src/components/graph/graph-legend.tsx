@@ -1,8 +1,10 @@
 "use client";
 
 import { useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, Shapes } from 'lucide-react';
 import { KindShape } from '@/components/kind-shape';
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { familyInk, type LayoutSector } from '@/lib/graph-layout';
 import type { LegendItems } from '@/lib/graph-inspector';
 import { cn } from '@/lib/utils';
 
@@ -35,7 +37,57 @@ export function LegendContent({ items, inline = false }: { items: LegendItems; i
         </svg>
         Size: evidence documents
       </p>
+      {items.styles.includes("aggregate") && (
+        <p className="flex items-center gap-2 label-12 text-fg-muted">
+          <svg aria-hidden width="28" height="16" fill="none" strokeLinecap="round">
+            <path d="M2 13a13 13 0 0 1 24 0" stroke="var(--border-strong)" />
+            <path d="M2 13A13 13 0 0 1 14 5" stroke="var(--accent)" strokeWidth="3" />
+          </svg>
+          The solid arc shows the share of family links drawn. Select +N to see the rest.
+        </p>
+      )}
     </>
+  );
+}
+
+/** Each compact count has a named counterpart, in the same order as the ring. */
+export function PhoneFamilyKey({ sectors, cap, onGroup, onCollapse }: {
+  sectors: LayoutSector[];
+  cap: number;
+  onGroup: (family: string) => void;
+  onCollapse?: () => void;
+}) {
+  const shown = sectors.reduce((sum, sector) => sum + sector.drawn, 0);
+  const total = sectors.reduce((sum, sector) => sum + sector.total, 0);
+  return (
+    <Sheet>
+      <SheetTrigger className="map-key absolute bottom-3 left-3 flex h-11 max-w-[116px] flex-col items-start justify-center gap-0.5 rounded-md border border-border-strong bg-surface px-2 label-12">
+        <span className="flex items-center gap-1 font-semibold"><Shapes className="size-3.5 text-ink" />Family key</span>
+        <span className="tabular-nums text-fg-muted">{shown} of {total} {total === 1 ? "link" : "links"}</span>
+      </SheetTrigger>
+      <SheetContent side="bottom" className="max-h-[88dvh] gap-2 overflow-y-auto rounded-t-xl p-4 pb-[calc(16px+env(safe-area-inset-bottom))]">
+        <SheetTitle>Family key</SheetTitle>
+        <SheetDescription>
+          Focus starts with up to {cap} neighbors per family. The map shows {shown} of {total} direct {total === 1 ? "link" : "links"}. Select a count to see the rest.
+        </SheetDescription>
+        {onCollapse && <SheetClose onClick={onCollapse} className="min-h-11 rounded-md border border-border-strong label-14">Collapse families</SheetClose>}
+        <ul aria-label="Links by family" className="divide-y border-t text-sm">
+          {sectors.map(sector => (
+            <li key={sector.family}>
+              {sector.hidden ? (
+                <SheetClose className="flex min-h-12 w-full items-center gap-2 text-left" onClick={() => onGroup(sector.family)}>
+                  <span style={{ borderColor: `var(--${familyInk(sector.family)})` }} className="min-w-11 rounded-full border px-1 py-1 text-center label-12 tabular-nums">+{sector.hidden}</span>
+                  {sector.name}
+                  <ChevronRight className="ml-auto size-4 shrink-0" />
+                </SheetClose>
+              ) : (
+                <span className="flex min-h-12 items-center justify-between gap-2">{sector.name}<span className="label-12 text-fg-muted">All shown</span></span>
+              )}
+            </li>
+          ))}
+        </ul>
+      </SheetContent>
+    </Sheet>
   );
 }
 
@@ -67,6 +119,7 @@ export function GraphLegend({ items, children, className, defaultOpen }: { items
           className={cn("inline-flex items-center gap-1.5 rounded-md text-fg", open
             ? "size-6 justify-center text-fg-muted hover:bg-raised"
             : "h-8 border border-border-strong bg-surface px-3 label-12 font-medium hover:bg-raised")}>
+          {!open && <Shapes aria-hidden className="size-4 text-ink" />}
           {open ? <ChevronDown aria-hidden className="size-3.5" /> : <ChevronUp aria-hidden className="size-3.5" />}
           <span className={open ? "sr-only" : undefined}>Legend</span>
         </button>

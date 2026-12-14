@@ -161,3 +161,54 @@ test("an entity without a name is listed by its type and a short identifier, not
   await link.waitFor();
   assert.equal(await page.getByText("3f2a9c1e-0000-4000-8000-000000000001").count(), 0);
 });
+
+test("a search from Graph opens Documents with the same query and results", async t => {
+  const page = await documentsPage(t, "/documents?q=January");
+  await page.getByRole("button", { name: "Show details for January premium statement" }).waitFor();
+  const field = page.getByRole("textbox", { name: "Search indexed documents" });
+  assert.equal(await field.inputValue(), "January");
+  assert.equal(await page.getByRole("button", { name: /^Show details for/ }).count(), 1);
+  await field.fill("Utility");
+  await field.press("Enter");
+  await page.getByRole("button", { name: /Show details for Utility statement/ }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("q"), "Utility");
+  await page.reload();
+  await page.getByRole("button", { name: /Show details for Utility statement/ }).waitFor();
+  assert.equal(await field.inputValue(), "Utility");
+});
+
+test("partial selection is visible and reindexing a batch cannot start a competing write", async t => {
+  const page = await documentsPage(t);
+  const writes = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/reindex/*", route => {
+    writes.push(new URL(route.request().url()).pathname);
+    return release(route);
+  });
+  await page.getByRole("checkbox", { name: "Select document 101" }).click();
+  const all = page.getByRole("checkbox", { name: "Select documents on this page" });
+  assert.equal(await all.getAttribute("aria-checked"), "mixed");
+  await page.getByRole("button", { name: "Reindex 1", exact: true }).click();
+  assert.deepEqual(writes, []);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Reindex", exact: true }).click();
+  const route = await pending;
+  assert.equal(await all.isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "Reindex document 101", exact: true }).isDisabled(), true);
+  await route.fulfill({ json: { status: "completed" } });
+  await page.waitForFunction(() => document.querySelector('[aria-label="Select documents on this page"]:enabled'));
+  assert.deepEqual(writes, ["/api/reindex/101"]);
+  assert.equal(await all.getAttribute("aria-checked"), "false");
+});
+
+test("titles remain visible when scrolling the list and search can be cleared without clearing the entity", async t => {
+  const page = await documentsPage(t, "/documents?q=Synthetic");
+  await page.getByText("Synthetic archive 000", { exact: true }).waitFor();
+  const header = page.getByRole("columnheader", { name: "Title", exact: true });
+  const y = (await header.boundingBox()).y;
+  await page.locator("table").getByRole("row").last().scrollIntoViewIfNeeded();
+  assert.ok(Math.abs((await header.boundingBox()).y - y) < 2);
+  await page.getByRole("button", { name: "Clear document search", exact: true }).click();
+  await page.waitForURL(url => !url.searchParams.has("q"));
+  await page.getByText("303 indexed documents", { exact: true }).waitFor();
+});

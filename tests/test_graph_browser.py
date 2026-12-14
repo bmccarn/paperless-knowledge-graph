@@ -14,7 +14,7 @@ from tests.runtime import configure_test_environment
 
 configure_test_environment()
 
-from app.graph import GraphStore
+from app.graph import GraphStore, source_dates
 
 TEST_URL = os.environ.get("NEO4J_TEST_URL", "")
 
@@ -28,6 +28,9 @@ class QueryError(Exception):
 class Result:
     def __init__(self, rows):
         self.rows = rows
+
+    async def data(self):
+        return self.rows
 
     async def single(self):
         return self.rows[0] if self.rows else None
@@ -123,6 +126,39 @@ class GraphBrowserTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.driver.execute("MATCH (n:RelationshipTypeAudit) DETACH DELETE n")
 
+    async def test_entity_search_keeps_exact_names_together_ahead_of_partial_matches(self):
+        self.driver.execute("""
+            UNWIND range(1, 24) AS i
+            CREATE (:SearchAudit {uuid: 'a-match-' + toString(i), name: 'Alex Example ' + toString(i)})
+        """)
+        try:
+            async def first_two():
+                page = await self.store().search_nodes(
+                    '  ALEX Example ', limit=2, exclude_documents=True, graph_fields=True, include_page=True)
+                self.assertTrue(page["has_more"])
+                return [row["properties"]["uuid"] for row in page["results"]]
+
+            self.assertEqual(await first_two(), ["audit-person", "a-match-1"])
+            self.driver.execute("CREATE (:SearchAudit {uuid: 'z-record', display_name: ' Alex Example '})")
+            self.assertEqual(await first_two(), ["audit-person", "z-record"])
+        finally:
+            self.driver.execute("MATCH (n:SearchAudit) DETACH DELETE n")
+
+    async def test_search_recognizes_short_form_codes_and_non_latin_names(self):
+        self.driver.execute("""
+            CREATE (:Document {paperless_id: 100004, title: '2025 W-2'}),
+                   (:Organization {uuid: 'audit-org-east', name: '青空商店'})
+        """)
+        try:
+            forms = await self.store().search_nodes("W-2", node_type="Document")
+            self.assertEqual([row["properties"]["paperless_id"] for row in forms], [100004])
+            shops = await self.store().search_nodes("青空商店", exclude_documents=True, graph_fields=True)
+            self.assertEqual([row["properties"]["uuid"] for row in shops], ["audit-org-east"])
+        finally:
+            self.driver.execute("""
+                MATCH (n) WHERE n.uuid = 'audit-org-east' OR n.paperless_id = 100004 DETACH DELETE n
+            """)
+
     async def test_document_date_sort_reads_stored_date_forms(self):
         dates = ["2026-03-15", "May 4, 2026", "21 OCT 17", "October 22, 2026", "1 Jan 2026", "", "Spring 2025",
                  "Sept 9, 2026"]
@@ -135,6 +171,10 @@ class GraphBrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row["properties"]["date"] for row in page["results"]], [
                 "", "21 OCT 17", "1 Jan 2026", "2026-03-15", "May 4, 2026", "Sept 9, 2026", "October 22, 2026",
                 "Spring 2025"])
+            self.assertEqual(await source_dates(self.store(), list(range(200000, 200008))), {
+                "200000": "2026-03-15", "200001": "2026-05-04", "200002": "2017-10-21",
+                "200003": "2026-10-22", "200004": "2026-01-01", "200007": "2026-09-09",
+            })
         finally:
             self.driver.execute("MATCH (n:DateSortAudit) DETACH DELETE n")
 

@@ -61,7 +61,7 @@ const tableSummary: NodeSummary = {
   owner_status: "not_configured", owner_duplicates: [],
 };
 
-const answerStates: AnswerState[] = ["verified", "documented", "partial", "withheld", "not_checked", "retry", "failed"];
+const answerStates: AnswerState[] = ["verified", "documented", "partial", "withheld", "not_checked", "retry", "failed", "interrupted"];
 const claimResults: ClaimResult[] = ["supported", "unsupported", "conflicting", "left_out"];
 const otherLabel = "Vehicle";
 const claimText = "The renewal declarations list an annual premium of $1,284.00. The policy period ends on 1 March 2027.";
@@ -192,9 +192,9 @@ export default function GalleryPage() {
         </Section>
 
         <Section id="graph-views" title="Graph view switcher">
-          {/* The toolbar shows from 768 px; narrower screens scroll it here. */}
-          <Row name="Toolbar"><div className="-m-1 w-full overflow-x-auto p-1 contain-inline-size"><ViewSwitcher views={switcherViews} current={view} focusName={focusName} onSwitch={setView} /></div></Row>
-          <Row name="No focus entity"><div className="-m-1 w-full overflow-x-auto p-1 contain-inline-size"><ViewSwitcher views={GRAPH_VIEWS} current="overview" focusName={null} onSwitch={() => {}} /></div></Row>
+          {/* Keep each toolbar and its screen reader announcement inside the same scroll area. */}
+          <Row name="Toolbar"><div className="relative -m-1 w-full overflow-x-auto p-1 contain-inline-size"><ViewSwitcher views={switcherViews} current={view} focusName={focusName} onSwitch={setView} /></div></Row>
+          <Row name="No focus entity"><div className="relative -m-1 w-full overflow-x-auto p-1 contain-inline-size"><ViewSwitcher views={GRAPH_VIEWS} current="overview" focusName={null} onSwitch={() => {}} /></div></Row>
           <Row name="Phone">
             <div className="flex h-14 w-full max-w-[390px] items-center rounded-lg border px-4">
               <ViewSheet views={switcherViews} current={view} focusName={focusName} onSwitch={setView} />

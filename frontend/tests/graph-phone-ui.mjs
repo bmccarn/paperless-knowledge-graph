@@ -9,7 +9,7 @@ assert.ok(['127.0.0.1', 'localhost'].includes(new URL(base).hostname));
 const artifacts = path.resolve(process.env.UI_TEST_ARTIFACTS || '.browser-artifacts/graph-phone-ui');
 await mkdir(artifacts, { recursive: true });
 const browser = await chromium.launch({ headless: true });
-const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
 const errors = [];
 
 // Each frame of the visible canvas, in screen pixels: the ink box of each text, and the center of each filled
@@ -104,7 +104,8 @@ try {
   assert.ok(labelsClear(frame) >= 8, 'At least 8 labels at the fit zoom');
 
   // No node, pill or label lies under the cross-link switch or the zoom buttons.
-  for (const control of [page.getByRole('button', { name: 'Links between neighbors', exact: true }), page.getByRole('group', { name: 'Zoom', exact: true })]) {
+  const familyKey = page.getByRole('button', { name: /Family key/ });
+  for (const control of [familyKey, page.getByRole('button', { name: 'Links between neighbors', exact: true }), page.getByRole('group', { name: 'Zoom', exact: true })]) {
     const at = await control.boundingBox();
     const area = { left: at.x - canvas.x, right: at.x + at.width - canvas.x, top: at.y - canvas.y, bottom: at.y + at.height - canvas.y };
     const under = [...nodes.filter(node => hits(area, nodeBox(node))).map(node => `node at ${node.x},${node.y}`),
@@ -173,8 +174,117 @@ try {
   await page.waitForTimeout(300);
   assert.equal(Math.round((await visible()).height), 300, 'A reopened sheet starts at its peek');
 
+  // A visible name is also a target. The name here is far enough above the symbol
+  // that a click on its ink cannot hit the circle.
+  await open(page, `${base}/graph?focus=nb-rowan&tab=graph`);
+  const named = await label('Juniper Okafor');
+  const point = { x: (named.box.left + named.box.right) / 2, y: (named.box.top + named.box.bottom) / 2 };
+  assert.ok(Math.hypot(named.x - point.x, named.y - point.y) > 20);
+  await page.mouse.move(canvas.x + point.x, canvas.y + point.y);
+  await page.waitForTimeout(900);
+  await page.mouse.click(canvas.x + point.x, canvas.y + point.y);
+  await sheet.getByRole('heading', { name: 'Juniper Okafor' }).waitFor();
+
+  // Touch targets let a finger miss the ink without selecting a different entity.
+  const hubUrl = `${base}/graph?focus=nb-rowan&tab=graph`;
+  await open(page, hubUrl);
+  const person = await label('Juniper Okafor');
+  await page.touchscreen.tap(canvas.x + person.x + 17, canvas.y + person.y);
+  await sheet.getByRole('heading', { name: 'Juniper Okafor' }).waitFor();
+  await open(page, hubUrl);
+  const family = await label('+23');
+  await page.touchscreen.tap(canvas.x + family.x, canvas.y + family.y - 20);
+  await sheet.getByRole('heading', { name: 'Parties and roles' }).waitFor();
+  await sheet.getByRole('button', { name: 'Clear selection', exact: true }).tap();
+  await familyKey.tap();
+  const keyDialog = page.getByRole('dialog', { name: 'Family key' });
+  await keyDialog.getByText(/up to 2 neighbors per family/).waitFor();
+  await page.screenshot({ path: path.join(artifacts, 'family-key.png'), animations: 'disabled' });
+  await keyDialog.getByRole('button', { name: /Money and accounts/ }).tap();
+  await sheet.getByRole('heading', { name: 'Money and accounts' }).waitFor();
+  await sheet.getByRole('button', { name: /^Add [0-9]+ to the canvas$/ }).tap();
+  await sheet.getByRole('button', { name: 'Clear selection', exact: true }).tap();
+  await familyKey.tap();
+  await keyDialog.getByRole('button', { name: 'Collapse families', exact: true }).tap();
+  await familyKey.getByText('18 of 105 links', { exact: true }).waitFor();
+
+  // The compact switch and the zoom controls have a row outside the canvas.
+  // Even a panned or expanded branch cannot slide under their touch targets.
+  const crossLinks = page.getByRole('button', { name: 'Cross-links', exact: true });
+  const compactControls = async () => {
+    const plot = await page.locator('canvas').first().boundingBox();
+    const controls = [crossLinks, page.getByRole('group', { name: 'Zoom', exact: true })];
+    if (await familyKey.isVisible()) controls.unshift(familyKey);
+    let end = plot.x;
+    for (const control of controls) {
+      const box = await control.boundingBox();
+      assert.ok(box.y >= plot.y + plot.height && box.height >= 44, 'The controls clear the graph');
+      assert.ok(box.x >= end && box.x + box.width <= plot.x + plot.width, 'The controls have separate targets');
+      end = box.x + box.width;
+    }
+  };
+
+  // Small phones keep a usable preview. Turning the phone replaces the bottom
+  // sheet with a scrollable column, including when the sheet was expanded.
+  await page.setViewportSize({ width: 320, height: 568 });
+  const branch = await open(page, `${base}/graph?focus=ex-policy&view=explore&x=ex-car,ex-loan`);
+  const policy = branch.frame.filter(([text]) => /Policy|KT-9030|\(auto\)/.test(text));
+  assert.equal(policy.map(([text]) => text).join(' '), 'Policy KT-9030 (auto)');
+  for (const [text, at] of policy) {
+    assert.ok(!branch.shapes.some(p => hits(at.box, { left: p.x - 6, right: p.x + 6, top: p.y - 6, bottom: p.y + 6 })),
+      `${text} leaves neighboring symbols visible on the expanded branch`);
+  }
+  await open(page, hubUrl);
+  await compactControls();
+  await page.screenshot({ path: path.join(artifacts, 'graph-phone-small.png') });
+  const selectedUrl = `${hubUrl}&sel=nb-parties-1`;
+  await open(page, selectedUrl);
+  const peek = await visible();
+  const preview = await page.locator('canvas').first().boundingBox();
+  assert.ok(preview.height >= 125, 'The peek reserves room for the graph');
+  await compactControls();
+  labelsClear(await page.evaluate(() => window.__frame));
+  const root = await label('Rowan Vale');
+  assert.ok(root.y >= 16 && root.y + 16 <= preview.height, 'The branch includes the focus entity');
+  assert.equal(await crossLinks.getAttribute('aria-pressed'), 'true');
+  await crossLinks.tap();
+  await page.waitForURL(url => url.searchParams.get('cross') === '0');
+  assert.equal(await crossLinks.getAttribute('aria-pressed'), 'false');
+  await crossLinks.tap();
+  await page.waitForURL(url => !url.searchParams.has('cross'));
+  assert.equal(await crossLinks.getAttribute('aria-pressed'), 'true');
+  const tabs = await page.getByRole('navigation', { name: 'Phone' }).locator('span').evaluateAll(elements =>
+    elements.map(element => element.getBoundingClientRect().toJSON()));
+  for (let i = 1; i < tabs.length; i++) assert.ok(tabs[i].left > tabs[i - 1].right, 'Phone navigation labels are separate');
+  await handle.click();
+  await page.waitForTimeout(300);
+  assert.ok((await visible()).height > peek.height, 'Expanding the sheet leaves more room for evidence');
+  await page.setViewportSize({ width: 568, height: 320 });
+  await page.getByRole('button', { name: 'Fit view', exact: true }).waitFor();
+  await page.waitForTimeout(300);
+  const column = await sheet.boundingBox();
+  const map = await page.locator('canvas').first().boundingBox();
+  const workspace = await page.getByRole('region', { name: 'Graph workspace' }).boundingBox();
+  assert.ok(workspace.height > 190 && map.height >= 160 && map.width > 240 && map.x + map.width <= column.x + 1,
+    'Evidence sits beside the landscape graph and controls');
+  await compactControls();
+  assert.equal(await sheet.getByRole('button', { name: /^(Expand|Collapse) inspector/ }).count(), 0);
+  await sheet.getByRole('button', { name: 'Clear selection', exact: true }).click();
+  await sheet.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('canvas')?.getBoundingClientRect().width > 450);
+  await page.screenshot({ path: path.join(artifacts, 'graph-phone-landscape.png') });
+
+  await page.setViewportSize({ width: 667, height: 375 });
+  await open(page, selectedUrl);
+  await compactControls();
+  const group = pillBox(await label('+23'));
+  const landscape = await page.locator('canvas').first().boundingBox();
+  assert.ok(group.top >= 0 && group.right <= landscape.width, 'The selected family count is visible');
+  await page.touchscreen.tap(landscape.x + (group.left + group.right) / 2, landscape.y + (group.top + group.bottom) / 2);
+  await sheet.getByRole('heading', { name: 'Parties and roles' }).waitFor();
+
   assert.deepEqual(errors, []);
-  console.log('PASS graph_phone canvas name, keyboard zoom, bottom sheet peek, pills and labels clear at 390 px');
+  console.log('PASS graph_phone canvas name, keyboard zoom, touch, compact controls, inspector and family counts');
 } finally {
   await browser.close();
 }

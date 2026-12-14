@@ -146,6 +146,19 @@ test('"Show all" for the hub\'s parties family lists every parties link', async 
   assert.equal(await list.getByRole('listitem').count(), parties);
 });
 
+test('the evidence strip can be paged in both directions', async t => {
+  const page = await newPage(t);
+  await open(page, 'nb-rowan', hubReady);
+  const shelf = shelfOf(page);
+  const previous = shelf.getByRole('button', { name: 'Previous documents' });
+  await previous.waitFor();
+  assert.ok(await previous.isDisabled());
+  await shelf.getByRole('button', { name: 'Next documents' }).click();
+  await page.waitForFunction(() => document.querySelector('section[aria-labelledby="evidence-shelf-title"] ul').scrollLeft > 0);
+  await previous.click();
+  await page.waitForFunction(() => document.querySelector('section[aria-labelledby="evidence-shelf-title"] ul').scrollLeft < 1);
+});
+
 test('a pill lists its hidden links; "Add" and Shift+click put them on the canvas', async t => {
   const page = await newPage(t);
   await open(page, 'nb-rowan', hubReady);
@@ -165,6 +178,9 @@ test('a pill lists its hidden links; "Add" and Shift+click put them on the canva
   // Harbor Mutual's parties link stays folded: it is drawn once, in money.
   await panel.getByRole('button', { name: 'Add 22 to the canvas', exact: true }).click();
   await page.waitForFunction(() => window.__frame['+1 Parties and roles']);
+  await panel.getByText(/grouped under another family/).waitFor();
+  assert.equal(await panel.getByText(/150 entities/).count(), 0, 'A secondary relationship is not a capacity warning');
+  await panel.getByRole('button', { name: 'Open in table' }).waitFor();
 });
 
 test('the owner\'s other matches are left out of its families and listed as possible duplicates', async t => {
@@ -199,7 +215,7 @@ test('"Ask about this" opens Ask with the question in the composer and sends not
 test('an evidence card offers no Paperless link while the configuration fails, and keeps its document link', async t => {
   const page = await newPage(t);
   await page.route('**/api/config', route => route.fulfill({ status: 500, json: { detail: 'Synthetic config failure' } }));
-  await open(page, 'nb-renewal', 'Renewal notice 2026: 1 links in 1 families.');
+  await open(page, 'nb-renewal', 'Renewal notice 2026: 1 link in 1 family.');
   await settled(page);
   await inspector(page).getByRole('button', { name: /^2014 Honda Fit/ }).click();
   const cards = inspector(page).getByRole('region', { name: 'Inspector: link' }).getByRole('article');
@@ -214,7 +230,7 @@ test('selecting the mixed link shows two evidence cards, the inferred one with i
   const page = await newPage(t);
   const evidence = [];
   page.on('request', request => { if (request.url().includes('/api/graph/link?')) evidence.push(new URL(request.url()).searchParams.toString()); });
-  await open(page, 'nb-renewal', 'Renewal notice 2026: 1 links in 1 families.');
+  await open(page, 'nb-renewal', 'Renewal notice 2026: 1 link in 1 family.');
   await settled(page);
   assert.deepEqual(evidence, [], 'Evidence is fetched only when a link is selected');
   await inspector(page).getByRole('button', { name: /^2014 Honda Fit/ }).click();

@@ -20,7 +20,8 @@ from app.retry import QUICK_BACKOFF, QuestionDeadlineExceeded, model_client_opti
 from app.embeddings import embeddings_store
 from app.graph import graph_store, _graph_node_id
 from app.pipeline import (
-    deferred_extraction_ids, sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document)
+    deferred_extraction_ids, sync_documents, reindex_all, reindex_document, purge_document_index, purge_stale_document,
+    report_document_result)
 from app.paperless import paperless_client, PaperlessClient
 from app.relationship_support import support_records
 from app.query import _cache_work, query_engine
@@ -36,9 +37,9 @@ from starlette.responses import StreamingResponse
 
 # --- In-memory log buffer & SSE ---
 _log_buffer: deque = deque(maxlen=500)
-_log_listeners: list[asyncio.Queue] = []
+_log_listeners: list[tuple[asyncio.AbstractEventLoop, deque, asyncio.Event]] = []
 
-LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
 
 
 class BufferLogHandler(logging.Handler):
@@ -52,12 +53,15 @@ class BufferLogHandler(logging.Handler):
             "message": self.format(record),
         }
         _log_buffer.append(entry)
-        # Notify SSE listeners (fire-and-forget into each queue)
-        for q in list(_log_listeners):
-            try:
-                q.put_nowait(entry)
-            except Exception:
-                pass
+        # Handler.handle serializes writers, including workers outside the event loop.
+        # Wake a reader only when its bounded deque goes from empty to nonempty.
+        for loop, lines, ready in list(_log_listeners):
+            lines.append(entry)
+            if len(lines) == 1:
+                try:
+                    loop.call_soon_threadsafe(ready.set)
+                except RuntimeError:
+                    pass  # the stream's event loop closed during shutdown
 
 
 logging.basicConfig(
@@ -119,6 +123,8 @@ def _clear_freshness_cache():
 
 def _make_progress_callback(task_id: str):
     """Create a progress callback that updates _tasks[task_id] in place."""
+    active = {}
+
     def callback(event: str, data: dict):
         global _last_failed_extraction
 
@@ -130,10 +136,13 @@ def _make_progress_callback(task_id: str):
             task["total_docs"] = data["total_docs"]
 
         elif event == "current":
+            active[data["doc_id"]] = data["title"]
             task["current_doc"] = data["title"]
 
         elif event == "result":
             result = data
+            active.pop(result["doc_id"], None)
+            task["current_doc"] = next(reversed(active.values()), "")
             # Update counters
             if result.get("status") == "processed":
                 task["processed"] = task.get("processed", 0) + 1
@@ -141,7 +150,8 @@ def _make_progress_callback(task_id: str):
                     _last_failed_extraction = None
             elif result.get("status") == "skipped":
                 task["skipped"] = task.get("skipped", 0) + 1
-                if _last_failed_extraction and _last_failed_extraction.get("doc_id") == result.get("doc_id"):
+                if (result.get("reason") in {"unchanged", "configured skip tag present"}
+                        and _last_failed_extraction and _last_failed_extraction.get("doc_id") == result.get("doc_id")):
                     _last_failed_extraction = None
             elif result.get("status") == "error":
                 task["errors"] = task.get("errors", 0) + 1
@@ -162,15 +172,15 @@ def _make_progress_callback(task_id: str):
                 task["estimated_remaining_seconds"] = 0
 
             # Recent results (last 10)
-            recent_entry = {"doc_id": result.get("doc_id"), "title": task.get("current_doc", ""), "status": result.get("status")}
+            recent_entry = {"doc_id": result.get("doc_id"), "title": result["title"], "status": result.get("status")}
             if result.get("status") == "processed":
                 recent_entry["entities"] = result.get("entities_extracted", 0)
-                recent_entry["relationships"] = result.get("chunks", 0)
+                recent_entry["relationships"] = result["relationships"]
             elif result.get("status") == "error":
                 recent_entry["error"] = result.get("error", "")
                 _last_failed_extraction = {
                     "doc_id": result.get("doc_id"),
-                    "title": task.get("current_doc", ""),
+                    "title": result["title"],
                     "error": result.get("error", ""),
                     "task_id": task_id,
                     "at": datetime.now(timezone.utc).isoformat(),
@@ -468,23 +478,24 @@ async def _run_reindex_documents_task(
         progress_cb("init", {"total_docs": total_docs})
         results = []
         for doc_id, deleting in [(d, True) for d in delete_ids] + [(d, False) for d in doc_ids]:
+            title = f"Removing stale document #{doc_id}" if deleting else f"Reindexing document #{doc_id}"
             if cancel_event.is_set():
                 result = {"doc_id": doc_id, "status": "skipped", "reason": "cancelled"}
             elif deleting:
-                progress_cb("current", {"title": f"Removing stale document #{doc_id}"})
+                progress_cb("current", {"doc_id": doc_id, "title": title})
                 try:
                     result = await purge_stale_document(doc_id, held=doc_id in (held_ids or set()))
                 except Exception as e:
                     logger.error("Failed to remove stale drift doc %s: %s", doc_id, e, exc_info=True)
                     result = {"doc_id": doc_id, "status": "error", "error": str(e)}
             else:
-                progress_cb("current", {"title": f"Reindexing document #{doc_id}"})
+                progress_cb("current", {"doc_id": doc_id, "title": title})
                 try:
                     result = await reindex_document(doc_id)
                 except Exception as e:
                     logger.error("Failed to reindex document %s: %s", doc_id, e, exc_info=True)
                     result = {"doc_id": doc_id, "status": "error", "error": str(e)}
-            progress_cb("result", result)
+            report_document_result(progress_cb, result, title)
             results.append(result)
 
         # A targeted repair does not inspect all source modifications and
@@ -1805,22 +1816,26 @@ async def get_logs(limit: int = 100, level: str = None, since: str = None):
 @app.get("/logs/stream")
 async def stream_logs():
     """SSE endpoint for real-time log streaming."""
-    queue: asyncio.Queue = asyncio.Queue()
-    _log_listeners.append(queue)
+    lines = deque(maxlen=_log_buffer.maxlen)
+    ready = asyncio.Event()
+    listener = (asyncio.get_running_loop(), lines, ready)
+    _log_listeners.append(listener)
 
     async def event_generator():
         try:
             while True:
+                if lines:
+                    yield f"data: {json.dumps(lines.popleft())}\n\n"
+                    continue
+                ready.clear()
                 try:
-                    line = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    await asyncio.wait_for(ready.wait(), timeout=15.0)
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
-                    continue
-                yield f"data: {json.dumps(line)}\n\n"
         except asyncio.CancelledError:
             pass
         finally:
-            if queue in _log_listeners:
-                _log_listeners.remove(queue)
+            if listener in _log_listeners:
+                _log_listeners.remove(listener)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

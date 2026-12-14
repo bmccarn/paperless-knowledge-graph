@@ -26,7 +26,7 @@ await context.addInitScript(() => {
   };
   const clearRect = proto.clearRect;
   proto.clearRect = function (...args) {
-    if (this.canvas.isConnected) { window.__frame = {}; window.__strokes = []; }
+    if (this.canvas.isConnected) { window.__frame = {}; window.__strokes = []; window.__focusRing = null; }
     return clearRect.apply(this, args);
   };
   const moveTo = proto.moveTo;
@@ -45,6 +45,9 @@ await context.addInitScript(() => {
   }
   const stroke = proto.stroke;
   proto.stroke = function (...args) {
+    if (this.canvas.isConnected && args.length && this.getLineDash().join() === '4,3') {
+      window.__focusRing = screen(this, 0, 0);
+    }
     const current = path.get(this);
     if (this.canvas.isConnected && !args.length && current?.end) window.__strokes.push({ ...current, dash: this.getLineDash().length > 0 });
     return stroke.apply(this, args);
@@ -140,15 +143,39 @@ try {
   assert.deepEqual(await group.getByRole('button').allInnerTexts().then(rows => rows.map(row => row.split('\n')[0])),
     ['Harbor Mutual Insurance', '2019 Subaru Outback', '1 Apr 2026', '1 Oct 2026'], 'Strongest first');
   // Labels on a selection are optional where they would overlap, as for the focus links.
-  await page.waitForFunction(() => ['ISSUED_BY · 5 docs', 'COVERS · 3 docs', 'EFFECTIVE_FROM · 2 docs', 'EXPIRES_ON · 1 doc']
+  await page.waitForFunction(() => ['Issued by · 5 docs', 'Covers · 3 docs', 'Effective from · 2 docs', 'Expires on · 1 doc']
     .filter(text => window.__frame[text]).length >= 2);
+  const selectedFrame = await page.evaluate(() => window.__frame);
+  assert.ok(near(second.frame['Rowan Vale'], selectedFrame['Rowan Vale']), 'Selecting a visible neighbor preserves the camera');
+  const evidenceShelf = page.getByRole('region', { name: /^Evidence · / });
+  await evidenceShelf.getByText('Rowan Vale', { exact: true }).waitFor();
+  assert.equal(await evidenceShelf.locator('a[data-marked]').count(), 6, 'The selected neighbor pins its records within the named focus collection');
+  assert.equal(await evidenceShelf.locator('#evidence-shelf-scope').innerText(), 'Rowan Vale · 6 highlighted');
+  const direct = inspector.getByRole('button', { name: /^Rowan Vale 6 docs .*Incoming · Covers/ });
+  await direct.waitFor();
+  await page.mouse.move(box.x + 10, box.y + 10);
+  await page.getByText('Policy HM-2208 (auto) · Insurance policy', { exact: true }).waitFor({ state: 'hidden' });
   await page.screenshot({ path: path.join(artifacts, 'cross-links-selected-neighbor.png') });
+  // The direct row names the focus from the policy's perspective. It must still trace the policy.
+  const ring = async () => (await page.waitForFunction(() => window.__focusRing)).jsonValue();
+  await direct.hover();
+  assert.ok(near(await ring(), policy), 'Hovering the direct link keeps the ring on the selected policy');
+  await page.mouse.move(box.x + 10, box.y + 10);
+  await page.waitForFunction(() => !window.__focusRing);
+  await direct.focus();
+  assert.ok(near(await ring(), policy), 'Focusing the direct link keeps the ring on the selected policy');
   await group.getByRole('button').first().focus();
+  await page.waitForFunction(() => {
+    const at = window.__focusRing, other = window.__frame['Harbor Mutual Insurance'];
+    return at && other && Math.hypot(at.x - other.x, at.y - other.y) < 1;
+  });
   await page.keyboard.press('Enter');
   await page.waitForURL(url => url.searchParams.get('sel') === 'nb-coverage-0~ISSUED_BY~nb-money-0');
   const linkHeading = inspector.getByRole('heading', { level: 2 });
   const title = 'Policy HM-2208 (auto) issued by Harbor Mutual Insurance';
   await linkHeading.filter({ hasText: 'issued by' }).waitFor();
+  await evidenceShelf.getByText('Selected link', { exact: true }).waitFor();
+  assert.equal(await evidenceShelf.locator('a[data-marked]').count(), 5);
   assert.equal((await linkHeading.innerText()).replace(/\s+/g, ' '), title);
   await inspector.getByRole('heading', { name: 'Synthetic archive 217', exact: true }).waitFor();
   await page.reload();
@@ -223,7 +250,7 @@ try {
   // A focus with one neighbor sends no request, which the route would refuse.
   requested.length = 0;
   await page.goto(`${base}/graph?focus=nb-renewal`);
-  await page.getByText('Renewal notice 2026: 1 links in 1 families.', { exact: true }).waitFor();
+  await page.getByText('Renewal notice 2026: 1 link in 1 family.', { exact: true }).waitFor();
   await page.getByText('No links between these neighbors.', { exact: true }).waitFor();
   await page.waitForTimeout(500);
   assert.equal(requested.length, 0);

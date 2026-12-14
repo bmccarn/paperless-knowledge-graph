@@ -1,3 +1,5 @@
+import asyncio
+import copy
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +15,68 @@ from app.query_quality import heuristic_plan
 class QueryPathTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.engine = object.__new__(query.QueryEngine)
+
+    def test_later_queries_preserve_best_chunk_scores_and_graph_discovery_without_mutating_inputs(self):
+        first = {'vector_results': [{'document_id': 1, 'similarity': .1}, {'document_id': 2, 'similarity': .8}],
+                 'keyword_results': [{'document_id': 1, 'rank_score': .2}]}
+        next_round = {'vector_results': [{'document_id': 1, 'similarity': .9},
+                                         {'document_id': 2, 'similarity': .1, '_source': 'graph_driven'}],
+                      'keyword_results': [{'document_id': 1, 'rank_score': 1.0},
+                                          {'document_id': 1, 'chunk_index': 1, 'rank_score': .7}]}
+        original = copy.deepcopy((first, next_round))
+        for left, right in ((first, next_round), (next_round, first)):
+            merged = self.engine._merge_context(left, right)
+            self.assertEqual([r['similarity'] for r in merged['vector_results']], [.9, .8])
+            self.assertEqual(merged['vector_results'][1]['_source'], 'graph_driven')
+            self.assertEqual([r['rank_score'] for r in merged['keyword_results']], [1., .7])
+            self.assertEqual((first, next_round), original)
+
+    def test_sources_retain_the_reranked_excerpt_and_document_order(self):
+        chunks = [{'document_id': 7, 'chunk_index': 0, 'content': 'Superseded schedule', 'similarity': .95},
+                  {'document_id': 7, 'chunk_index': 1, 'content': 'Orchid premium', 'similarity': .6},
+                  {'document_id': 2, 'content': 'Other schedule', 'similarity': .85}]
+        sources = self.engine._build_sources({'vector_results': chunks}, 'Orchid premium')
+        self.assertEqual([r['document_id'] for r in sources], [7, 2])
+        self.assertEqual(sources[0]['excerpt'], 'Orchid premium')
+        self.assertEqual(sources[0]['excerpt_count'], 2)
+        self.assertAlmostEqual(sources[0]['similarity'], .7 * .6)
+
+    def test_document_boosts_need_complete_terms(self):
+        for question, kind, real in [('first', 'government_tax', 'IRS'), ('living', 'registration', 'VIN'),
+                                     ('collaboration', 'medical_lab', 'labs'), ('care', 'vehicle', 'car')]:
+            row = {'document_id': 1, 'doc_type': kind, 'similarity': .8, 'content': ''}
+            self.assertAlmostEqual(self.engine._merge_and_rank([row], [], question)[0]['rerank_score'], .56)
+            self.assertGreater(self.engine._merge_and_rank([row], [], real)[0]['rerank_score'], .56)
+
+    def test_full_document_search_keeps_short_codes_and_late_matches(self):
+        for question, wrong, right in [('W-2', 'Other income', 'W2'), ('VA', 'available', 'VA'),
+                                       ('VIN', 'Living room', 'VIN'), ('K1', 'Overview', 'K-1'),
+                                       ('Orchid', 'General', 'Orchid'), ('Müller', 'LLER', 'Müller'),
+                                       ('青空商店', 'Other merchant', '青空商店'), ('София', 'Other city', 'София')]:
+            chunks = [wrong] * 150 + [right]
+            self.assertEqual(self.engine._rank_full_document_chunks(question, chunks)[0], (150, right), question)
+        for form in ('W-2', 'K-1', 'K1s', '1099s'):
+            self.assertTrue(self.engine._requires_latest_check(f'Where is my {form}?'), form)
+            row = {'document_id': 1, 'doc_type': 'tax', 'similarity': .8, 'content': ''}
+            self.assertGreater(self.engine._merge_and_rank([row], [], form)[0]['rerank_score'], .56, form)
+
+    async def test_light_search_joins_all_four_overlapping_lookups_in_their_own_channels(self):
+        ready = asyncio.Barrier(4)
+
+        def search(value):
+            async def run(*args, **kwargs):
+                await ready.wait()
+                return [value]
+            return run
+
+        with (patch.object(self.engine, '_cached_vector_search', search(1)),
+              patch.object(query.embeddings_store, 'keyword_search', search(2)),
+              patch.object(query.embeddings_store, 'entity_vector_search', search(3)),
+              patch.object(query.embeddings_store, 'entity_keyword_search', search(4))):
+            async with asyncio.timeout(1):
+                result = await self.engine._retrieve_light('question')
+        self.assertEqual([result[k] for k in ['vector_results', 'keyword_results', 'entity_results', 'entity_kw_results']],
+                         [[1], [2], [3], [4]])
 
     async def test_subgraph_seeds_keep_first_match_order_then_document_neighbors(self):
         ids = [f'entity-{n:02d}' for n in range(20)]
@@ -75,6 +139,24 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.engine._is_broad_query('A complete list of doors and windows'))
         self.assertFalse(self.engine._is_broad_query('Does the total exceed 1,000?'))
 
+    async def test_graph_routing_uses_complete_words_and_keeps_plurals_and_phrases(self):
+        choose = self.engine._get_relevant_entity_types
+        for question in ('Please show the first available update', 'Collaboration', 'care',
+                         'flowers', 'the whole file', 'disclaimer', 'modeling'):
+            self.assertEqual(await choose(question), [], question)
+        for question, expected in (
+            ('bank statements', {'FinancialItem', 'Contract'}),
+            ('updated policies', {'InsurancePolicy'}),
+            ('expenses for utilities', {'FinancialItem', 'Contract'}),
+            ('bloodwork and diagnoses', {'MedicalResult', 'Condition'}),
+            ('addresses for these companies', {'Location', 'Address', 'Organization'}),
+            ('who signed the leases?', {'Person', 'Contract', 'DocumentRef'}),
+            ('test\nresults from the VA', {'MedicalResult', 'Condition'}),
+            ('vehicle serial numbers', {'Product', 'System'}),
+            ('assigned service records', {'DateEvent', 'Event'}),
+        ):
+            self.assertEqual(set(await choose(question)), expected, question)
+
     async def test_graph_inventory_and_payment_followup(self):
         self.assertEqual(await self.engine._get_relevant_entity_types('hallway'), [])
         self.assertIn('MedicalResult', await self.engine._get_relevant_entity_types('all'))
@@ -82,6 +164,8 @@ class QueryPathTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.engine, '_synthesize_with_gaps', AsyncMock(return_value={})),
             patch.object(self.engine, '_retrieve_light', AsyncMock(return_value={})) as retrieve,
         ):
+            await self.engine._gap_review('All my billiard receipts', {}, [], 'deep', broad=True)
+            retrieve.assert_not_awaited()
             await self.engine._gap_review('All my payments', {}, [], 'deep', broad=True)
         followup = retrieve.await_args.args[0]
         self.assertIn('current monthly payment', followup)

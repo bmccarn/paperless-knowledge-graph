@@ -139,6 +139,14 @@ export async function runGate({ base, artifacts, errors, archive, relationships,
       // Only frames at a new camera position count; a redraw without movement does not.
       rates[kind] = Math.round(moved * 10000 / ms) / 10;
     }
+    // After gestures the final, fitted frame must still contain every native segment.
+    await p.evaluate(() => { window.__record = true; window.__overviewFrame.segments = []; });
+    await p.getByRole('button', { name: 'Fit view' }).click();
+    await p.waitForFunction(count => window.__overviewFrame.segments.length >= count, paths);
+    await p.waitForTimeout(600);
+    const restored = await p.evaluate(() => new Set(window.__overviewFrame.segments.map(segment => segment.flat().map(n => n.toFixed(1)).join(','))).size);
+    assert.equal(restored, paths, 'the settled map redraws all distinct lines after a gesture');
+    await p.screenshot({ path: path.join(artifacts, `${archive}-fit.png`) });
     const renderer = await p.evaluate(() => {
       const gl = document.createElement('canvas').getContext('webgl');
       const info = gl?.getExtension('WEBGL_debug_renderer_info');

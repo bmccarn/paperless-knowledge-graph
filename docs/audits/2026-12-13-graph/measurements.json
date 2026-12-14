@@ -1,0 +1,86 @@
+{
+  "base": "60ead051e03489c6b03a6ba6e6d5e4de31b61240",
+  "description": "All inputs are synthetic. Function values are three run medians or three individual peak readings. For requests, take the first two readings as warmups. Each pair shares the same list index. The base runs first at even indices starting at zero.",
+  "functions": {
+    "graph/rank/median_ms": {
+      "base": [13.24, 12.899, 11.767],
+      "revised": [1.36, 1.559, 1.654]
+    },
+    "graph/place/median_ms": {
+      "base": [9.137, 11.185, 10.265],
+      "revised": [1.84, 3.285, 1.584]
+    },
+    "graph/expand/median_ms": {
+      "base": [119.801, 115.864, 105.6],
+      "revised": [4.026, 5.616, 5.132]
+    },
+    "graph/labels/median_ms": {
+      "base": [0.771, 0.759, 0.735],
+      "revised": [0.335, 0.332, 0.332]
+    },
+    "graph/monthly/median_ms": {
+      "base": [4.976, 9.035, 9.019],
+      "revised": [0.488, 0.483, 0.462]
+    },
+    "backend/relationships/first/median_ms": {
+      "base": [87.218, 86.715, 84.295],
+      "revised": [55.387, 55.672, 57.189]
+    },
+    "backend/relationships/first/peak_kib": {
+      "base": [10001, 10001, 10001],
+      "revised": [1704, 1704, 1704]
+    },
+    "backend/relationships/after_5000/median_ms": {
+      "base": [89.725, 87.295, 89.131],
+      "revised": [55.318, 55.412, 55.242]
+    },
+    "backend/relationships/after_5000/peak_kib": {
+      "base": [10002, 10002, 10002],
+      "revised": [1725, 1725, 1725]
+    },
+    "backend/batch/median_ms": {
+      "base": [152.167, 139.268, 174.312],
+      "revised": [17.887, 17.78, 18.124]
+    },
+    "backend/batch/peak_kib": {
+      "base": [14579, 14579, 14579],
+      "revised": [1961, 1961, 1961]
+    },
+    "backend/retrieval/merge/median_ms": {
+      "base": [1.037, 1.026, 1.024],
+      "revised": [0.226, 0.232, 0.223]
+    },
+    "backend/retrieval/rank/median_ms": {
+      "base": [79.294, 78.335, 78.353],
+      "revised": [25.692, 26.345, 26.069]
+    },
+    "backend/retrieval/full_text/median_ms": {
+      "base": [75.794, 72.696, 78.35],
+      "revised": [65.88, 67.403, 66.704]
+    },
+    "backend/retrieval/light_mock/median_ms": {
+      "base": [40.926, 40.862, 40.953],
+      "revised": [10.451, 10.497, 10.446]
+    }
+  },
+  "requests_ms": {
+    "hub": {
+      "base": [1606.201, 1354.174, 1439.299, 1654.18, 1664.061, 1464.232, 1206.821, 1462.946, 1173.504, 1197.834, 1401.697, 1667.533, 1639.665, 1374.686, 1738.909, 1663.584],
+      "revised": [528.562, 151.205, 102.683, 129.982, 138.712, 123.905, 141.68, 137.361, 133.447, 97.596, 133.643, 118.88, 171.972, 146.47, 170.427, 175.881],
+      "response_bytes": 6569,
+      "sha256": "1aa73802357db13ba7e0a3efe3fe5b04bd67234fed9c1569b66b0841acfa9503"
+    },
+    "example": {
+      "base": [39.213, 51.189, 40.264, 39.237, 39.695, 35.411, 40.687, 40.111, 34.382, 40.611, 41.257, 42.136, 40.995, 34.318, 48.973, 37.617],
+      "revised": [47.158, 47.023, 48.303, 32.674, 43.965, 44.654, 43.43, 43.378, 45.546, 44.978, 44.338, 42.975, 46.072, 39.128, 42.036, 40.656],
+      "response_bytes": 2913,
+      "sha256": "0c4ec8a173461cedfb7f1eabc354d4b11dfec75408408946d5f682c23fcf26af"
+    },
+    "overview": {
+      "base": [648.41, 441.64, 415.36, 415.76, 408.3, 443.0, 475.31, 385.99, 471.18, 421.37, 481.36, 521.11, 345.54, 408.19, 428.04, 365.15],
+      "revised": [430.16, 294.4, 478.33, 271.25, 206.86, 242.24, 265.41, 278.72, 260.76, 267.62, 237.32, 318.27, 303.73, 232.36, 244.24, 246.42],
+      "response_bytes": 711619,
+      "sha256": "7428f7964454ea71b2d0ec20bb9423ffacb3792c6c19c1bfa10af39c46af43af"
+    }
+  }
+}

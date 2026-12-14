@@ -18,6 +18,10 @@ export const typeWords = (type: string) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
+/** Relative to the entity whose inspector or facts are open. */
+export const directedType = (link: SummaryLink) =>
+  link.direction === "in" ? `Incoming · ${typeWords(link.type)}` : typeWords(link.type);
+
 /** "Supported", "Inferred", or "Stated in X, inferred in Y" for a mixed link. */
 export function supportText(link: Pick<SummaryLink, "support_state" | "stated_count" | "inferred_count">): string {
   if (link.support_state === "mixed") return `Stated in ${link.stated_count}, inferred in ${link.inferred_count}`;
@@ -25,6 +29,9 @@ export function supportText(link: Pick<SummaryLink, "support_state" | "stated_co
 }
 
 export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+export const hiddenLinksText = (total: number) =>
+  total === 1 ? "Your filters hide the only link." : `Your filters hide all ${total} links.`;
 
 /** A quote split for marking the link's end names; a name under 3 characters would mark letters all over the quote. */
 export const quoteParts = (quote: string, names: string[]) => markTerms(quote, names.filter(name => name.trim().length >= 3));
@@ -41,8 +48,11 @@ export function lowestConfidence(link: Pick<SummaryLink, "records">): number | n
 export interface SummaryDocument { id: number; title: string; date: string | null; doc_type: string | null }
 
 /** The summary's documents, newest first; undated last; then title and id, so equal dates keep one order. */
-export function documentsByDate(summary: NodeSummary): SummaryDocument[] {
-  return Object.entries(summary.documents)
+export function documentsByDate(summary: Pick<NodeSummary, "documents">, records?: SummaryLink["records"]): SummaryDocument[] {
+  const entries = records
+    ? [...new Set(records.map(record => record.doc_id))].filter(id => summary.documents[id]).map(id => [id, summary.documents[id]] as const)
+    : Object.entries(summary.documents);
+  return entries
     .map(([id, doc]) => ({ id: Number(id), title: doc.title || "Untitled document", date: doc.date, doc_type: doc.doc_type }))
     .sort((a, b) => (b.date || "").localeCompare(a.date || "") || a.title.localeCompare(b.title) || a.id - b.id);
 }
@@ -58,13 +68,19 @@ export function supportSummary(summary: NodeSummary): string {
   return `${seen}${span}${inferred ? ` ${plural(inferred, "link")} ${inferred === 1 ? "is" : "are"} inferred.` : ""}`;
 }
 
-const latest = (summary: NodeSummary, link: SummaryLink) =>
-  link.records.map(record => summary.documents[String(record.doc_id)]?.date || "").sort().pop() || "";
-
 /** Rank links like the canvas: supporting documents, then latest document date, then name and key. */
 export function rankLinks(summary: NodeSummary, links: SummaryLink[]): SummaryLink[] {
-  return [...links].sort((a, b) => b.records.length - a.records.length || latest(summary, b).localeCompare(latest(summary, a))
-    || a.neighbor.name.localeCompare(b.neighbor.name) || a.key.localeCompare(b.key));
+  // Compute each date once. Sorting a hub otherwise walks the same records on every comparison.
+  return links.map(link => {
+    let latest = "";
+    for (const record of link.records) {
+      const date = summary.documents[record.doc_id]?.date;
+      if (date && date > latest) latest = date;
+    }
+    return { link, latest };
+  }).sort((a, b) => b.link.records.length - a.link.records.length || b.latest.localeCompare(a.latest)
+    || a.link.neighbor.name.localeCompare(b.link.neighbor.name) || a.link.key.localeCompare(b.link.key))
+    .map(item => item.link);
 }
 
 export interface FamilyGroup { family: string; name: string; links: SummaryLink[]; inferred: number }
@@ -75,7 +91,9 @@ export function linksByFamily(summary: NodeSummary): FamilyGroup[] {
   const groups = new Map<string, SummaryLink[]>();
   for (const link of drawableLinks(summary)) {
     const family = order.includes(link.family) ? link.family : "other";
-    groups.set(family, [...(groups.get(family) ?? []), link]);
+    const links = groups.get(family) ?? [];
+    links.push(link);
+    groups.set(family, links);
   }
   return FAMILIES.filter(([key]) => groups.has(key)).map(([family, name]) => {
     const links = rankLinks(summary, groups.get(family)!);

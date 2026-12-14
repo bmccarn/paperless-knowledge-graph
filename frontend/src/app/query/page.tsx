@@ -1,5 +1,6 @@
 "use client";
 
+import { ArchiveIllustration } from "@/components/archive-illustration";
 import { PageTitle } from "@/components/page-title";
 import { TimelineDates, TimelineEvent, TimelineReceipt } from "@/components/timeline-dates";
 import { QuestionCoverage, QuestionCoverageReceipt } from "@/components/question-coverage";
@@ -36,6 +37,10 @@ import {
   deleteConversation, getModels, generateTitle, usePaperlessUrl, ModelInfo} from "@/lib/api";
 import {
   Send,
+  ArrowUpRight,
+  House,
+  Receipt,
+  ShieldCheck,
   Loader2,
   History,
   Copy,
@@ -901,7 +906,7 @@ function QueryContent() {
 
       {/* Chat area */}
       <div className="flex-1 flex flex-col min-w-0">
-        <div className="flex-none border-b px-3 md:px-4 py-2.5 flex items-center justify-between bg-card/50 backdrop-blur-sm">
+        <div className="flex flex-none items-center justify-between border-b bg-surface px-3 py-3 md:px-6">
           <div className="flex items-center gap-2">
             {/* Mobile: show history button */}
             <Button variant="ghost" size="icon" className="md:hidden" aria-label="Open conversations" onClick={() => setShowHistory(true)}>
@@ -933,12 +938,22 @@ function QueryContent() {
               </Alert>
             )}
             {messages.length === 0 && !loading && !missing && (
-              <div className="py-8 md:py-12 space-y-6">
-                <p className="page-title">Ask a question about your documents.</p>
-                <div className="flex flex-col items-start gap-2">
-                  {/* Calling updateInput here makes the React Compiler lint flag handleSubmit's Date.now() calls as render-time. */}
-                  {["What are my current insurance policies?", "What tax documents do I have for this year?", "Show home-related documents by date."].map(question =>
-                    <Button key={question} variant="outline" className="h-auto min-h-11 whitespace-normal text-left justify-start" onClick={() => { setInput(question); writeDraft(activeConversation.current ?? "", question); textareaRef.current?.focus(); }}>{question}</Button>)}
+              <div className="mx-auto max-w-[520px] py-2 md:py-5">
+                <ArchiveIllustration className="mx-auto mb-4 w-52 md:w-72 [@media(max-height:700px)]:hidden" />
+                <p className="page-title text-center">Ask a question about your documents.</p>
+                <div className="mt-5 divide-y divide-border border-y">
+                  {/* Suggestions fill the draft. Only the composer submits it. */}
+                  {([
+                    ["What are my current insurance policies?", ShieldCheck, "var(--cat-agree)"],
+                    ["What tax documents do I have for this year?", Receipt, "var(--cat-money)"],
+                    ["Show home-related documents by date.", House, "var(--cat-place)"],
+                  ] as const).map(([question, Icon, color]) =>
+                    <button key={question} type="button" className="group flex min-h-14 w-full items-center gap-3 px-2 py-2 text-left copy-14 hover:bg-raised"
+                      onClick={() => { setInput(question); writeDraft(activeConversation.current ?? "", question); textareaRef.current?.focus(); }}>
+                      <Icon aria-hidden className="size-[18px] shrink-0" style={{ color }} />
+                      {question}
+                      <ArrowUpRight aria-hidden className="ml-auto size-4 shrink-0 text-fg-subtle group-hover:text-ink" />
+                    </button>)}
                 </div>
               </div>
             )}
@@ -1040,7 +1055,7 @@ function QueryContent() {
         </div>
 
         {/* Input */}
-        <div ref={composerRef} className="flex-none border-t p-3 md:p-4 bg-card/50 backdrop-blur-sm">
+        <div ref={composerRef} className="flex-none border-t bg-surface p-3 md:px-6 md:py-4">
           <div className="max-w-3xl min-[1180px]:max-w-[996px] mx-auto space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="question" className="label-14 shrink-0">Ask a question</label>

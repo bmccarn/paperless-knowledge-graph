@@ -336,7 +336,7 @@ const extraStates = [
     } },
   // The mixed link selected from the inspector: "Stated in 1, inferred in 1" and its documents.
   { name: "graph-neighborhood-link", route: "/graph?focus=nb-renewal&tab=graph", state: "selected-link",
-    ready: page => page.getByText("Renewal notice 2026: 1 links in 1 families.", { exact: false }), prepare: async page => {
+    ready: page => page.getByText("Renewal notice 2026: 1 link in 1 family.", { exact: false }), prepare: async page => {
       await graphReady(page);
       // On a phone the inspector opens with a selection: select the focus first.
       if (page.viewportSize().width < 768) {
@@ -402,6 +402,12 @@ for (const state of [gallery, ...mainStates, ...extraStates]) test(`${state.name
   await page.goto(state.route);
   await state.ready(page).waitFor();
   await page.addStyleTag({ content: "*, *::before, *::after { animation: none !important; transition: none !important; backdrop-filter: none !important; scroll-behavior: auto !important; caret-color: transparent !important; }" });
+  if (state.route === gallery.route && state.state) {
+    // Start each overlay from the same scroll position. Automatic scrolling can align its trigger at either edge.
+    const section = state.state === "view-sheet" ? "graph-views" : "overlays-title";
+    await page.evaluate(() => document.fonts.ready);
+    await page.locator(`section[aria-labelledby="${section}"]`).evaluate(el => el.scrollIntoView({ block: "center" }));
+  }
   await state.prepare?.(page);
   if (state.state !== "tooltip") await page.mouse.move(0, 0);
   const graph = (state.name === "graph" && !phoneSize(page)) || state.name.startsWith("graph-neighborhood") || state.name.startsWith("graph-filters") || state.name.startsWith("graph-explore")

@@ -21,15 +21,17 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { StatusLabel } from "@/components/status-label";
+import { ArchiveIllustration } from "@/components/archive-illustration";
+import { documentType } from "@/lib/categories";
 import { TypeDot } from "@/components/kind-shape";
 import { errMsg } from "@/lib/utils";
 import { answerState, type AnswerMessage, type AnswerState } from "@/lib/answer-state";
 import {
-  getStatus, pollWhileVisible, refreshFreshness, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
+  ApiError, getStatus, pollWhileVisible, refreshFreshness, postSync, postReindex, postRepairDrift, getTask, cancelTask, graphSearch,
   listConversations, getConversation, getEntityReviewCandidates, getDocuments,
 } from "@/lib/api";
 import type { FreshnessDocumentRef, FreshnessStatus, HealthyStatusResponse } from "@/lib/types";
-import { ChevronDown, CircleAlert, CircleCheck, CircleX, Search, SkipForward, TriangleAlert } from "lucide-react";
+import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, CircleX, Clock3, FileStack, Map, MessageSquareText, RefreshCw, Search, SkipForward, TriangleAlert, Users } from "lucide-react";
 import { PageTitle } from "@/components/page-title";
 import { taskFailureMessage } from "@/lib/task-failure";
 
@@ -144,13 +146,13 @@ async function recentAnswers(): Promise<RecentAnswer[]> {
   });
 }
 
-function Column({ title, value, error, onRetry, children }: {
-  title: string; value: unknown; error: string; onRetry: () => void; children: ReactNode;
+function Column({ title, icon: Icon, value, error, onRetry, children }: {
+  title: string; icon: typeof Search; value: unknown; error: string; onRetry: () => void; children: ReactNode;
 }) {
   const id = `${title.toLowerCase().replace(/\s+/g, "-")}-title`;
   return (
     <section aria-labelledby={id} aria-busy={value === undefined} className="min-w-0 space-y-3 border-t border-border pt-3">
-      <h2 id={id} className="heading-16">{title}</h2>
+      <h2 id={id} className="flex items-center gap-2 heading-16"><Icon aria-hidden className="size-[18px] text-ink" />{title}</h2>
       {value === undefined ? (
         <div className="space-y-2">{[0, 1, 2].map((row) => <Skeleton key={row} className="h-5" />)}</div>
       ) : value === null ? (
@@ -172,6 +174,8 @@ export default function DashboardPage() {
   const [taskProgress, setTaskProgress] = useState<TaskProgress | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const requests = useRef({ search: 0, overview: 0 });
   const [confirm, setConfirm] = useState<"reindex" | "repair" | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [checking, setChecking] = useState(false);
@@ -205,11 +209,12 @@ export default function DashboardPage() {
   };
 
   const loadOverview = useCallback(() => {
+    const version = ++requests.current.overview;
     Promise.allSettled([
       recentAnswers(),
       getEntityReviewCandidates(DUPLICATE_LIMIT),
       getDocuments("", "", 0, 1),
-    ]).then(([answers, duplicates, documents]) => setOverview({
+    ]).then(([answers, duplicates, documents]) => version === requests.current.overview && setOverview({
       answers: answers.status === "fulfilled" ? answers.value : null,
       duplicates: duplicates.status === "fulfilled" ? duplicates.value.candidates.length : null,
       types: documents.status === "fulfilled"
@@ -221,7 +226,9 @@ export default function DashboardPage() {
   useEffect(() => {
     fetchStatus();
     loadOverview();
-    return pollWhileVisible(fetchStatus, 10000);
+    const stop = pollWhileVisible(fetchStatus, 10000);
+    const pending = requests.current;
+    return () => { stop(); pending.search++; pending.overview++; };
   }, [fetchStatus, loadOverview]);
 
   // Select the running task before rendering its controls.
@@ -240,22 +247,16 @@ export default function DashboardPage() {
     }
   }
 
-  useEffect(() => {
-    if (!activeTaskId) return;
-    let active = true;
-    getTask(activeTaskId).then((t) => { if (active) setTaskProgress(t as TaskProgress); }).catch(() => {});
-    return () => { active = false; };
-  }, [activeTaskId]);
-
-  // Poll task progress
+  // The initial read and visibility refreshes can finish out of order. Only
+  // the newest read of this task may update progress or stop polling.
   useEffect(() => {
     if (!activeTaskId) return;
     let latest = 0;
-    const stop = pollWhileVisible(async () => {
+    const readProgress = async () => {
       const mine = ++latest;
       try {
         const t = await getTask(activeTaskId);
-        if (mine !== latest) return; // a newer read started, for example on returning to the tab
+        if (mine !== latest) return;
         setTaskProgress(t as TaskProgress);
         if (t.status === "completed" || t.status === "failed" || t.status === "cancelled") {
           stop();
@@ -263,14 +264,25 @@ export default function DashboardPage() {
           setOverview({});
           loadOverview();
         }
-      } catch {
-        if (mine !== latest) return;
+      } catch (error) {
+        // Keep progress through a temporary outage. A missing task can no longer be polled.
+        if (mine !== latest || !(error instanceof ApiError && error.status === 404)) return;
         stop();
+        setStatus(previous => {
+          if (!previous) return previous;
+          const tasks = { ...previous.active_tasks };
+          delete tasks[activeTaskId];
+          return { ...previous, active_tasks: tasks };
+        });
         setActiveTaskId(null);
         setTaskProgress(null);
+        showToast("The task is no longer available. Check the index status.");
+        fetchStatus();
       }
-    }, 2000);
-    return stop;
+    };
+    const stop = pollWhileVisible(readProgress, 2000);
+    void readProgress();
+    return () => { latest++; stop(); };
   }, [activeTaskId, fetchStatus, loadOverview]);
 
   // Follow new log lines only while the log is scrolled to the bottom. Scroll the log itself, never the page.
@@ -316,19 +328,25 @@ export default function DashboardPage() {
   };
 
   const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
+    const query = searchQuery.trim();
+    if (!query || searching) return;
+    const version = ++requests.current.search;
     setSearching(true);
+    setSearchFailed(false);
     try {
-      const data = await graphSearch(searchQuery);
-      if (data.results?.length > 0) {
-        router.push(`/graph?q=${encodeURIComponent(searchQuery)}`);
-      } else {
-        router.push(`/query?q=${encodeURIComponent(searchQuery)}`);
+      const data = await graphSearch(query, undefined, 1);
+      if (version !== requests.current.search) return;
+      if (!Array.isArray(data.results)) {
+        setSearchFailed(true);
+        return;
       }
+      const route = data.results.length ? "/graph" : "/query";
+      router.push(`${route}?q=${encodeURIComponent(query)}`);
     } catch {
-      router.push(`/query?q=${encodeURIComponent(searchQuery)}`);
+      // Only an actual empty result may pass the query to Ask for submission.
+      if (version === requests.current.search) setSearchFailed(true);
     } finally {
-      setSearching(false);
+      if (version === requests.current.search) setSearching(false);
     }
   };
 
@@ -391,7 +409,12 @@ export default function DashboardPage() {
           <Search aria-hidden className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-fg-muted" strokeWidth={1.75} />
           <Input
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              requests.current.search++;
+              setSearching(false);
+              setSearchFailed(false);
+              setSearchQuery(e.target.value);
+            }}
             placeholder="Search the knowledge graph..."
             aria-label="Search the knowledge graph"
             className="pl-9"
@@ -403,10 +426,32 @@ export default function DashboardPage() {
       </form>
     </header>
 
-    <p className="heading-16 max-w-(--measure)">
-      The archive holds {status.graph.documents.toLocaleString()} documents and {status.graph.entities.toLocaleString()} entities.{" "}
-      {indexAge(status.last_sync)}
-    </p>
+    {searchFailed && <Alert variant="destructive">
+      <CircleX aria-hidden />
+      <AlertTitle>The graph search failed.</AlertTitle>
+      <AlertDescription className="flex items-center gap-3">
+        Your search was not sent to Ask.
+        <Button size="sm" variant="outline" onClick={handleSearch}>Retry</Button>
+      </AlertDescription>
+    </Alert>}
+
+    <section aria-label="Archive summary" className="relative isolate flex items-center justify-between gap-4 overflow-hidden rounded-lg border border-border bg-surface px-4 py-5 md:px-8 md:py-7">
+      <div className="min-w-0">
+        <p className="max-w-[30ch] text-balance font-(family-name:--font-geist-serif-regular) text-[24px] leading-tight tracking-[-0.02em] tabular-nums md:text-[32px] xl:text-[36px]">
+          The archive holds <span className="text-ink">{status.graph.documents.toLocaleString()}</span> documents and <span className="text-ink">{status.graph.entities.toLocaleString()}</span> entities.
+        </p>
+        <p className="mt-3 flex items-center gap-2 label-13 text-fg-muted">
+          <Clock3 aria-hidden className="size-4 shrink-0" />{indexAge(status.last_sync)}
+        </p>
+        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Button asChild><Link href="/graph"><Map />Explore graph</Link></Button>
+          <Link href="/documents" className="inline-flex min-h-11 items-center gap-1.5 label-13 font-medium text-ink hover:underline">
+            Documents<ArrowRight aria-hidden className="size-4" />
+          </Link>
+        </div>
+      </div>
+      <ArchiveIllustration className="hidden w-[42%] max-w-[448px] shrink-0 md:block" />
+    </section>
 
     {freshness?.refresh_due && (
       <p className="label-13 flex flex-wrap items-center gap-x-3 gap-y-1 text-fg-muted">
@@ -462,7 +507,7 @@ export default function DashboardPage() {
     )}
 
     <div className="grid gap-2 sm:flex sm:flex-wrap">
-      <Button onClick={handleSync} disabled={isRunning} loading={isRunning && activeTaskType === "Sync"}>Sync new documents</Button>
+      <Button onClick={handleSync} disabled={isRunning} loading={isRunning && activeTaskType === "Sync"} variant="outline"><RefreshCw />Sync new documents</Button>
       <Button variant="outline" onClick={(e) => { opener.current = e.currentTarget; setConfirm("repair"); }} disabled={isRunning} loading={isRunning && activeTaskType === "Repair drift"}>Repair drift</Button>
       <Button variant="outline" onClick={(e) => { opener.current = e.currentTarget; setConfirm("reindex"); }} disabled={isRunning} loading={isRunning && activeTaskType === "Full reindex"}>Full reindex</Button>
     </div>
@@ -518,7 +563,7 @@ export default function DashboardPage() {
                   )}
                   <span className="min-w-0 truncate">{r.title || `Document #${r.doc_id}`}</span>
                   {r.status === "processed" && r.entities !== undefined && (
-                    <span className="ml-auto shrink-0 tabular-nums">{r.entities} entities</span>
+                    <span className="ml-auto shrink-0 tabular-nums">{r.entities} {r.entities === 1 ? "entity" : "entities"}</span>
                   )}
                   {r.status === "error" && r.error && (
                     <span className="ml-auto max-w-[160px] shrink-0 truncate text-error">{r.error}</span>
@@ -542,13 +587,15 @@ export default function DashboardPage() {
     )}
 
     <div className="grid gap-6 md:grid-cols-3">
-      <Column title="Recent answers" value={answers} error="Could not load recent answers." onRetry={() => { setOverview({}); loadOverview(); }}>
+      <Column title="Recent answers" icon={MessageSquareText} value={answers} error="Could not load recent answers." onRetry={() => { setOverview({}); loadOverview(); }}>
         {answers?.length ? (
           <ul className="space-y-2">
             {answers.map((answer) => (
-              <li key={answer.id} className="flex items-start gap-3">
-                <StatusLabel status={answer.state} size="sm" className="mt-0.5 w-24 shrink-0" />
-                <span className="min-w-0 line-clamp-2 label-13 text-fg">{answer.question}</span>
+              <li key={answer.id}>
+                <Link href={`/query?conversation=${encodeURIComponent(answer.id)}`} className="flex min-h-11 items-start gap-3 rounded-md py-1.5 hover:bg-raised">
+                  <StatusLabel status={answer.state} size="sm" className="mt-0.5 w-24 shrink-0" />
+                  <span className="min-w-0 line-clamp-2 label-13 text-fg">{answer.question}</span>
+                </Link>
               </li>
             ))}
           </ul>
@@ -558,24 +605,29 @@ export default function DashboardPage() {
           </p>
         )}
       </Column>
-      <Column title="Possible duplicates" value={duplicates} error="Could not load possible duplicates." onRetry={() => { setOverview({}); loadOverview(); }}>
+      <Column title="Possible duplicates" icon={Users} value={duplicates} error="Could not load possible duplicates." onRetry={() => { setOverview({}); loadOverview(); }}>
         {duplicates ? (
           <p className="copy-14 text-fg-muted">
-            <span className="heading-16 text-fg tabular-nums">{duplicates === DUPLICATE_LIMIT ? `${DUPLICATE_LIMIT}+` : duplicates}</span>{" "}
+            <span className="text-lg font-semibold text-fg tabular-nums">{duplicates === DUPLICATE_LIMIT ? `${DUPLICATE_LIMIT}+` : duplicates}</span>{" "}
             {duplicates === 1 ? "pair" : "pairs"} to review.{" "}
-            <Link href="/entities/review" className="text-fg underline underline-offset-4">Review on Entities</Link>
+            <Link href="/entities/review" className="mt-1 flex min-h-11 items-center gap-2 font-medium text-ink hover:underline">
+              Review on Entities<ArrowRight className="size-4" aria-hidden />
+            </Link>
           </p>
         ) : (
           <p className="copy-14 text-fg-muted">No possible duplicates right now.</p>
         )}
       </Column>
-      <Column title="Archive by type" value={types} error="Could not load document types." onRetry={() => { setOverview({}); loadOverview(); }}>
+      <Column title="Archive by type" icon={FileStack} value={types} error="Could not load document types." onRetry={() => { setOverview({}); loadOverview(); }}>
         {types?.length ? (
-          <ul className="space-y-1.5">
+          <ul className="space-y-3">
             {types.map(([type, count]) => (
-              <li key={type} className="flex items-center justify-between gap-3">
+              <li key={type} className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1">
                 <TypeDot type={type} />
                 <span className="label-13 text-fg tabular-nums">{count.toLocaleString()}</span>
+                <span aria-hidden className="col-span-2 h-1.5 overflow-hidden rounded-full bg-raised">
+                  <span className="block h-full rounded-full" style={{ background: documentType(type).color, width: `${100 * count / Math.max(1, types[0][1])}%` }} />
+                </span>
               </li>
             ))}
           </ul>

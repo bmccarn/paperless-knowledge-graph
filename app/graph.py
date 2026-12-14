@@ -36,6 +36,18 @@ def _parsed_graph_date(value: str) -> str | None:
     return None
 
 
+def _collect_link(links: dict, key: str, row, props: dict) -> None:
+    """One directed relationship per key, even when several stored edges supply its evidence."""
+    if key in links:
+        props = merge_support_properties(links[key][1], props)
+    links[key] = (row, props)
+
+
+def _summary_records(records: dict[int, dict]) -> list[dict]:
+    return [{"doc_id": doc_id, "inferred": record["inferred"], "confidence": record.get("confidence")}
+            for doc_id, record in sorted(records.items())]
+
+
 async def source_dates(store, document_ids: list[int]) -> dict[str, str]:
     """Calendar dates for answer sources; a failed lookup omits dates, never the answer."""
     try:
@@ -307,7 +319,11 @@ class GraphStore:
 
     @staticmethod
     def _search_terms(query: str) -> list[str]:
-        return [term for term in re.findall(r"[a-z0-9]+", query.lower()) if len(term) >= 2]
+        # Keep searchable words in every script. W-2 and K-1 would otherwise lose both parts.
+        text = query.lower()
+        terms = [term for term in re.findall(r"[^\W_]+", text) if len(term) >= 2]
+        terms.extend(re.findall(r"\b[^\W_](?:[-/][^\W_])+\b", text))
+        return terms
 
     async def create_document_node(self, paperless_id: int, title: str, doc_type: str,
                                     date: str, content_hash: str,
@@ -586,9 +602,9 @@ class GraphStore:
         if not document_ids:
             return {}
         async with self.driver.session() as session:
-            result = await session.run("""
+            result = await session.run(f"""
                 MATCH (d:Document) WHERE d.paperless_id IN $ids
-                RETURN d.paperless_id AS document_id, coalesce(toString(d.date), '') AS date
+                RETURN d.paperless_id AS document_id, {_DATE_SORT_KEY.replace("n.date", "d.date")} AS date
                 ORDER BY document_id
                 """, ids=document_ids[:500])
             return {row["document_id"]: row["date"] for row in await result.data()}
@@ -994,6 +1010,11 @@ class GraphStore:
                 END AS matched_alias""" if graph_fields else ""
             order = ("evidence_doc_count DESC, toLower(coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '')) ASC"
                      if documents else f"{orders[sort]} {direction.upper()}")
+            if graph_fields and exclude_documents and sort == "relevance":
+                # An entity search can establish a unique name from the first two eligible rows.
+                parameters["name"] = query.strip().lower()
+                order = ("toLower(trim(coalesce(toStringOrNull(n.name), toStringOrNull(n.display_name), ''))) "
+                         "= $name DESC, " + order)
             result = await session.run(match + f"""
                 WITH n, score
                 WHERE $doc_type = '' OR coalesce(toStringOrNull(n.doc_type), 'unknown') = $doc_type
@@ -1017,6 +1038,7 @@ class GraphStore:
                 """
                 MATCH (n) WHERE n.uuid = $uuid OR n.paperless_id = $pid
                 OPTIONAL MATCH (n)-[r]-(m)
+                WITH n, r, m ORDER BY elementId(r)
                 RETURN labels(n) AS labels, properties(n) AS props,
                        collect({rel_type: type(r), direction: CASE WHEN startNode(r) = n THEN 'out' ELSE 'in' END,
                                rel_props: properties(r), neighbor_labels: labels(m),
@@ -1036,53 +1058,64 @@ class GraphStore:
     async def get_overview(self) -> dict:
         """Compact entity map, with undirected pairs and no evidence content."""
         _, owner, _ = await self.get_owner_matches()
+        limit = 8000
+        linked = """EXISTS { (n)-[r]-(m) WHERE NOT m:Document AND m.uuid IS NOT NULL
+                             AND m <> n AND NOT type(r) IN $evidence }"""
         async with self.driver.session() as session:
+            # Send the compact rows in one bounded result. The extra row detects a truncated map.
             result = await session.run(f"""
-                MATCH (n) WHERE NOT n:Document AND n.uuid IS NOT NULL
-                RETURN n.uuid AS id, head(labels(n)) AS label,
-                       coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), '') AS name,
-                       {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
-                       COUNT {{ (n)-[r]-() WHERE NOT type(r) IN $evidence }} AS link_count,
-                       COUNT {{ (n)-[r]-(m) WHERE NOT m:Document AND m.uuid IS NOT NULL
-                               AND m <> n AND NOT type(r) IN $evidence }} AS entity_links,
-                       COUNT {{ (n)--(:Document) }} AS document_links
-            """, evidence=EVIDENCE_TYPES)
-            rows = [dict(row) async for row in result]
-            unlinked = sum(not row["entity_links"] and row["document_links"] > 0 for row in rows)
-            linked = sorted((row for row in rows if row["entity_links"]),
-                            key=lambda row: (-row["link_count"], row["id"]))
-            truncated = len(linked) > 8000
-            nodes = sorted(linked[:8000], key=lambda row: row["id"])
-            indices = {row["id"]: i for i, row in enumerate(nodes)}
-            result = await session.run("""
+                RETURN COLLECT {{
+                    MATCH (n) WHERE NOT n:Document AND n.uuid IS NOT NULL AND {linked}
+                    WITH n, {_LINK_COUNT} AS link_count
+                    ORDER BY link_count DESC, n.uuid LIMIT $take
+                    RETURN [n.uuid, head(labels(n)),
+                            left(coalesce(toStringOrNull(n.name), toStringOrNull(n.title), toStringOrNull(n.display_name), ''), 60),
+                            {_EVIDENCE_DOC_COUNT}, link_count] AS node
+                }} AS nodes, COUNT {{
+                    MATCH (n) WHERE NOT n:Document AND n.uuid IS NOT NULL
+                        AND EXISTS {{ (n)--(:Document) }} AND NOT {linked}
+                }} AS unlinked
+            """, evidence=EVIDENCE_TYPES, take=limit + 1)
+            summary = await result.single()
+            truncated = len(summary["nodes"]) > limit
+            nodes = sorted(summary["nodes"][:limit], key=lambda row: row[0])
+            indices = {row[0]: i for i, row in enumerate(nodes)}
+            # Only a truncated map needs an 8,000-id membership test in the database.
+            scope = "AND a.uuid IN $ids AND b.uuid IN $ids" if truncated else ""
+            result = await session.run(f"""
                 MATCH (a)-[r]->(b)
-                WHERE a.uuid IN $ids AND b.uuid IN $ids AND NOT a:Document AND NOT b:Document
-                      AND a <> b AND NOT type(r) IN $evidence
+                WHERE a.uuid IS NOT NULL AND b.uuid IS NOT NULL AND NOT a:Document AND NOT b:Document
+                      AND a <> b AND NOT type(r) IN $evidence {scope}
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type,
-                       r { .support_records, .source_doc, .source_doc_ids, .inferred, .implied } AS props
-            """, ids=list(indices), evidence=EVIDENCE_TYPES)
-            pairs, keys = {}, []
-            family_indices = {key: i for i, key in enumerate(f[0] for f in FAMILIES if f[0] != "evidence")}
+                       r {{ .support_records, .source_doc, .source_doc_ids, .inferred, .implied }} AS props
+                ORDER BY elementId(r)
+            """, ids=list(indices) if truncated else [], evidence=EVIDENCE_TYPES)
+            edges = {}
             async for row in result:
-                pair = tuple(sorted((indices[row["source"]], indices[row["target"]])))
-                merged = pairs.setdefault(pair, {"documents": set(), "inferred": [], "families": 0})
-                records = support_records(row["props"])
-                merged["documents"].update(records)
-                merged["inferred"].extend([record["inferred"] for record in records.values()] or
-                                          [bool(row["props"].get("inferred") or row["props"].get("implied"))])
-                merged["families"] |= 1 << family_indices[classify_relationship(row["type"])[0]]
-                keys.append(f"{row['source']}~{row['type']}~{row['target']}")
+                # An update between reads can add a pair whose endpoints the first read did not see.
+                if row["source"] in indices and row["target"] in indices:
+                    key = f"{row['source']}~{row['type']}~{row['target']}"
+                    _collect_link(edges, key, row, row["props"])
+        pairs = {}
+        family_indices = {key: i for i, key in enumerate(f[0] for f in FAMILIES if f[0] != "evidence")}
+        for row, props in edges.values():
+            pair = tuple(sorted((indices[row["source"]], indices[row["target"]])))
+            merged = pairs.setdefault(pair, {"documents": set(), "inferred": [], "families": 0})
+            records = support_records(props)
+            merged["documents"].update(records)
+            merged["inferred"].extend([record["inferred"] for record in records.values()] or
+                                      [bool(props.get("inferred") or props.get("implied"))])
+            merged["families"] |= 1 << family_indices[classify_relationship(row["type"])[0]]
         links = []
         for (source, target), merged in sorted(pairs.items()):
             inferred = merged["inferred"]
             support = 2 if all(inferred) else 1 if any(inferred) else 0
             links.append([source, target, len(merged["documents"]), support, merged["families"]])
-        version = hashlib.sha256(json.dumps([list(indices), sorted(keys)], separators=(',', ':')).encode()).hexdigest()
+        version = hashlib.sha256(json.dumps([list(indices), sorted(edges)], separators=(',', ':')).encode()).hexdigest()
         return {"version": version, "columns": ["id", "label", "name", "evidence_doc_count", "link_count"],
-                "nodes": [[row["id"], row["label"], row["name"][:60], row["evidence_doc_count"], row["link_count"]]
-                          for row in nodes],
+                "nodes": nodes,
                 "links": links, "link_columns": ["source", "target", "weight", "support", "families"],
-                "owner": indices.get(owner), "unlinked": unlinked, "truncated": truncated}
+                "owner": indices.get(owner), "unlinked": summary["unlinked"], "truncated": truncated}
 
     async def get_relationships(self, *, owner_hidden: bool = False, families: Optional[Collection[str]] = None,
                                 support: str = "all", min_docs: int = 1, entity: Optional[str] = None,
@@ -1091,8 +1124,7 @@ class GraphStore:
 
         Same scope as `get_overview` without its entity cap: no Documents, evidence types or self-links. Filters apply
         to each relationship; `total` counts every match, and `next` is the key to pass as `after` for the next page.
-        `version` identifies the archive's whole relationship set, whatever the filters: each key with the fields
-        the filters read, and the owner.
+        The version covers the owner and every relationship's key and support records, regardless of filters.
         """
         # shortcut: reads and filters the whole archive per page; move filters and paging into Cypher above ~100k relationships.
         _, owner, _ = await self.get_owner_matches()
@@ -1107,33 +1139,38 @@ class GraphStore:
                 ORDER BY elementId(r)
             """, evidence=EVIDENCE_TYPES)
             # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
-            merged, nodes = {}, {}
+            merged = {}
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"
-                # Parallel edges of one type are one relationship, as `get_link` reads them.
-                merged[key] = (row, merge_support_properties(merged[key][1], row["props"]) if key in merged else row["props"])
-                nodes[row["source"]] = {"label": row["source_label"], "name": row["source_name"]}
-                nodes[row["target"]] = {"label": row["target_label"], "name": row["target_name"]}
-            matches, fingerprint = [], [owner]
+                _collect_link(merged, key, row, row["props"])
+            # Count and fingerprint the whole result, but materialize only the requested page.
+            page, nodes = [], {}
+            fingerprint = hashlib.sha256(json.dumps(owner).encode())
+            total, more = 0, False
             for key in sorted(merged):
                 row, props = merged[key]
                 family = classify_relationship(row["type"])[0]
-                state = link_support(props)
                 records = support_records(props)
+                state = link_support(props, records=records)
                 ends = (row["source"], row["target"])
-                fingerprint.append([key, state["support_state"], sorted(records)])
+                evidence = [(doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items())]
+                fingerprint.update(json.dumps([key, state["support_state"], evidence]).encode())
                 if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
                         or (families is not None and family not in families) \
                         or (support == "supported" and state["support_state"] == "inferred") \
                         or (support == "inferred" and state["support_state"] != "inferred") \
                         or (min_docs > 1 and len(records) < min_docs):
                     continue
-                matches.append({"key": key, "source": row["source"], "target": row["target"], "type": row["type"],
-                                "family": family, **state,
-                                "records": [{"doc_id": doc_id, "inferred": records[doc_id]["inferred"],
-                                             "confidence": records[doc_id].get("confidence")} for doc_id in sorted(records)]})
-            page = [item for item in matches if item["key"] > after][:limit]
-            more = len(page) == limit and page and page[-1]["key"] < matches[-1]["key"]
+                total += 1
+                if key <= after:
+                    continue
+                if len(page) >= limit:
+                    more = True
+                    continue
+                nodes[row["source"]] = {"label": row["source_label"], "name": row["source_name"]}
+                nodes[row["target"]] = {"label": row["target_label"], "name": row["target_name"]}
+                page.append({"key": key, "source": row["source"], "target": row["target"], "type": row["type"],
+                             "family": family, **state, "records": _summary_records(records)})
             result = await session.run(f"""
                 MATCH (d:Document) WHERE d.paperless_id IN $ids
                 RETURN d.paperless_id AS id, d.title AS title, d.date AS date, d.doc_type AS doc_type,
@@ -1143,10 +1180,9 @@ class GraphStore:
             documents = {str(row["id"]): {**{key: row[key] for key in ("title", "date", "doc_type")},
                                            "parsed_date": _parsed_graph_date(row["parsed_date"])}
                          async for row in result}
-        ends = {end for item in page for end in (item["source"], item["target"])}
-        return {"version": hashlib.sha256(json.dumps(fingerprint).encode()).hexdigest(), "total": len(matches),
+        return {"version": fingerprint.hexdigest(), "total": total,
                 "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
-                "nodes": {uuid: nodes[uuid] for uuid in sorted(ends)}, "documents": documents}
+                "nodes": dict(sorted(nodes.items())), "documents": documents}
 
     async def get_mentions(self, *, owner_hidden: bool = False, after: str = "", limit: int = 1000) -> dict:
         """Every recorded document mention: one per Document and entity joined by MENTIONS, keyed `<doc_id>~<uuid>`.
@@ -1190,20 +1226,24 @@ class GraphStore:
         document_ids = set(node["properties"].get("source_doc_ids") or [])
         if "Document" in node["labels"]:
             document_ids.add(node["properties"]["paperless_id"])
-        links = []
+        merged = {}
         for rel, neighbor_id in zip(relationships, neighbor_ids):
+            if neighbor_id is None:
+                continue
+            source, target = (focus_id, neighbor_id) if rel["direction"] == "out" else (neighbor_id, focus_id)
+            _collect_link(merged, f"{source}~{rel['rel_type']}~{target}", rel, rel["rel_props"])
+        links = []
+        for key, (rel, props) in merged.items():
             neighbor = rel["neighbor_props"]
+            neighbor_id = _graph_node_id(neighbor)
             if "Document" in rel["neighbor_labels"]:
                 document_ids.add(neighbor["paperless_id"])
-            records = support_records(rel["rel_props"])
+            records = support_records(props)
             document_ids.update(records)
-            source, target = (focus_id, neighbor_id) if rel["direction"] == "out" else (neighbor_id, focus_id)
             links.append({
-                "key": f"{source}~{rel['rel_type']}~{target}", "type": rel["rel_type"],
+                "key": key, "type": rel["rel_type"],
                 "family": classify_relationship(rel["rel_type"])[0], "direction": rel["direction"],
-                **link_support(rel["rel_props"]),
-                "records": [{"doc_id": doc_id, "inferred": records[doc_id]["inferred"],
-                             "confidence": records[doc_id].get("confidence")} for doc_id in sorted(records)],
+                **link_support(props, records=records), "records": _summary_records(records),
                 "neighbor": {"id": neighbor_id, "label": rel["neighbor_labels"][0],
                              "name": _display(neighbor),
                              **{key: value for key, value in fields[neighbor_id].items() if key != "is_hub"}},
@@ -1232,17 +1272,19 @@ class GraphStore:
                   AND NOT a:Document AND NOT b:Document
                   AND NOT type(r) IN $evidence_types
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props
+                ORDER BY elementId(r)
             """, ids=entity_ids, evidence_types=EVIDENCE_TYPES)
-            links = []
+            merged = {}
             async for row in result:
-                family = classify_relationship(row["type"])[0]
-                records = support_records(row["props"])
+                key = f"{row['source']}~{row['type']}~{row['target']}"
+                _collect_link(merged, key, row, row["props"])
+            links = []
+            for key, (row, props) in merged.items():
+                records = support_records(props)
                 links.append({
-                    "key": f"{row['source']}~{row['type']}~{row['target']}",
-                    "type": row["type"], "family": family, "source": row["source"], "target": row["target"],
-                    **link_support(row["props"]),
-                    "records": [{"doc_id": doc_id, "inferred": records[doc_id]["inferred"],
-                                 "confidence": records[doc_id].get("confidence")} for doc_id in sorted(records)],
+                    "key": key, "type": row["type"], "family": classify_relationship(row["type"])[0],
+                    "source": row["source"], "target": row["target"],
+                    **link_support(props, records=records), "records": _summary_records(records),
                 })
             total = len(links)
             links = sorted(links, key=lambda link: (-len(link["records"]), link["key"]))[:600]
@@ -1264,7 +1306,7 @@ class GraphStore:
             result = await session.run("""
                 MATCH (a) WHERE a.uuid = $source OR 'doc-' + toString(a.paperless_id) = $source
                 MATCH (a)-[r]->(b) WHERE type(r) = $type AND (b.uuid = $target OR 'doc-' + toString(b.paperless_id) = $target)
-                RETURN properties(r) AS props
+                RETURN properties(r) AS props ORDER BY elementId(r)
             """, source=source, type=rel_type, target=target)
             props = [row["props"] async for row in result]
         if not props:
@@ -1485,7 +1527,7 @@ class GraphStore:
                 f"""
                 MATCH (n:Person) RETURN n.uuid AS uuid, n.name AS name, n.aliases AS aliases,
                        {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
-                       COUNT {{ (n)-[r]-() WHERE NOT type(r) IN $evidence }} AS link_count
+                       {_LINK_COUNT} AS link_count
                 """, evidence=EVIDENCE_TYPES)
             persons = [dict(row) async for row in result]
         return owner_matches(settings.owner_name, persons, settings.owner_aliases)
@@ -1497,7 +1539,7 @@ class GraphStore:
                 MATCH (n) WHERE n.uuid IN $uuids OR 'doc-' + toString(n.paperless_id) IN $uuids
                 RETURN coalesce(n.uuid, 'doc-' + toString(n.paperless_id)) AS uuid,
                        {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
-                       COUNT {{ (n)-[r]-() WHERE NOT type(r) IN $evidence }} AS link_count
+                       {_LINK_COUNT} AS link_count
                 """, uuids=uuids, evidence=EVIDENCE_TYPES)
             return {row["uuid"]: {"evidence_doc_count": row["evidence_doc_count"],
                                   "link_count": row["link_count"],
@@ -1512,60 +1554,88 @@ class GraphStore:
         Shorter lengths are searched first, and at most PATH_CANDIDATES paths are checked in all;
         `exhausted` is false when that cap stopped the search. No node in `exclude` is on a path.
         """
-        found, checked = [], 0
+        candidates, links, checked = {}, {}, 0
         async with self.driver.session() as session:
             for length in range(1, max_len + 1):
-                # The node and link predicates are per element, so Neo4j prunes the expansion with them.
+                # Meet in the middle so a four-step search only expands two hops per end.
+                # Keep a predicate on each half to prune evidence links during traversal.
+                if length == 1:
+                    pattern = "(a)-[steps*1]-(b)"
+                    legs = ("steps",)
+                else:
+                    half = length // 2
+                    pattern = f"(a)-[first*{half}]-(middle)-[last*{length - half}]-(b) USING JOIN ON middle"
+                    legs = ("first", "last")
+                step = "NOT type(r) IN $evidence"
+                if not allow_inferred:
+                    step += f" AND NOT {_INFERRED_ONLY}"
+                allowed = " AND ".join(f"all(r IN {leg} WHERE {step})" for leg in legs)
+                # Send support once per distinct key, including parallel edges pruned by the filter.
                 result = await session.run(Query(f"""
                     MATCH (a {{uuid: $a}}) WHERE NOT a:Document
                     MATCH (b {{uuid: $b}}) WHERE NOT b:Document
-                    MATCH p = (a)-[rs*{length}]-(b)
-                    WHERE all(r IN rs WHERE NOT type(r) IN $evidence AND ($allow_inferred OR NOT {_INFERRED}))
-                      AND all(x IN nodes(p) WHERE NOT x:Document AND NOT coalesce(x.uuid, '') IN $exclude)
+                    MATCH p = {pattern}
+                    WHERE {allowed}
+                      AND all(x IN nodes(p) WHERE NOT x:Document AND x.uuid IS NOT NULL AND NOT x.uuid IN $exclude)
                       AND all(x IN nodes(p) WHERE single(y IN nodes(p) WHERE y = x))
                     WITH p LIMIT $remaining
-                    WITH p, [r IN relationships(p) | coalesce(r.weight, 0)] AS weights,
-                         size([r IN relationships(p) WHERE {_INFERRED}]) AS inferred,
-                         [r IN relationships(p) | startNode(r).uuid + '~' + type(r) + '~' + endNode(r).uuid] AS keys
-                    WITH p, weights, inferred, keys,
-                         reduce(low = weights[0], w IN weights | CASE WHEN w < low THEN w ELSE low END) AS weakest
-                    ORDER BY weakest DESC, inferred ASC, keys ASC
-                    WITH collect({{p: p, weights: weights, inferred: inferred, keys: keys, weakest: weakest}}) AS rows
-                    RETURN size(rows) AS checked, [row IN rows[..$k] | {{
-                        nodes: [x IN nodes(row.p) | {{id: x.uuid, label: head(labels(x)),
-                                                      name: coalesce(x.name, x.title, x.display_name, '')}}],
-                        links: [i IN range(0, size(row.keys) - 1) | {{
-                            key: row.keys[i], source: startNode(relationships(row.p)[i]).uuid,
-                            type: type(relationships(row.p)[i]), target: endNode(relationships(row.p)[i]).uuid,
-                            weight: row.weights[i], props: properties(relationships(row.p)[i])}}],
-                        weakest: row.weakest, inferred: row.inferred}}] AS paths
-                    """, timeout=timeout), a=a, b=b, evidence=EVIDENCE_TYPES, allow_inferred=allow_inferred,
-                    exclude=list(exclude), remaining=PATH_CANDIDATES - checked, k=k)
+                    WITH collect(p) AS paths
+                    RETURN [p IN paths | {{
+                        nodes: [x IN nodes(p) | {{id: x.uuid, label: head(labels(x)),
+                                                  name: coalesce(x.name, x.title, x.display_name, '')}}],
+                        links: [r IN relationships(p) | startNode(r).uuid + '~' + type(r) + '~' + endNode(r).uuid]
+                    }}] AS paths, COLLECT {{
+                        UNWIND paths AS path
+                        UNWIND relationships(path) AS edge
+                        WITH DISTINCT startNode(edge) AS source, endNode(edge) AS target, type(edge) AS kind
+                        MATCH (source)-[r]->(target) WHERE type(r) = kind
+                        WITH source, target, kind, r ORDER BY elementId(r)
+                        RETURN {{source: source.uuid, type: kind, target: target.uuid,
+                                props: r {{ .support_records, .source_doc, .source_doc_ids, .inferred, .implied, .weight }}}} AS link
+                    }} AS edges
+                    """, timeout=timeout), a=a, b=b, evidence=EVIDENCE_TYPES,
+                    exclude=list(exclude), remaining=PATH_CANDIDATES - checked)
                 row = await result.single()
-                checked += row["checked"] if row else 0
-                found += [{**path, "length": length} for path in (row["paths"] if row else [])]
+                checked += len(row["paths"])
+                merged = {}
+                for edge in row["edges"]:
+                    key = f"{edge['source']}~{edge['type']}~{edge['target']}"
+                    _collect_link(merged, key, edge, edge["props"])
+                for key, (edge, props) in merged.items():
+                    records = support_records(props)
+                    links[key] = {"source": edge["source"], "type": edge["type"], "target": edge["target"],
+                                  "family": classify_relationship(edge["type"])[0], "weight": props.get("weight") or len(records),
+                                  **link_support(props, records=records)}
+                for path in row["paths"]:
+                    candidates[tuple(path["links"])] = path["nodes"]
                 if checked >= PATH_CANDIDATES:
                     break
+
+            # A second copy of a path must not take a result slot or hide a stronger combined link.
+            found = []
+            for keys, nodes in candidates.items():
+                inferred = sum(links[key]["support_state"] == "inferred" for key in keys)
+                if inferred and not allow_inferred:
+                    continue
+                weakest = min(links[key]["weight"] for key in keys)
+                found.append({"nodes": nodes, "links": list(keys), "length": len(keys),
+                              "weakest_weight": weakest, "inferred": inferred})
+            found.sort(key=lambda p: (-p["weakest_weight"], p["length"], p["inferred"], p["links"]))
+            found = found[:k]
             # With no path, the response still names both ends, so the path view can show them.
             ends = [] if found else [row.data() async for row in await session.run("""
                 MATCH (n) WHERE n.uuid IN $ids AND NOT n:Document
                 RETURN n.uuid AS id, head(labels(n)) AS label, coalesce(n.name, n.title, n.display_name, '') AS name
                 """, ids=[a, b])]
-        found.sort(key=lambda p: (-p["weakest"], p["length"], p["inferred"], [l["key"] for l in p["links"]]))
-        found = found[:k]
         nodes = {n["id"]: n for path in found for n in path["nodes"]} or {n["id"]: n for n in ends}
         fields = await self.get_node_fields(list(nodes), owner)
-        links = {l["key"]: l for path in found for l in path["links"]}
         return {
-            "paths": [{"nodes": [n["id"] for n in p["nodes"]], "links": [l["key"] for l in p["links"]],
-                       "length": p["length"], "weakest_weight": p["weakest"], "has_inferred": p["inferred"] > 0}
+            "paths": [{"nodes": [n["id"] for n in p["nodes"]], "links": p["links"],
+                       "length": p["length"], "weakest_weight": p["weakest_weight"], "has_inferred": p["inferred"] > 0}
                       for p in found],
             "exhausted": checked < PATH_CANDIDATES,
             "nodes": {i: {**n, **fields.get(i, {})} for i, n in nodes.items()},
-            "links_detail": {key: {"source": l["source"], "type": l["type"], "target": l["target"],
-                                   "family": classify_relationship(l["type"])[0], "weight": l["weight"],
-                                   **link_support(l["props"])}
-                             for key, l in links.items()},
+            "links_detail": {key: links[key] for path in found for key in path["links"]},
         }
 
 
@@ -1573,12 +1643,24 @@ class GraphStore:
 _EVIDENCE_DOC_COUNT = """CASE WHEN size(coalesce(n.source_doc_ids, [])) > 0 THEN size(n.source_doc_ids)
     ELSE COUNT { MATCH (n)--(d:Document) RETURN DISTINCT d } END"""
 
+# The same directed key as Focus, including when a second stored edge supplies more evidence.
+_LINK_COUNT = """COUNT { MATCH (n)-[r]-(other) WHERE NOT type(r) IN $evidence
+    AND (other.uuid IS NOT NULL OR other.paperless_id IS NOT NULL)
+    RETURN DISTINCT startNode(r), type(r), endNode(r) }"""
+
 PATH_CANDIDATES = 1000
-# Link r is inferred when link_support says so: no stated record, or no records and an inferred flag.
-# Records are stored as json.dumps(..., sort_keys=True), and a quote inside a value has escaped quotes.
-_INFERRED = """(CASE WHEN size(coalesce(r.support_records, [])) > 0
-    THEN none(s IN r.support_records WHERE s CONTAINS '"inferred": false')
-    ELSE coalesce(r.inferred, false) OR coalesce(r.implied, false) END)"""
+# Keep inferred-only routes out of the candidate budget. merge_support_properties writes
+# sorted IDs and matching sorted JSON records. An extra legacy ID can supply stated support,
+# so leave noncanonical records to link_support after merging every copy of the link.
+_INFERRED_ONLY = """((coalesce(r.inferred, false) OR coalesce(r.implied, false)) AND
+    CASE WHEN size(coalesce(r.support_records, [])) = 0 THEN size(coalesce(r.source_doc_ids, [])) = 0
+    ELSE size(coalesce(r.source_doc_ids, [])) = size(r.support_records)
+      AND (r.source_doc IS NULL OR r.source_doc IN r.source_doc_ids)
+      AND all(i IN range(0, size(r.support_records) - 1) WHERE
+          r.support_records[i] CONTAINS '"inferred": true'
+          AND NOT r.support_records[i] CONTAINS '"inferred": false'
+          AND r.support_records[i] ENDS WITH '"source_doc": ' + toString(r.source_doc_ids[i]) + '}')
+    END)"""
 
 
 def _display(props: dict) -> str:

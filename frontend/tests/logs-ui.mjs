@@ -106,3 +106,49 @@ test('Logs reports failed history, reconnects, and reports a lost stream', async
     await page.getByRole('button', { name: 'Reconnect', exact: true }).waitFor();
   } finally { await browser.close(); }
 });
+
+test('the history boundary counts each event once and preserves repeated critical messages', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor() { window.stream = this; }
+      close() {}
+    };
+  });
+  let release;
+  const history = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/logs?**', route => release(route));
+  await page.goto(`${base}/debug`);
+  const route = await history;
+  await page.waitForFunction(() => window.stream);
+  const overlap = line('Server started');
+  await page.evaluate(value => window.stream.onmessage({ data: JSON.stringify(value) }), overlap);
+  await route.fulfill({ json: { lines: [line('First line'), overlap] } });
+  await page.getByText('First line', { exact: false }).waitFor();
+  assert.equal(await page.getByText('Server started', { exact: false }).count(), 1);
+  await page.evaluate(value => {
+    for (const item of [null, { level: 'INFO' }, value, value]) {
+      window.stream.onmessage({ data: JSON.stringify(item) });
+    }
+  }, { ...line('Critical service error'), level: 'CRITICAL' });
+  const minimum = page.getByLabel('Minimum log level');
+  await minimum.selectOption('ERROR');
+  await page.getByText('Critical service error', { exact: false }).last().waitFor();
+  assert.equal(await page.getByText('Critical service error', { exact: false }).count(), 2);
+  await page.evaluate(value => {
+    window.flushes = [];
+    window.requestAnimationFrame = fn => window.flushes.push(fn);
+    for (let i = 0; i < 3500; i++) {
+      window.stream.onmessage({ data: JSON.stringify({ ...value, message: 'Record ' + i }) });
+    }
+    window.flushes.shift()(performance.now());
+  }, { ...line(''), level: 'WARNING' });
+  await minimum.selectOption('INFO');
+  await page.getByText('Record 3499', { exact: false }).waitFor();
+  const retained = await page.getByText('Record ', { exact: false }).count();
+  assert.ok(retained >= 1500 && retained <= 2000);
+  assert.equal(await page.getByText('Record 0', { exact: false }).count(), 0);
+});

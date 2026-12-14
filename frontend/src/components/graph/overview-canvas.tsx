@@ -8,7 +8,7 @@ import { escapeGraphLabel } from "@/lib/graph-data";
 import { displayName, labelCandidates, linkWidth, nodeLabel, nodeRadius, placeLabels, shapeExtent, shapePath, type Box, type LabelRule } from "@/lib/graph-encoding";
 import { densityLinks, familyLabel, lineNear, mentionNear, relatedLinks, type Density, type OverviewMap, type OverviewSelection } from "@/lib/graph-overview";
 import { FAMILIES } from "@/lib/graph-layout";
-import { paintShape, readColors, type Colors } from "./canvas-paint";
+import { mapBackground, paintShape, readColors, type Colors } from "./canvas-paint";
 import type { Camera } from "./force-graph-client";
 
 /** `at` is the entity's index in the response; the simulation overwrites `index` with the array position. */
@@ -31,6 +31,29 @@ const kindToken = (kind: Kind) => (kind === "unknown" ? "fg-subtle" : `cat-${kin
 const HAIRLINE = 0.999;
 /** Lines a selection does not relate to are drawn at this opacity. */
 const FADED = 0.2;
+/** A fixed-size backing image for dense document lines during a drag or wheel gesture.
+ * It covers the whole layer and keeps the same world coordinates. Picking always
+ * uses the original segments, and the settled frame strokes them at native scale. */
+function mentionImage(map: OverviewMap, color: string) {
+  const { x0, y0, x1, y1 } = map.bounds;
+  const scale = 2044 / Math.max(1, x1 - x0, y1 - y0);
+  const image = document.createElement("canvas");
+  image.width = Math.ceil((x1 - x0) * scale) + 4;
+  image.height = Math.ceil((y1 - y0) * scale) + 4;
+  const draw = image.getContext("2d")!;
+  const path = new Path2D();
+  const { positions, layer } = map;
+  for (let i = 0; layer && i < layer.mentions.length; i += 2) {
+    const a = layer.mentions[i] * 2, b = layer.mentions[i + 1] * 2;
+    path.moveTo((positions[a] - x0) * scale + 2, (positions[a + 1] - y0) * scale + 2);
+    path.lineTo((positions[b] - x0) * scale + 2, (positions[b + 1] - y0) * scale + 2);
+  }
+  draw.strokeStyle = color;
+  draw.lineWidth = HAIRLINE;
+  draw.stroke(path);
+  return { image, map, color, x: x0 - 2 / scale, y: y0 - 2 / scale, width: image.width / scale, height: image.height / scale };
+}
+
 /** The camera of the last map, for Back: the graph point at the canvas's top-left corner and the zoom. */
 const CAMERA_KEY = "overview-camera";
 export type SavedCamera = { key: string; left: number; top: number; k: number };
@@ -83,6 +106,12 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
   const [paint, setPaint] = useState<{ colors: Colors; sans: string; serif: string } | null>(null);
   const [Component, setComponent] = useState<GraphComponent | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
+  const [moving, setMoving] = useState(false);
+  const denseLayer = (map.layer?.mentions.length ?? 0) >= 4000; // two indices per mention
+  const backdrop = useRef<ReturnType<typeof mentionImage> | null>(null);
+  useEffect(() => {
+    if (!denseLayer) backdrop.current = null;
+  }, [denseLayer]);
   /** The visible canvas in graph units, from the frame being drawn; nodes outside it are skipped. */
   const view = useRef({ x0: 0, y0: 0, x1: 0, y1: 0 });
   /** This frame's graph-to-device transform, for drawing entity bitmaps on whole device pixels. */
@@ -142,6 +171,34 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     links: [] as never[],
   }), [map]);
 
+  // Colors and radii depend on the records, never on the camera. Preserve the fast single-circle fills.
+  const dots = useMemo(() => {
+    const byColor = new Map<string, { x: number; y: number; r: number }[]>();
+    for (const { at, x, y } of data.nodes) {
+      const token = kindToken(nodeKind(map.nodes[at].label).kind);
+      const small = map.groupOf[at] < 0 && at < (map.layer?.start ?? Infinity);
+      const group = byColor.get(token) ?? [];
+      group.push({ x, y, r: small ? 1.4 : dotRadius(map.nodes[at].documents) });
+      byColor.set(token, group);
+    }
+    return byColor;
+  }, [data, map]);
+  // The perimeter gives a breakdown by kind. Two labels with the same symbol share a segment.
+  const groups = useMemo(() => map.groups.map(group => {
+    const counts = new Map<string, number>();
+    for (const { label, count } of group.kinds) {
+      const token = kindToken(nodeKind(label).kind);
+      counts.set(token, (counts.get(token) ?? 0) + count);
+    }
+    let angle = -Math.PI / 2;
+    const arcs = [...counts].sort((a, b) => b[1] - a[1]).map(([token, count]) => {
+      const start = angle;
+      angle += 2 * Math.PI * count / group.members.length;
+      return { token, start, end: angle };
+    });
+    const lead = map.nodes[group.lead];
+    return { ...group, arcs, name: nodeLabel(lead.name, lead.id, lead.label), count: group.members.length.toLocaleString("en-US") };
+  }), [map]);
   /** The links between groups that the density draws; with a group selected, all of its links too. */
   const bridges = useMemo(() => densityLinks(map.links, map.groupOf, density, selectedGroup), [map, density, selectedGroup]);
   const related = useMemo(() => {
@@ -167,7 +224,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     if (!graph || !size.width || !size.height) return;
     const { x0, y0, x1, y1 } = map.bounds;
     // Room for the toolbar (top), the zoom buttons (right) and the collapsed legend (bottom); FIT_AREA at 1440 x 900.
-    const k = Math.min(2, (size.width - 88) / Math.max(1, x1 - x0), (size.height - 120) / Math.max(1, y1 - y0));
+    const k = Math.min(2, Math.max(1, size.width - 88) / Math.max(1, x1 - x0),
+      Math.max(1, size.height - 120) / Math.max(1, y1 - y0));
     graph.centerAt((x0 + x1) / 2 + 20 / k, (y0 + y1) / 2 - 12 / k, ms);
     graph.zoom(k, ms);
   }, [map, size]);
@@ -202,7 +260,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
         const graph = handle.current, target = map.groups[group];
         if (!graph || !target) return;
         graph.centerAt(target.x, target.y, duration());
-        graph.zoom(Math.min(DETAIL_ZOOM * 1.5, (Math.min(size.width, size.height) - 120) / (2 * target.r)), duration());
+        graph.zoom(Math.min(DETAIL_ZOOM * 1.5, Math.max(1, Math.min(size.width, size.height) - 120) / (2 * target.r)), duration());
       },
       showNode: node => {
         take();
@@ -250,6 +308,33 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     const inView = (x: number, y: number, margin: number) => x > x0 - margin && x < x1 + margin && y > y0 - margin && y < y1 + margin;
     const at = (node: number) => [map.positions[node * 2], map.positions[node * 2 + 1]];
     const zoomed = k >= DETAIL_ZOOM;
+    if (!zoomed) {
+      // The glow and the arc share the actual group center. At low zoom keep the dots distinct.
+      for (const [index, { x, y, r, arcs }] of groups.entries()) {
+        const radius = r * k;
+        if (radius < 10 || !inView(x, y, r + 20 / k)) continue;
+        const active = index === selectedGroup;
+        const strength = active ? 1.6 : selectedGroup === null ? 1 : 0.5;
+        const extent = r + 18 / k;
+        const glow = ctx.createRadialGradient(x, y, 0, x, y, extent);
+        glow.addColorStop(0, colors[arcs[0].token]);
+        glow.addColorStop(1, "transparent");
+        ctx.fillStyle = glow;
+        ctx.globalAlpha = 0.17 * strength;
+        ctx.fillRect(x - extent, y - extent, 2 * extent, 2 * extent);
+        if (radius < 16 && !active) continue;
+        ctx.lineWidth = (radius > 32 ? 1.7 : 1.1) / k;
+        ctx.globalAlpha = 0.56 * strength;
+        for (const { token, start, end } of arcs) {
+          const path = new Path2D();
+          const gap = Math.min(1 / radius, (end - start) * 0.2);
+          path.arc(x, y, r + 1 / k, start + gap, end - gap);
+          ctx.strokeStyle = colors[token];
+          ctx.stroke(path);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
     if (selectedGroup !== null && map.groups[selectedGroup]) {
       const { x, y, r } = map.groups[selectedGroup];
       ctx.beginPath();
@@ -266,7 +351,8 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     map.links.forEach((link, index) => {
       const [sx, sy] = at(link.source), [tx, ty] = at(link.target);
       if (Number.isNaN(sx) || Number.isNaN(tx)) return;
-      if (!inView(Math.min(sx, tx), Math.min(sy, ty), Math.abs(sx - tx) + Math.abs(sy - ty))) return;
+      // A line can cross the viewport even with both ends outside it.
+      if (Math.max(sx, tx) < x0 || Math.min(sx, tx) > x1 || Math.max(sy, ty) < y0 || Math.min(sy, ty) > y1) return;
       const a = map.groupOf[link.source], b = map.groupOf[link.target];
       // Every zoom draws only the links between groups that the density keeps; a selected group's stand out.
       if (a !== b && !bridges.has(index) && !related?.has(index)) return;
@@ -275,7 +361,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       const width = zoomed ? linkWidth(link.weight) : selected ? 1.25 : 1;
       // Full density draws lines between groups solid: a dotted line costs Chromium several times a solid one.
       const dash = between && density !== "full" ? [2, 3] : zoomed && link.support === 2 ? [6, 4] : [];
-      const color = selected ? colors["fg-muted"] : between ? colors.border : zoomed ? colors["graph-edge"] : colors.border;
+      const color = selected ? colors["fg-muted"] : between && density !== "full" ? colors["border-strong"] : zoomed ? colors["graph-edge"] : colors.border;
       const alpha = related && !related.has(index) ? FADED : 1;
       const style = `${width}|${dash}|${color}|${alpha}`;
       if (!styles.has(style)) styles.set(style, { path: new Path2D(), width, dash, color, alpha });
@@ -283,20 +369,39 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       path.moveTo(sx, sy);
       path.lineTo(tx, ty);
     });
-    // Document mentions: one solid hairline each, in the documents color. Three fixed styles, since 12,000 mentions
-    // are walked every frame.
+    // Let symbols and selected branches show through even where thousands of lines meet.
     const pairs = map.layer?.mentions ?? [], { positions } = map;
-    const mentionStyle = (key: string, width: number, alpha: number) => {
-      if (!styles.has(key)) styles.set(key, { path: new Path2D(), width, dash: [], color: colors["cat-docs"], alpha });
+    // Hairlines overdraw at crossings. Limit both their opacity and the color
+    // they can build up to. An isolated, selected line stays at full strength.
+    const strengthFor = (count: number) => Math.min(1, Math.sqrt(480 * Math.max(1, k / map.scale) / Math.max(1, count)));
+    const strength = strengthFor(pairs.length / 2);
+    const emphasis = relatedMentions ? strengthFor(relatedMentions.size) : strength;
+    const cached = moving && denseLayer && k < map.scale * 6;
+    if (cached) {
+      const color = colors["cat-docs"];
+      if (backdrop.current?.map !== map || backdrop.current.color !== color) backdrop.current = mentionImage(map, color);
+      const layer = backdrop.current;
+      ctx.globalAlpha = relatedMentions ? strength * FADED : strength;
+      ctx.drawImage(layer.image, layer.x, layer.y, layer.width, layer.height);
+      ctx.globalAlpha = 1;
+    }
+    const mentionStyle = (key: string, width: number, alpha: number, intensity: number) => {
+      if (!styles.has(key)) {
+        const ink = colors["cat-docs"];
+        const color = intensity === 1 ? ink : `color-mix(in srgb, ${ink} ${intensity * 100}%, ${colors.bg})`;
+        styles.set(key, { path: new Path2D(), width, dash: [], color, alpha });
+      }
       return styles.get(key)!.path;
     };
     for (let index = 0; index < pairs.length / 2; index++) {
+      // Only the selected branch needs another stroke over the cached background.
+      if (cached && !relatedMentions?.has(index)) continue;
       const sx = positions[pairs[index * 2] * 2], sy = positions[pairs[index * 2] * 2 + 1];
       const tx = positions[pairs[index * 2 + 1] * 2], ty = positions[pairs[index * 2 + 1] * 2 + 1];
       // A segment whose box misses the view draws nothing.
       if (Math.max(sx, tx) < x0 || Math.min(sx, tx) > x1 || Math.max(sy, ty) < y0 || Math.min(sy, ty) > y1) continue;
-      const path = index === selectedMention ? mentionStyle("mention|selected", 2, 1)
-        : relatedMentions && !relatedMentions.has(index) ? mentionStyle("mention|faded", 1, FADED) : mentionStyle("mention", 1, 1);
+      const path = index === selectedMention ? mentionStyle("mention|selected", 2, 1, 1)
+        : relatedMentions && !relatedMentions.has(index) ? mentionStyle("mention|faded", 1, FADED * strength, strength) : mentionStyle("mention", 1, emphasis, emphasis);
       path.moveTo(sx, sy);
       path.lineTo(tx, ty);
     }
@@ -349,25 +454,17 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     if (zoomed) return;
     // Map zoom: one dot per entity in its kind color, by color. Each dot is its own fill: Chromium draws a lone circle on
     // a fast path, while one path of thousands of circles cost about 35 ms a frame at 7,500 entities.
-    const dots = new Map<string, number[]>();
-    for (const { at: index, x, y } of data.nodes) {
-      if (!inView(x, y, 8 / k)) continue;
-      const token = kindToken(nodeKind(map.nodes[index].label).kind);
-      // The band's dots are small and alike, so its pairs and triples read as units.
-      const r = (map.groupOf[index] < 0 && index < (map.layer?.start ?? Infinity) ? 1.4 : dotRadius(map.nodes[index].documents)) / k;
-      if (!dots.has(token)) dots.set(token, []);
-      dots.get(token)!.push(x, y, r);
-    }
     for (const [token, list] of dots) {
       ctx.fillStyle = colors[token];
-      for (let at = 0; at < list.length; at += 3) {
+      for (const { x, y, r } of list) {
+        if (!inView(x, y, 8 / k)) continue;
         ctx.beginPath();
-        ctx.arc(list[at], list[at + 1], list[at + 2], 0, Math.PI * 2);
+        ctx.arc(x, y, r / k, 0, Math.PI * 2);
         ctx.fill();
       }
     }
     if (selectedNode !== null && !Number.isNaN(map.positions[selectedNode * 2])) ring(selectedNode);
-  }, [paint, map, data, documents, bridges, related, relatedMentions, density, selectedGroup, selectedNode, selectedMention]);
+  }, [paint, map, moving, denseLayer, dots, groups, documents, bridges, related, relatedMentions, density, selectedGroup, selectedNode, selectedMention]);
 
   // Detail zoom draws each entity at a fixed screen size, so a plain entity is one bitmap per look, made once per theme:
   // thousands of vector shapes with their rims held zoom below 30 redraws a second with the mentions layer on.
@@ -444,11 +541,9 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       const order = map.groups.map((_, index) => index).sort((p, q) => Number(q === selectedGroup) - Number(p === selectedGroup) || p - q);
       ctx.textAlign = "left";
       for (const index of order) {
-        const group = map.groups[index];
+        const group = groups[index];
         if (index !== selectedGroup && group.r * k < 10) continue;
-        const lead = map.nodes[group.lead];
-        const label = nodeLabel(lead.name, lead.id, lead.label);
-        const count = group.members.length.toLocaleString("en-US");
+        const { name: label, count } = group;
         ctx.font = `400 ${GROUP_FONT}px ${serif}`;
         const nameWidth = ctx.measureText(label).width;
         ctx.font = `400 ${LABEL_FONT}px ${sans}`;
@@ -472,7 +567,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
       const shown = data.nodes.filter(({ x, y }) => x * k > bounds.x0 - 40 && x * k < bounds.x1 + 40 && y * k > bounds.y0 - 40 && y * k < bounds.y1 + 40);
       const important = (index: number) => index === selectedNode || index === hovered;
       const ranked = shown.sort((p, q) => Number(important(q.at)) - Number(important(p.at)) || map.nodes[q.at].documents - map.nodes[p.at].documents || p.at - q.at).slice(0, LABEL_LIMIT);
-      const obstacles = ranked.map(({ x, y, at: index }) => {
+      const obstacles = shown.map(({ x, y, at: index }) => {
         const extent = shapeExtent(map.nodes[index].label, nodeRadius(map.nodes[index].documents)) + 3;
         return { x0: x * k - extent, y0: y * k - extent, x1: x * k + extent, y1: y * k + extent };
       });
@@ -509,7 +604,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
     }
     nameBoxes.current = boxes.map(({ group, box }) => ({ group, box: { x0: box.x0 - left, y0: box.y0 - top, x1: box.x1 - left, y1: box.y1 - top } }));
     ctx.restore();
-  }, [paint, map, data, size, related, bridges, members, selectedGroup, selectedNode, hovered]);
+  }, [paint, map, groups, data, size, related, bridges, members, selectedGroup, selectedNode, hovered]);
 
   return (
     <div ref={container} className="relative h-full w-full overflow-hidden bg-background">
@@ -524,7 +619,7 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
             graphData={data}
             width={size.width}
             height={size.height}
-            backgroundColor={paint.colors.bg}
+            backgroundColor={mapBackground}
             nodeVisibility={() => detail}
             nodeCanvasObjectMode={() => "replace"}
             nodeCanvasObject={paintNode}
@@ -547,16 +642,25 @@ export function OverviewCanvas({ map, selectedGroup, selectedNode, selectedPair,
               // Between groups, the map draws the density's lines and the selection's related lines.
               const line = hit ? null : lineNear(map, new Set([...bridges, ...(related ?? [])]), x, y, graph.zoom());
               const k = graph.zoom(), reach = (k >= DETAIL_ZOOM ? nodeRadius(1) + 2 : 5) / k;
-              const distance = (node: number) => Math.hypot(map.positions[node * 2] - x, map.positions[node * 2 + 1] - y);
-              // The nearest document within reach, so documents drawn close together do not hide each other.
-              const document = hit ? undefined : documents.filter(node => distance(node) <= reach).sort((a, b) => distance(a) - distance(b))[0];
+              // Preserve the first document on a tie without sorting every index in reach.
+              let document: number | undefined;
+              let nearest = reach ** 2;
+              if (!hit) for (const node of documents) {
+                const distance = (map.positions[node * 2] - x) ** 2 + (map.positions[node * 2 + 1] - y) ** 2;
+                if (distance < nearest || (distance === nearest && document === undefined)) {
+                  document = node;
+                  nearest = distance;
+                }
+              }
               const mention = hit || line || document !== undefined ? null : mentionNear(map, x, y, k);
               if (document !== undefined) onSelectNode(document);
               else if (line) onSelectPair(line.source, line.target);
               else if (mention !== null) onSelectMention(mention);
               else onSelectGroup(hit ? hit.group : groupAt(x, y));
             }}
+            onZoomEnd={() => setMoving(false)}
             onZoom={({ k, x, y }) => {
+              if (denseLayer) setMoving(true);
               onDetail(k >= DETAIL_ZOOM);
               const { width, height } = drawn.current;
               if (width) camera.current = { key: key.current, left: x - width / 2 / k, top: y - height / 2 / k, k };

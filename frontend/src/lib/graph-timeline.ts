@@ -1,13 +1,15 @@
 /** Timeline dates use the backend's parsed calendar date, never browser date guessing. */
 import { FAMILIES, placeNeighbors, type NodeSummary, type SummaryLink } from "./graph-layout";
-import { entityName, plural, typeWords } from "./graph-inspector";
+import { plural, typeWords } from "./graph-inspector";
 
 export function documentMonth(date: string | null | undefined): string | null {
   return /^\d{4}-(0[1-9]|1[0-2])(?:-\d{2})?$/.test(date ?? "") ? date!.slice(0, 7) : null;
 }
 export const monthNumber = (month: string) => Number(month.slice(0, 4)) * 12 + Number(month.slice(5)) - 1;
 export const monthValue = (index: number) => `${Math.floor(index / 12).toString().padStart(4, "0")}-${(index % 12 + 1).toString().padStart(2, "0")}`;
-export const monthLabel = (month: string, long = false) => new Date(`${month}-01T00:00:00Z`).toLocaleDateString("en-US", { month: long ? "long" : "short", year: "numeric", timeZone: "UTC" });
+const monthFormat = (month: "long" | "short") => new Intl.DateTimeFormat("en-US", { month, year: "numeric", timeZone: "UTC" });
+const longMonth = monthFormat("long"), shortMonth = monthFormat("short");
+export const monthLabel = (month: string, long = false) => (long ? longMonth : shortMonth).format(new Date(`${month}-01T00:00:00Z`));
 export const inRange = (month: string | null, from: string, to: string) => (!from && !to) || Boolean(month && (!from || month >= from) && (!to || month <= to));
 
 export function timelineAxis(summary: NodeSummary): string[] {
@@ -42,8 +44,8 @@ export function timelineLanes(summary: NodeSummary, extra: Record<string, number
   });
 }
 
-export function timelineRowName(neighbor: Parameters<typeof entityName>[0], links: SummaryLink[], documents: NodeSummary["documents"]) {
-  return `${entityName(neighbor)}, ${links.map(link => {
+export function timelineRowDescription(links: SummaryLink[], documents: NodeSummary["documents"]) {
+  return `${links.map(link => {
     const months = link.records.map(record => documentMonth(documents[String(record.doc_id)]?.date)).filter((month): month is string => month !== null).sort();
     const dates = months.length ? ` from ${monthLabel(months[0], true)} to ${monthLabel(months[months.length - 1], true)}` : ", no dated documents";
     const support = link.support_state === "mixed" ? `stated in ${link.stated_count}, inferred in ${link.inferred_count}` : link.support_state === "inferred" ? "all inferred" : "all stated";
@@ -56,18 +58,28 @@ export function timelineTracks(links: SummaryLink[], documents: NodeSummary["doc
   let y = 22;
   const tracks = links.map(link => {
     const marks = timelineMarks(link, documents);
+    const counts = new Map<string | null, number>();
+    for (const mark of marks) counts.set(mark.month, (counts.get(mark.month) ?? 0) + 1);
     const seen = new Map<string | null, number>();
-    let depth = 1;
+    // Consecutive months can be closer than one mark. Put colliding centers on
+    // separate rows without shifting a mark to another month on the axis.
+    const occupied: number[] = [];
+    const undated: number[] = [];
     const positioned = marks.map(mark => {
-      const count = marks.filter(other => other.month === mark.month).length;
+      const count = counts.get(mark.month)!;
       const columns = Math.max(1, Math.min(count, mark.month === null ? 4 : Math.max(2, Math.floor(monthSpacing / 12))));
       const index = seen.get(mark.month) ?? 0;
       seen.set(mark.month, index + 1);
-      depth = Math.max(depth, Math.floor(index / columns) + 1);
-      return { ...mark, dx: (index % columns - (columns - 1) / 2) * 12, dy: Math.floor(index / columns) * 12 };
+      const dx = (index % columns - (columns - 1) / 2) * 12;
+      const x = (mark.month ? monthNumber(mark.month) * monthSpacing : 0) + dx;
+      const rows = mark.month ? occupied : undated;
+      let level = 0;
+      while (level < rows.length && rows[level] > x) level++;
+      rows[level] = x + (mark.ids.length > 1 ? 18 + 8 * String(mark.ids.length).length : 12);
+      return { ...mark, dx, dy: level * 14 };
     });
     const track = { link, marks: positioned, y };
-    y += depth * 12;
+    y += Math.max(1, occupied.length, undated.length) * 14;
     return track;
   });
   return { tracks, height: Math.max(44, y + 10) };

@@ -113,7 +113,7 @@ try {
   const failures = [];
   if (!(zoom > 16)) failures.push(`Wheel zoom stopped at ${zoom}; expected beyond 16x`);
   for (const [phase, paint] of Object.entries({ initial, closeup })) {
-    if (Math.abs(paint.font - 12) > 0.2) failures.push(`${phase} font: ${paint.font}, expected 12 screen pixels`);
+    if (Math.abs(paint.font - 15) > 0.2) failures.push(`${phase} font: ${paint.font}, expected 15 screen pixels`);
   }
   if (Math.abs(closeup.gap - initial.gap) > 0.2) failures.push(`Label gap changed with zoom: ${initial.gap} -> ${closeup.gap}`);
   assert.deepEqual(failures, []);

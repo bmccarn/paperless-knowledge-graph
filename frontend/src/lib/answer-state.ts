@@ -88,9 +88,11 @@ export function parseDocumentDate(value: string): [number, number, number] | nul
 const MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 
 /** "2026-02-28" becomes "28 Feb 2026"; read as a calendar date, never through a time zone. */
-export function formatSourceDate(date: string): string {
-  const [year, month, day] = date.split("-").map(Number);
-  return `${day} ${MONTHS[month - 1]} ${year}`;
+export function formatSourceDate(date: string, padDay = false): string {
+  const parsed = parseDocumentDate(date);
+  if (!parsed) return date || "—";
+  const [year, month, day] = parsed;
+  return `${padDay ? String(day).padStart(2, "0") : day} ${MONTHS[month - 1]} ${year}`;
 }
 
 /** The stored answer without inline `[Document N]` links, the appended notices and the Fast prefix. */

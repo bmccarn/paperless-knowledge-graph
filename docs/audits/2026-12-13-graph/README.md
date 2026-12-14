@@ -212,7 +212,7 @@ I used the [repository checks](../../agents/validation.md). Both checkouts used 
 
 I compared two local capture runs of the revised application. All 72 main images matched byte for byte. Among the 280 additional states, ten component gallery images differed. The automatic scroll position varied behind the open controls. I [centered the relevant section](../../../frontend/tests/visual.spec.mjs#L405) before the test opened each control. I repeated all 18 applicable overlay states four times. Each state produced four identical images. All 72 checks passed. The runner skipped eight phone-only cases on desktop. I also repeated the keyboard probes for the 14 affected dialog states.
 
-The [capture policy](../../agents/validation.md#L77) reserves new reference screenshots for a manual **Container Images** run. I used capture mode and left all approved images unchanged. A normal comparison against the previous design will report differences. The redesigned images still need review in the manual workflow.
+The [manual Container Images run](https://github.com/bmccarn/paperless-knowledge-graph/actions/runs/49196455263) generated the 72 [reference screenshots](../../../frontend/tests/baselines) under the [capture policy](../../agents/validation.md#L77). All 352 captures matched the reviewed images byte for byte, including the 18 repeated overlay states. The accessibility report identified the same targets for manual review and found no violations.
 
 ### Keyboard and contrast
 

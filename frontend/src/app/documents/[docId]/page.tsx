@@ -9,14 +9,15 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { KindShape, TypeDot } from "@/components/kind-shape";
-import { nodeFromPayload, relationshipSupport } from "@/lib/graph-data";
+import { DocumentGlyph, KindShape, TypeDot } from "@/components/kind-shape";
+import { formatSourceDate } from "@/lib/answer-state";
+import { nodeFromPayload, relationshipDirection, relationshipSupport } from "@/lib/graph-data";
 import { nodeLabelText } from "@/lib/categories";
 import { displayName } from "@/lib/graph-encoding";
 import { Textarea } from "@/components/ui/textarea";
 import { errMsg } from "@/lib/utils";
 import { getDocumentDetail, postDocumentFeedback, resolveDocumentFeedback, postReindexDoc, getPaperlessDocUrl, usePaperlessUrl } from "@/lib/api";
-import { ArrowLeft, ExternalLink, FileText, RefreshCw, ThumbsDown, ChevronDown } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, CheckCircle2, ExternalLink, FileText, MessageSquare, Network, RefreshCw, ThumbsDown, ChevronDown, ScanText } from "lucide-react";
 import { PageTitle } from "@/components/page-title";
 
 interface DetailPayload {
@@ -39,11 +40,15 @@ interface DetailPayload {
 
 export default function DocumentDetailPage() {
   const params = useParams<{ docId: string }>();
-  const docId = Number(params.docId);
-  const [loadedDetail, setDetail] = useState<DetailPayload | null>(null);
-  const [loadedDocumentId, setLoadedDocumentId] = useState<number | null>(null);
+  return <DocumentDetail key={params.docId} docId={Number(params.docId)} />;
+}
+
+// Notes, reports and pending writes belong to one document, even when the route
+// changes while a reindex is running.
+function DocumentDetail({ docId }: { docId: number }) {
+  const [detail, setDetail] = useState<DetailPayload | null>(null);
+  const [stale, setStale] = useState(false);
   const requestVersion = useRef(0);
-  const detail = loadedDocumentId === docId ? loadedDetail : null;
   const paperlessBaseUrl = usePaperlessUrl();
   const paperlessUrl = getPaperlessDocUrl(docId, paperlessBaseUrl);
   const [loading, setLoading] = useState(true);
@@ -56,21 +61,18 @@ export default function DocumentDetailPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const [previousDocId, setPreviousDocId] = useState(docId);
-  if (!Object.is(previousDocId, docId)) {
-    setPreviousDocId(docId);
-    setLoading(true);
-    setError("");
-  }
-
   const load = useCallback(() => {
     const version = ++requestVersion.current;
     return getDocumentDetail(docId).then((result) => {
       if (version !== requestVersion.current) return;
       setDetail(result);
-      setLoadedDocumentId(docId);
+      setStale(false);
+      return true;
     }).catch((error) => {
-      if (version === requestVersion.current) setError(errMsg(error, "Could not load document."));
+      if (version === requestVersion.current) {
+        setError(errMsg(error, "Could not load document."));
+        setStale(true);
+      }
     }).finally(() => {
       if (version === requestVersion.current) setLoading(false);
     });
@@ -98,8 +100,8 @@ export default function DocumentDetailPage() {
     setNotice("");
     try {
       await postReindexDoc(docId);
-      await reload();
-      setNotice("Reindex completed. Inspect the extracted facts, then resolve any open reports.");
+      if (await reload()) setNotice("Reindex completed. Inspect the extracted facts, then resolve any open reports.");
+      else setNotice("Reindex completed.");
     } catch (error) {
       setError(errMsg(error, "Reindex failed. Review reports remain open."));
     } finally {
@@ -164,43 +166,54 @@ export default function DocumentDetailPage() {
   const date = detail.paperless.created || detail.graph.document?.date;
   const correspondent = detail.graph.document?.correspondent || detail.paperless.correspondent;
   const entities = detail.graph.entities.map(nodeFromPayload).filter(entity => entity !== null);
-  const kinds = [...new Set(entities.map(entity => entity.label))];
+  const byKind = new Map<string, typeof entities>();
+  for (const entity of entities) {
+    const group = byKind.get(entity.label);
+    if (group) group.push(entity);
+    else byKind.set(entity.label, [entity]);
+  }
+  const busy = reindexing || feedbackSending || resolving !== null || loading;
 
   return (
     <div className="h-full overflow-y-auto">
       <PageTitle name={`${title} · Document ${docId}`} />
       <div className="mx-auto max-w-6xl space-y-8 p-4 md:px-12 md:py-10">
-        <header className="space-y-4">
+        <header className="space-y-4 [overflow-wrap:anywhere]">
           <Link href="/documents" className="inline-flex min-h-11 items-center gap-2 label-13 text-fg-muted underline underline-offset-4 md:min-h-0">
             <ArrowLeft className="size-4" aria-hidden /> Back to Documents
           </Link>
-          <h1 className="doc-title text-[22px] leading-7 text-balance">{title}</h1>
+          <div className="flex items-center gap-4">
+            <DocumentGlyph type={docType} className="w-10 md:w-12" />
+            <div className="min-w-0 flex-1">
+              <div className="mb-1 flex items-center gap-3 label-12 tabular-nums text-fg-muted"><TypeDot type={docType} />Document #{docId}</div>
+              <h1 className="doc-title text-[22px] leading-7 text-balance">{title}</h1>
+            </div>
+          </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 label-13 text-fg-muted tabular-nums">
-            <TypeDot type={docType} />
-            {date ? <span>Date: {String(date).slice(0, 10)}</span> : null}
+            {date ? <span>Date: {formatSourceDate(String(date), true)}</span> : null}
             {correspondent ? <span>{typeof correspondent === "number" ? "Correspondent ID" : "Correspondent"}: {String(correspondent)}</span> : null}
-            <span>{detail.processing.processed ? "Processed" : "Not processed"}</span>
-            <span>{detail.processing.chunk_count || 0} chunks</span>
+            <span className="inline-flex items-center gap-1.5">{detail.processing.processed && <CheckCircle2 className="size-4 text-ink" aria-hidden />}{detail.processing.processed ? "Processed" : "Not processed"}</span>
+            <span>{detail.processing.chunk_count || 0} {detail.processing.chunk_count === 1 ? "chunk" : "chunks"}</span>
             {detail.processing.open_feedback_count ? <Badge variant="destructive">{detail.processing.open_feedback_count} open review reports</Badge> : null}
           </div>
           <div className="flex flex-wrap gap-2">
-            {paperlessUrl && <Button asChild variant="outline"><a href={paperlessUrl} target="_blank" rel="noopener noreferrer"><ExternalLink aria-hidden />Open in Paperless</a></Button>}
-            <Button onClick={handleReindex} loading={reindexing}><RefreshCw aria-hidden />Reindex</Button>
-            <Button asChild variant="ghost"><Link href={`/query?q=${encodeURIComponent(`Why would document ${docId} be used as a source?`)}`}>Why sourced?</Link></Button>
+            {paperlessUrl && <Button asChild><a href={paperlessUrl} target="_blank" rel="noopener noreferrer"><ExternalLink aria-hidden />Open in Paperless</a></Button>}
+            <Button onClick={handleReindex} disabled={busy || stale} variant="outline" loading={reindexing}><RefreshCw aria-hidden />Reindex</Button>
+            <Button asChild variant="ghost"><Link href={`/query?q=${encodeURIComponent(`Why would document ${docId} be used as a source?`)}`}><MessageSquare aria-hidden />Why sourced?</Link></Button>
           </div>
         </header>
 
-        {error && <Alert variant="destructive"><AlertDescription>{error}<Button variant="link" onClick={reload}>Reload document</Button></AlertDescription></Alert>}
+        {error && <Alert variant="destructive"><AlertDescription>{stale && <p>This copy may be out of date. Reload before reviewing the extraction.</p>}{error}<Button variant="link" onClick={reload}>Reload document</Button></AlertDescription></Alert>}
         {notice && <Alert variant="success" role="status"><AlertDescription>{notice}</AlertDescription></Alert>}
 
         <section aria-labelledby="extraction-heading" className="space-y-5 border-t pt-6">
-          <h2 id="extraction-heading" className="heading-16">Extracted from this document</h2>
-          {entities.length ? <div className="grid gap-6 md:grid-cols-2">
-            {kinds.map(kind => <div key={kind} className="space-y-2">
-              <h3><KindShape label={kind} /></h3>
-              <ul className="space-y-1">
-                {entities.filter(entity => entity.label === kind).map(entity => <li key={entity.id}>
-                  <Link href={`/graph?focus=${encodeURIComponent(entity.id)}`} className="inline-flex min-h-11 items-center label-14 underline underline-offset-4 md:min-h-8">{displayName(entity.name, entity.id, entity.label)}</Link>
+          <h2 id="extraction-heading" className="heading-16 flex items-center gap-2"><Network className="size-4 text-ink" aria-hidden />Extracted from this document</h2>
+          {entities.length ? <div className="grid gap-x-8 gap-y-4 sm:grid-cols-2">
+            {[...byKind].map(([kind, members]) => <div key={kind} className="min-w-0">
+              <h3 className="mb-1"><KindShape label={kind} /></h3>
+              <ul>
+                {members.map(entity => <li key={entity.id}>
+                  <Link href={`/graph?focus=${encodeURIComponent(entity.id)}`} className="group inline-flex min-h-11 items-center gap-1.5 label-14 text-ink underline-offset-4 [overflow-wrap:anywhere] hover:underline md:min-h-8">{displayName(entity.name, entity.id, entity.label)}<ArrowUpRight aria-hidden className="size-3.5 shrink-0" /></Link>
                 </li>)}
               </ul>
             </div>)}
@@ -212,12 +225,19 @@ export default function DocumentDetailPage() {
                 const props = (rel.rel_props || {}) as Record<string, unknown>;
                 const target = (rel.props || {}) as Record<string, unknown>;
                 const support = relationshipSupport(props);
-                const stated = new Set(support.filter(record => !record.inferred).map(record => record.documentId)).size;
-                const inferred = new Set(support.filter(record => record.inferred).map(record => record.documentId)).size;
-                const state = !support.length && props.inferred !== true && props.implied !== true ? "No support record" : stated && inferred ? `Stated in ${stated}, inferred in ${inferred}` : inferred || props.inferred === true || props.implied === true ? "Inferred" : "Supported";
-                return <li key={idx} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 copy-14">
-                  <span>{nodeLabelText(String(rel.rel_type).replace(/_/g, " "))} {String(target.name || target.title || target.display_name || "Unknown entity")}</span>
-                  <span className="label-12 text-fg-muted tabular-nums">{state}</span>
+                const inferred = support.filter(record => record.inferred).length;
+                const stated = support.length - inferred;
+                const state = !support.length ? (props.inferred === true || props.implied === true ? "Inferred" : "No support record")
+                  : stated && inferred ? `Stated in ${stated}, inferred in ${inferred}` : inferred ? "Inferred" : "Supported";
+                const relation = nodeLabelText(String(rel.rel_type).replace(/_/g, " "));
+                const name = String(target.name || target.title || target.display_name || "Unknown entity");
+                const incoming = relationshipDirection(rel.direction) === "incoming";
+                return <li key={idx} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-3 copy-14">
+                  <span className="[overflow-wrap:anywhere]">{incoming ? `${name} ${relation.toLowerCase()} this document` : `${relation} ${name}`}</span>
+                  <span className="inline-flex items-center gap-2 label-12 text-fg-muted tabular-nums">
+                    {state !== "No support record" && <span aria-hidden className={`w-5 border-t-2 ${inferred ? "border-dashed border-partial" : "border-ink"}`} />}
+                    {state}
+                  </span>
                 </li>;
               })}
             </ul> : <p className="copy-14 text-fg-muted">No relationships extracted.</p>}
@@ -225,7 +245,7 @@ export default function DocumentDetailPage() {
         </section>
 
         <section aria-labelledby="chunks-heading" className="space-y-4 border-t pt-6">
-          <h2 id="chunks-heading" className="heading-16">Indexed chunks</h2>
+          <h2 id="chunks-heading" className="heading-16 flex items-center gap-2"><ScanText className="size-4 text-ink" aria-hidden />Indexed chunks</h2>
           {detail.chunks.length ? detail.chunks.map(chunk => <article key={chunk.chunk_index} className="space-y-2 rounded-lg border bg-surface p-4">
             <h3 className="label-12 text-fg-muted tabular-nums">Chunk {chunk.chunk_index}</h3>
             <p className="ocr max-w-(--measure) whitespace-pre-wrap break-words">{chunk.content}</p>
@@ -248,7 +268,7 @@ export default function DocumentDetailPage() {
           <Alert role="note"><AlertDescription>Open reports mark derived extraction as disputed. Original OCR remains available. Reindexing keeps reports open until you inspect and resolve them.</AlertDescription></Alert>
           <div className="max-w-2xl space-y-3">
             <Textarea id="review" className="scroll-mt-24" value={feedbackNote} onChange={event => setFeedbackNote(event.target.value)} placeholder="What looks wrong?" aria-label="Extraction review report" rows={3} />
-            <Button onClick={handleFeedback} disabled={!feedbackNote.trim()} loading={feedbackSending} variant="secondary"><FileText aria-hidden />Mark extraction wrong</Button>
+            <Button onClick={handleFeedback} disabled={!feedbackNote.trim() || busy || stale} loading={feedbackSending} variant="secondary"><FileText aria-hidden />Mark extraction wrong</Button>
             {(detail.feedback || []).map(report => <div key={report.id} className="space-y-3 rounded-lg border bg-surface p-4 copy-14">
               <div className="flex flex-wrap items-center justify-between gap-2"><Badge variant={report.status === "open" ? "destructive" : "outline"}>{report.status === "open" ? "Open" : "Resolved"}</Badge><span className="label-12 text-fg-muted tabular-nums">{new Date(report.created_at).toLocaleDateString()}</span></div>
               <p className="whitespace-pre-wrap break-words">{report.note || report.reason}</p>
@@ -262,7 +282,7 @@ export default function DocumentDetailPage() {
                   </SelectContent>
                 </Select>
                 <Textarea aria-label={`Review note for report ${report.id}`} placeholder="What did you check against the original source?" value={resolutionNotes[report.id] || ""} onChange={event => setResolutionNotes({ ...resolutionNotes, [report.id]: event.target.value })} rows={2} />
-                <Button variant="outline" disabled={!resolutionNotes[report.id]?.trim() || resolving !== null || reindexing} onClick={() => handleResolve(report.id)}>{resolving === report.id ? "Resolving…" : "Resolve reviewed report"}</Button>
+                <Button variant="outline" disabled={!resolutionNotes[report.id]?.trim() || busy || stale} onClick={() => handleResolve(report.id)}>{resolving === report.id ? "Resolving…" : "Resolve reviewed report"}</Button>
               </>}
             </div>)}
           </div>

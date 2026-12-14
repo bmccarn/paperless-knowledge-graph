@@ -50,6 +50,15 @@ test("a label skips a candidate under a pill and takes the next free one", () =>
   assert.ok(box.x1 <= pill.x0 || box.x0 >= pill.x1 || box.y1 <= pill.y0 || box.y0 >= pill.y1, "The label is clear of the pill");
 });
 
+test("a name can fit in the narrow gap between a group and a neighboring label", () => {
+  const candidates = labelCandidates(0, -152, 8, 84, [0, -1]);
+  const bounds = { x0: -45, x1: 45, y0: -220, y1: -140 };
+  const group = { x0: -20, x1: 20, y0: -215, y1: -187 };
+  const neighbor = { x0: 15, x1: 155, y0: -167, y1: -151 };
+  const [box] = placeLabels([{ candidates, rule: "optional" }], [group, neighbor], bounds);
+  assert.ok(box && box.y0 >= group.y1 && box.y1 <= neighbor.y0);
+});
+
 test("crowded labels yield by rule: optional skips, all never covers a pill, force always draws", () => {
   const candidates = labelCandidates(0, 0, 8, 60, null);
   const cover = { x0: -500, y0: -500, x1: 500, y1: 500 };

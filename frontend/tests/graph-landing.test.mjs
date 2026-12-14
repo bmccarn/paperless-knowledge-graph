@@ -22,6 +22,8 @@ test("search rows keep entities only and read the derived fields", () => {
   assert.equal(entityRow(raw("d", "Person", "Harbor", { owner_match: true })).ownerMatch, true);
   assert.equal(entityRow({ labels: ["Document"], properties: { paperless_id: 4 } }), null);
   assert.equal(entityRow(raw("r", "DocumentRef", "Referenced letter")), null);
+  assert.equal(entityRow(raw("r", "Person", "Referenced letter", { labels: ["Person", "DocumentRef"] })), null);
+  assert.equal(entityRow(raw("r", "Person", "Letter", { labels: ["Person", "Document"] })), null);
   assert.equal(entityRow({ labels: ["Person"], properties: { name: "No id" } }), null);
   assert.equal(entityRow(raw("b", "Person", "Dana")).documents, 2);
   assert.equal(entityRow({ labels: ["Person"], properties: { uuid: "c" } }).documents, 0);
@@ -54,6 +56,11 @@ test("?q= opens an entity only when exactly one name equals the text", () => {
   assert.equal(exactMatch([row("1", "Person", "Dana Whitlock"), row("2", "Person", "Dana Whitlock Jr")], " dana whitlock ").id, "1");
   assert.equal(exactMatch([row("1", "Person", "Dana"), row("2", "Organization", "DANA")], "dana"), null);
   assert.equal(exactMatch([row("1", "Person", "Dana Whitlock")], "dana"), null);
+  const dana = row("1", "Person", "Dana"), similar = row("2", "Person", "Dana Whitlock");
+  assert.equal(exactMatch([dana], "Dana", true), null, "the exact-name group could continue on another page");
+  assert.equal(exactMatch([dana, similar], "Dana", true), dana, "the first partial match ends the exact-name group");
+  assert.equal(exactMatch([dana, row("3", "Organization", "DANA")], "Dana", true), null);
+  assert.equal(exactMatch([similar, dana], "Dana", true), null, "do not trust an unordered partial page");
 });
 
 test("most connected leaves out the owner and its other matches, and keeps 10", () => {

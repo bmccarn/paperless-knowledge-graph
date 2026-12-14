@@ -197,8 +197,14 @@ try {
   await page.waitForURL(url => url.searchParams.get('sel') === 'ex-car');
   const growCar = inspector(page).getByRole('button', { name: 'Show 6 more links from here' });
   await growCar.click({ trial: true }); // enabled once the car's links arrive
+  await settle(page, ': 9 entities', '+8');
+  const keyboardZoom = await page.locator('canvas').first().evaluate(canvas => canvas.__zoom.k);
   await growCar.press('Enter');
   await page.waitForURL(url => url.searchParams.get('x') === 'ex-car');
+  const grown = await settle(page, ': 15 entities', '+2');
+  assert.equal(await page.locator('canvas').first().evaluate(canvas => canvas.__zoom.k), keyboardZoom,
+    'Expanding from the keyboard after the inspector opens preserves zoom');
+  assert.ok(grown['Car loan CL-7710'], 'The new branch is visible after expanding from the inspector');
 
   // A selected node whose links did not load offers Retry in the inspector.
   let failCar = true;
@@ -211,6 +217,26 @@ try {
   await inspector(page).getByRole('button', { name: 'Show 6 more links from here' }).waitFor();
 
   // Sparse and empty roots.
+  // Reach an entity by name and keyboard without depending on the renderer's label budget.
+  await page.goto(`${root}&x=ex-car,ex-loan`);
+  await trail(page).getByText(/^Browse 18 entities/).click();
+  const find = trail(page).getByRole('searchbox', { name: 'Find in this graph' });
+  await find.fill('missing company');
+  await trail(page).getByText('No entity in this graph matches.').waitFor();
+  await find.fill('Saltmarsh');
+  await find.press('ArrowDown');
+  assert.match(await page.evaluate(() => document.activeElement.textContent), /Saltmarsh Lending/);
+  await page.keyboard.press('Enter');
+  await page.waitForURL(url => url.searchParams.get('sel') === 'ex-servicer');
+  await inspector(page).getByRole('button', { name: 'Open in Focus' }).waitFor();
+  // Remove the branch that supplies the selected relationship. Its URL must not resurrect a stale selection.
+  await page.goto(`${root}&x=ex-car,ex-loan&sel=ex-loan~PAID_TO~ex-servicer`);
+  await page.getByRole('region', { name: 'Inspector: link' }).waitFor();
+  const shelf = page.getByRole('region', { name: /^Evidence ·/ });
+  assert.equal(await shelf.locator('a[data-marked]').count(), 3, 'the loan link shows its own three records');
+  await trail(page).getByRole('button', { name: 'Collapse Car loan CL-7710' }).click();
+  await page.waitForURL(url => url.searchParams.get('x') === 'ex-car' && !url.searchParams.has('sel'));
+
   await page.goto(`${base}/graph?focus=ex-hq&view=explore`);
   await settle(page, 'Explore from 12 Wharf Rd: 2 entities, 1 link, 1 hop.');
   await page.goto(`${base}/graph?focus=nb-leaf&view=explore`);

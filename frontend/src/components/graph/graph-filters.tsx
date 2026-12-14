@@ -7,7 +7,7 @@ import { TypeDot } from "@/components/kind-shape";
 import { DOCUMENT_TYPE_KEYS, documentType } from "@/lib/categories";
 import { defaultFilters, filterLinks, ownerHidden, type GraphFilters } from "@/lib/graph-filters";
 import { drawableLinks, FAMILIES, type NodeSummary } from "@/lib/graph-layout";
-import type { LegendItems } from "@/lib/graph-inspector";
+import { plural, type LegendItems } from "@/lib/graph-inspector";
 import type { GraphView } from "@/lib/graph-url-state";
 import { LegendContent } from "./graph-legend";
 
@@ -59,7 +59,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
       </label>)}
     </fieldset>
     <fieldset disabled={overview || path} className={field}><legend>Confidence</legend>
-      <label className={row} htmlFor="graph-confidence">Minimum <output className="ml-auto tabular-nums">{filters.minConfidence.toFixed(2)}</output><span className="tabular-nums text-fg-muted">{count()} links</span></label>
+      <label className={row} htmlFor="graph-confidence">Minimum <output className="ml-auto tabular-nums">{filters.minConfidence.toFixed(2)}</output><span className="tabular-nums text-fg-muted">{plural(count(), "link")}</span></label>
       <input id="graph-confidence" type="range" min="0" max="1" step="0.05" value={filters.minConfidence} onChange={event => change({ minConfidence: Number(event.target.value) })} className="h-11 w-full accent-(--accent-solid) md:h-6" />
       <label className={row}><input type="checkbox" checked={filters.noScore} onChange={event => change({ noScore: event.target.checked })} className="size-4 accent-(--accent-solid)" />Include links with no score<span className={countClass}>{filterLinks(links, documents, { ...filters, noScore: true }, undefined, view).filter(link => link.records.some(record => record.confidence === null)).length}</span></label>
     </fieldset>
@@ -75,7 +75,7 @@ export function GraphFilterControls({ summary, filters, view, onChange, count: c
     <fieldset disabled={overview || path} className={field}><legend>Document type</legend>
       <div className="flex flex-wrap gap-2">{types.map(key => <Button key={key} variant="outline" aria-pressed={filters.types === null || filters.types.includes(key)}
         onClick={() => { const next = toggle(filters.types ?? types, key); change({ types: next.length === types.length ? null : next }); }}
-        className="h-11 gap-2 px-2.5 aria-pressed:border-fg aria-pressed:bg-raised md:h-8"><TypeDot type={key} /><span className="tabular-nums text-fg-muted">{count({ types: [key] })}</span></Button>)}</div>
+        className="h-11 gap-2 px-2.5 transition-none hover:border-fg-muted hover:bg-raised aria-pressed:border-ink aria-pressed:bg-accent-bg aria-pressed:text-ink aria-pressed:hover:border-fg md:h-8"><TypeDot type={key} /><span className="tabular-nums text-fg-muted">{count({ types: [key] })}</span></Button>)}</div>
     </fieldset>
     <fieldset className="space-y-2 [&>legend]:mb-3 [&>legend]:label-13 [&>legend]:font-semibold"><legend>Owner{overview && <span className="font-normal text-fg-muted"> · relationships and document mentions</span>}</legend>
       <label className={row}><input type="checkbox" checked={ownerHidden(filters, view)} onChange={event => change({ owner: event.target.checked ? "hide" : "show" })} className="size-4 accent-(--accent-solid)" />Hide the owner entity<span className={countClass}>{count({ owner: "hide" })}</span></label>
@@ -90,9 +90,9 @@ export function GraphFiltersSheet({ legend, ...props }: Props & { legend?: Legen
   const total = props.count ? props.count(props.filters)
     : filterLinks(!summary ? [] : props.view === "table" ? summary.links : drawableLinks(summary), summary?.documents ?? {}, props.filters, undefined, props.view).length;
   return <Sheet>
-    <SheetTrigger asChild><Button variant="outline" className="h-11 gap-2 md:h-9"><SlidersHorizontal className="size-4" />Filters{chips.length > 0 && <span className="tabular-nums">{chips.length}</span>}</Button></SheetTrigger>
+    <SheetTrigger asChild><Button disabled={!summary && !props.count} variant="outline" className="h-11 gap-2 md:h-9"><SlidersHorizontal className="size-4" />Filters{chips.length > 0 && <span className="tabular-nums">{chips.length}</span>}</Button></SheetTrigger>
     <SheetContent side="left" className="gap-0 max-md:max-w-none md:w-[380px]" aria-describedby="graph-filter-description">
-      <div className="border-b px-5 pb-4 pt-5"><SheetTitle className="heading-16">Filters</SheetTitle><SheetDescription id="graph-filter-description" className="mt-1">{summary?.focus.name ?? "The archive"} · <span role="status" className="tabular-nums">{total} links match</span></SheetDescription></div>
+      <div className="border-b px-5 pb-4 pt-5"><SheetTitle className="heading-16">Filters</SheetTitle><SheetDescription id="graph-filter-description" className="mt-1">{summary?.focus.name ?? "The archive"} · <span role="status" className="tabular-nums">{plural(total, "link")} {total === 1 ? "matches" : "match"}</span></SheetDescription></div>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         <GraphFilterControls {...props} />
         {legend && <section aria-labelledby="graph-filter-legend" className="mt-5 space-y-2">
@@ -102,7 +102,7 @@ export function GraphFiltersSheet({ legend, ...props }: Props & { legend?: Legen
       </div>
       <div className="flex shrink-0 items-center justify-between gap-3 border-t p-4 pb-[calc(16px+env(safe-area-inset-bottom))]">
         <Button variant="ghost" className="h-11" onClick={() => props.onChange(defaultFilters())}>Reset filters</Button>
-        <SheetClose asChild><Button className="h-11 tabular-nums">Show {total} links</Button></SheetClose>
+        <SheetClose asChild><Button className="h-11 tabular-nums">Show {plural(total, "link")}</Button></SheetClose>
       </div>
     </SheetContent>
   </Sheet>;

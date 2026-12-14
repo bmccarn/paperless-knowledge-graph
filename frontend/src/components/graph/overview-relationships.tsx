@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, ChevronRight, Loader2, X } from "lucide-react";
+import { Pager } from "@/components/pager";
 import { KindShape } from "@/components/kind-shape";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -13,42 +14,6 @@ import { LinkEvidence } from "./link-evidence";
 
 const PAGE = "100";
 const SUPPORT = { supported: "Supported", mixed: "Mixed", inferred: "Inferred" } as const;
-
-type Request = { key: string; after: string; previous: RelationshipPage[]; attempt: number };
-type Result = { id: string; pages: RelationshipPage[]; error: string | null };
-const NONE: RelationshipPage[] = [];
-
-/**
- * Pages of `GET /graph/relationships` for one query, loaded in order. A failed page keeps the pages before it and
- * offers a retry of that page; until the first page arrives, nothing is counted.
- */
-function useRelationshipPages(params: Record<string, string>) {
-  const key = JSON.stringify(params);
-  const [request, setRequest] = useState<Request | null>(null);
-  const [result, setResult] = useState<Result | null>(null);
-  // A new query starts again at its first page.
-  const current = request?.key === key ? request : null;
-  const id = JSON.stringify([key, current?.after ?? "", current?.attempt ?? 0]);
-  useEffect(() => {
-    let live = true;
-    const previous = current?.previous ?? NONE;
-    getGraphRelationships({ ...JSON.parse(key), limit: PAGE, ...(current?.after ? { after: current.after } : {}) }).then(
-      page => { if (live) setResult({ id, pages: [...previous, page], error: null }); },
-      error => { if (live) setResult({ id, pages: previous, error: errMsg(error, "Request failed.") }); });
-    return () => { live = false; };
-  }, [key, current, id]);
-  const done = result?.id === id ? result : null;
-  const pages = done?.pages ?? current?.previous ?? NONE;
-  const last = pages.at(-1);
-  const relationships = useMemo(() => pages.flatMap(page => page.relationships), [pages]);
-  const nodes = useMemo(() => Object.assign({}, ...pages.map(page => page.nodes)) as RelationshipPage["nodes"], [pages]);
-  const documents = useMemo(() => Object.assign({}, ...pages.map(page => page.documents)) as RelationshipPage["documents"], [pages]);
-  return {
-    relationships, nodes, documents, loading: !done, error: done?.error ?? null, total: last?.total ?? null,
-    more: last?.next ? () => setRequest({ key, after: last.next!, previous: pages, attempt: 0 }) : null,
-    retry: () => setRequest({ key, after: current?.after ?? "", previous: current?.previous ?? NONE, attempt: (current?.attempt ?? 0) + 1 }),
-  };
-}
 
 /** The largest page the route serves. */
 const MATCH_PAGE = "1000";
@@ -91,7 +56,7 @@ export function useMatches<P extends MatchPage, T extends { key: string }>(param
       const current = previous?.key === key ? previous : start;
       return live && current.token === token && current.after === after ? change(current) : previous;
     });
-    load({ ...JSON.parse(key), limit: MATCH_PAGE, ...(after ? { after } : {}) }).then(
+    load({ limit: MATCH_PAGE, ...JSON.parse(key), ...(after ? { after } : {}) }).then(
       page => apply(current => {
         const first = current.pages[0];
         // A last page whose run holds another count than its total also read across a change, so it restarts too.
@@ -115,7 +80,7 @@ export function useMatches<P extends MatchPage, T extends { key: string }>(param
   const nodes = useMemo(() => Object.assign({}, ...run.pages.map(page => page.nodes)) as RelationshipPage["nodes"], [run.pages]);
   const next = last?.next ?? null;
   return {
-    items, nodes, total: run.pages[0]?.total ?? null, loading: run.after !== null && !run.error, error: run.error,
+    items, nodes, pages: run.pages, total: run.pages[0]?.total ?? null, loading: run.after !== null && !run.error, error: run.error,
     restarts: run.restarts, complete: !!last && !next && !run.error && run.after === null && items.length === last.total,
     more: next && run.after === null && !run.error ? () => setRun({ ...run, after: next }) : null,
     all: () => setRun(run.after === null && !run.error && next ? { ...run, all: true, after: next } : { ...run, all: true }),
@@ -124,10 +89,17 @@ export function useMatches<P extends MatchPage, T extends { key: string }>(param
   };
 }
 
+/** Inspector pages have a smaller limit but obey the same version and count checks as the map. */
+function useRelationshipPages(params: Record<string, string>) {
+  const state = useMatches({ ...params, limit: PAGE }, RELATIONSHIP_PAGES);
+  const documents = useMemo(() => Object.assign({}, ...state.pages.map(page => page.documents)) as RelationshipPage["documents"], [state.pages]);
+  return { ...state, relationships: state.items, documents };
+}
+
 const nodeName = (nodes: RelationshipPage["nodes"], id: string) => nodes[id] ? displayName(nodes[id].name, id, nodes[id].label) : id;
 
 /** "Load 100 more", or the retry for a failed page; the loaded rows stay either way. */
-function Paging({ state, noun }: { state: Pick<ReturnType<typeof useRelationshipPages>, "loading" | "error" | "more" | "retry" | "relationships" | "total">; noun: string }) {
+function Paging({ state, noun }: { state: Pick<ReturnType<typeof useRelationshipPages>, "loading" | "error" | "more" | "retry" | "relationships" | "total" | "restarts">; noun: string }) {
   const { loading, error, more, retry, relationships, total } = state;
   return <>
     {error && (
@@ -140,6 +112,9 @@ function Paging({ state, noun }: { state: Pick<ReturnType<typeof useRelationship
         </AlertDescription>
       </Alert>
     )}
+    {state.restarts > 0 && !error && <p role="status" className="mt-3 label-13 text-fg-muted">
+      The archive changed. The list restarted at the first page.
+    </p>}
     {loading && <p role="status" className="mt-3 flex items-center gap-2 label-13 text-fg-muted"><Loader2 aria-hidden className="size-4 animate-spin" />Loading {noun}</p>}
     {!loading && !error && more && total !== null && (
       <Button variant="outline" size="sm" className="mt-3" onClick={more}>Load more ({relationships.length.toLocaleString("en-US")} of {total.toLocaleString("en-US")})</Button>
@@ -156,7 +131,9 @@ export function EntityRelationships({ entity, params, onSelectPair }: {
     const rows = new Map<string, ArchiveRelationship[]>();
     for (const item of state.relationships) {
       const other = item.source === entity ? item.target : item.source;
-      rows.set(other, [...(rows.get(other) ?? []), item]);
+      const group = rows.get(other);
+      if (group) group.push(item);
+      else rows.set(other, [item]);
     }
     return [...rows];
   }, [state.relationships, entity]);
@@ -174,7 +151,7 @@ export function EntityRelationships({ entity, params, onSelectPair }: {
               <KindShape label={state.nodes[other]?.label ?? ""} bare />
               <span className="truncate label-13 text-fg">{nodeName(state.nodes, other)}</span>
               {/* Until the last page arrives, a later page can add to a neighbor's count. */}
-              <span className="label-12 tabular-nums text-fg-muted">{plural(items.length, "relationship")}{state.more ? " loaded" : ""}</span>
+              <span className="label-12 tabular-nums text-fg-muted">{plural(items.length, "relationship")}{state.complete ? "" : " loaded"}</span>
               <span className="col-start-2 truncate label-12 text-fg-subtle">{items.map(item => typeWords(item.type)).join(" · ")}</span>
             </button>
           </li>))}
@@ -247,19 +224,30 @@ export function OmittedPanel({ matches, omitted, nameOf, onSelectPair, onClose }
   matches: ReturnType<typeof useMatches<RelationshipPage, ArchiveRelationship>>; omitted: ArchiveRelationship[]; nameOf: (id: string) => string;
   onSelectPair: (a: string, b: string) => void; onClose: () => void;
 }) {
-  const [shown, setShown] = useState(Number(PAGE));
+  const [page, setPage] = useState(0);
+  const panel = useRef<HTMLDivElement>(null);
+  const size = Number(PAGE);
+  const count = Math.max(1, Math.ceil(omitted.length / size));
+  const current = Math.min(page, count - 1);
   const name = (id: string) => matches.nodes[id] ? nodeName(matches.nodes, id) : nameOf(id);
   const loaded = matches.items.length;
   return (
-    <div className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: omitted relationships">
+    <div ref={panel} className="relative px-4 pb-8 pt-5 md:px-6 md:pt-6" role="region" aria-label="Inspector: omitted relationships">
       <Button variant="ghost" size="icon-sm" aria-label="Close omitted relationships" onClick={onClose} className="absolute right-2 top-2 md:right-4 md:top-4"><X /></Button>
       <h2 className="font-(family-name:--font-geist-serif-regular) text-[22px] leading-7 text-fg">Omitted relationships</h2>
       <p className="mt-2 copy-14 tabular-nums text-fg-muted">
         {`${omitted.length.toLocaleString("en-US")} loaded ${omitted.length === 1 ? "match has" : "matches have"} no line on the map at this density.`}
         {matches.total !== null && matches.total > loaded && ` ${(matches.total - loaded).toLocaleString("en-US")} more not loaded yet.`}
       </p>
-      <ul aria-label="Omitted relationships" className="mt-3 border-t border-border">
-        {omitted.slice(0, shown).map(item => (
+      <Paging state={{ ...matches, relationships: matches.items }} noun="matches" />
+      {count > 1 && <div className="sticky top-0 z-10 mt-3 bg-surface [&_nav]:px-0">
+        <Pager page={current} pageCount={count} pageSize={size} total={omitted.length} noun="omitted page" onPage={next => {
+          setPage(next);
+          panel.current?.scrollIntoView({ block: "start", inline: "nearest" });
+        }} />
+      </div>}
+      <ul aria-label="Omitted relationships" className="border-t border-border">
+        {omitted.slice(current * size, (current + 1) * size).map(item => (
           <li key={item.key} className="border-b border-border">
             <button type="button" data-key={item.key} onClick={() => onSelectPair(item.source, item.target)} className="grid w-full gap-0.5 py-2 text-left hover:bg-raised">
               <span className="flex flex-wrap items-center gap-x-1.5 label-13 text-fg">
@@ -269,9 +257,7 @@ export function OmittedPanel({ matches, omitted, nameOf, onSelectPair, onClose }
             </button>
           </li>))}
       </ul>
-      {shown < omitted.length
-        ? <Button variant="outline" size="sm" className="mt-3" onClick={() => setShown(value => value + Number(PAGE))}>Show more ({shown.toLocaleString("en-US")} of {omitted.length.toLocaleString("en-US")})</Button>
-        : <Paging state={{ ...matches, relationships: matches.items }} noun="matches" />}
+
     </div>
   );
 }

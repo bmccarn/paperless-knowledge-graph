@@ -79,24 +79,39 @@ const LINE = 16;
  * `outward` points away from the focus: the outer side comes first, or above or below for a node
  * near 12 or 6 o'clock. Without it the label goes 4 px below the node first.
  */
-export function labelCandidates(x: number, y: number, extent: number, width: number, outward: [number, number] | null): Box[] {
-  const at = (left: number, top: number): Box => ({ x0: x + left, y0: y + top, x1: x + left + width, y1: y + top + LINE });
+export function labelCandidates(x: number, y: number, extent: number, width: number, outward: [number, number] | null, height = LINE): Box[] {
+  const at = (left: number, top: number): Box => ({ x0: x + left, y0: y + top, x1: x + left + width, y1: y + top + height });
   const below = at(-width / 2, extent + 4);
-  const above = at(-width / 2, -extent - 4 - LINE);
-  if (!outward) return [below, above, at(extent + 6, -LINE / 2), at(-extent - 6 - width, -LINE / 2)];
+  const above = at(-width / 2, -extent - 4 - height);
+  if (!outward) {
+    // An expanded branch can straddle a long focus name on small screens.
+    const candidates = [below, above, at(extent + 6, -height / 2), at(-extent - 6 - width, -height / 2)];
+    for (const shift of [16, -16, 32, -32, 48, -48]) {
+      candidates.push(at(-width / 2 + shift, extent + 4), at(-width / 2 + shift, -extent - 4 - height));
+    }
+    for (const gap of [8, 16, 24]) {
+      candidates.push(at(-width / 2, extent + 4 + gap), at(-width / 2, -extent - 4 - height - gap));
+    }
+    return candidates;
+  }
   const [dx, dy] = outward;
   const length = Math.hypot(dx, dy) || 1;
   const sin = dx / length, down = dy / length;
   const right = sin >= 0;
-  const side = (shift: number) => at(right ? extent + 6 : -extent - 6 - width, -LINE / 2 + shift);
+  const side = (shift: number) => at(right ? extent + 6 : -extent - 6 - width, -height / 2 + shift);
   const nudges = (down < 0 ? [-9, 9, -18, 18] : [9, -9, 18, -18]).map(side);
   const shifted = [16, 32].flatMap(shift => [below, above].map(box => ({ ...box, x0: box.x0 + (right ? shift : -shift), x1: box.x1 + (right ? shift : -shift) })));
   const ends = down < 0 ? [above, below] : [below, above];
   // Last, the inner side, for a node at the canvas edge.
-  const inner = at(right ? -extent - 6 - width : extent + 6, -LINE / 2);
-  return Math.abs(sin) < 0.3
+  const inner = at(right ? -extent - 6 - width : extent + 6, -height / 2);
+  const candidates = Math.abs(sin) < 0.3
     ? [ends[0], side(0), ...nudges, ends[1], ...shifted, inner]
     : [side(0), ...nudges, ...ends, ...shifted, inner];
+  // A neighboring label may occupy the first line above or below the symbol.
+  for (const gap of [5, 11, LINE]) {
+    candidates.push(at(-width / 2, extent + 4 + gap), at(-width / 2, -extent - 4 - height - gap));
+  }
+  return candidates;
 }
 
 /** A shape to keep in view: its center in graph units, its half size in screen pixels. */
@@ -146,10 +161,10 @@ export type LabelRule = "force" | "all" | "optional";
  */
 export function placeLabels(items: { candidates: Box[]; rule: LabelRule }[], obstacles: Box[], bounds?: Box): (Box | null)[] {
   const placed: Box[] = [];
-  const clear = (box: Box, others: Box[]) => inside(box, bounds) && !others.some(other => overlaps(box, other));
+  const clear = (box: Box) => inside(box, bounds) && !obstacles.some(other => overlaps(box, other));
   return items.map(({ candidates, rule }) => {
-    const box = candidates.find(candidate => clear(candidate, [...obstacles, ...placed]))
-      ?? (rule === "optional" ? undefined : candidates.find(candidate => clear(candidate, obstacles)))
+    const box = candidates.find(candidate => clear(candidate) && !placed.some(other => overlaps(candidate, other)))
+      ?? (rule === "optional" ? undefined : candidates.find(clear))
       ?? (rule === "force" ? candidates[0] : undefined);
     if (box) placed.push(box);
     return box ?? null;

@@ -238,7 +238,7 @@ try {
     rel('rel-owner', 'RELATED_TO', 'rel-a', 'loose', 'supported', [record(7)]),
     ...['rel-c', 'rel-d', 'rel-e'].map((target, at) => rel('rel-a', 'ASSOCIATED_WITH', target, 'other', 'supported', [record(8 + at)])),
   ].sort((p, q) => (p.key < q.key ? -1 : 1));
-  let denied = false;
+  let denied = false, version = 'v';
   const requests = [];
   await page.route('**/api/graph/overview', route => route.fulfill({ json: { version: 'relationships', columns: ['id', 'label', 'name', 'evidence_doc_count', 'link_count'],
     nodes: ids.map(id => [id, id === 'rel-owner' ? 'Person' : 'Organization', entityNames[id], 3, 1]), link_columns: ['source', 'target', 'weight', 'support', 'families'],
@@ -251,7 +251,7 @@ try {
     const matches = archive.filter(item => !(query.get('owner') === 'hide' && ends(item).includes('rel-owner'))
       && (!query.get('entity') || ends(item).includes(query.get('entity'))) && (!query.get('neighbor') || ends(item).includes(query.get('neighbor'))));
     const page = matches.filter(item => item.key > (query.get('after') ?? '')).slice(0, Math.min(2, Number(query.get('limit'))));
-    route.fulfill({ json: { version: 'v', total: matches.length, relationships: page, owner: 'rel-owner',
+    route.fulfill({ json: { version, total: matches.length, relationships: page, owner: 'rel-owner',
       next: page.length && page.at(-1).key < matches.at(-1).key ? page.at(-1).key : null,
       nodes: Object.fromEntries(page.flatMap(ends).map(id => [id, { label: 'Organization', name: entityNames[id] }])),
       documents: Object.fromEntries(page.flatMap(item => item.records).map(({ doc_id }) => [doc_id, { title: `Synthetic letter ${doc_id}`, date: '2026-03-04', doc_type: 'letter' }])) } });
@@ -328,6 +328,16 @@ try {
   await relationships.getByRole('button', { name: 'Retry' }).click();
   await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).waitFor();
   assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 4);
+  // The inspector must never append a page from a different version of the archive.
+  version = 'changed';
+  const startRequest = requests.length;
+  await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).click();
+  await relationships.getByRole('button', { name: /^Load more \([26] of 7\)/ }).waitFor();
+  assert.equal(await relationships.getByRole('list', { name: 'Relationships by neighbor' }).getByRole('button').count(), 2,
+    'a changed version restarts the inspector from the first page');
+  assert.deepEqual(requests.slice(startRequest).filter(q => q.entity === 'rel-a').map(q => Boolean(q.after)), [true, false]);
+  await relationships.getByRole('button', { name: 'Load more (2 of 7)' }).click();
+  await relationships.getByRole('button', { name: 'Load more (4 of 7)' }).waitFor();
   for (const pattern of ['**/api/graph/overview', '**/api/graph/relationships?*', '**/api/graph/link?*']) await page.unroute(pattern);
 
   // Timings on large synthetic archives, reported for the thresholds (worker 1.5 s, 30 fps, response 1.5 MB).

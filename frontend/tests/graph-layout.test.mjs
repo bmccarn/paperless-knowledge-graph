@@ -127,6 +127,22 @@ test("caps and presses count links, not neighbors", () => {
   assert.ok(layer(press).drawn - layer({}).drawn <= 25, `press drew ${layer(press).drawn - layer({}).drawn}`);
 });
 
+test("expanding a narrow family keeps distinct targets and leaves adjacent families in place", () => {
+  docId = 1;
+  const others = ["money", "coverage", "health", "service", "places", "time", "doclinks", "loose", "other"]
+    .flatMap(family => [0, 1].map(index => link(family, family + index, 1, { type: family })));
+  const data = summary([...Array.from({ length: 160 }, (_, index) => link("parties", "item-" + index, 1)), ...others], true);
+  const original = neighborhoodLayout(data, 2);
+  for (const count of [2, 25, 131]) {
+    const layout = neighborhoodLayout(data, 2, { parties: count - 2 });
+    assert.equal(layout.entities, 1 + count + others.length);
+    assert.deepEqual(layout.nodes.filter(item => item.family !== "parties"), original.nodes.filter(item => item.family !== "parties"));
+    for (const [i, a] of layout.nodes.entries()) for (const b of layout.nodes.slice(i + 1)) {
+      assert.ok(Math.hypot(a.x - b.x, a.y - b.y) > 40, `${a.id} touches ${b.id}`);
+    }
+  }
+});
+
 test("a two-family neighbor sits once, in the family with more evidence documents", () => {
   const placed = placeNeighbors(hub());
   assert.ok(placed.get("money").some(member => member.id === "two-family"));
@@ -163,7 +179,7 @@ test("fixed sectors: parties at 12 o'clock, then clockwise; same input gives sam
   const focus = layout.nodes[0];
   assert.deepEqual([focus.kind, focus.x, focus.y], ["focus", 0, 0]);
   for (const node of layout.nodes.slice(1))
-    assert.ok(Math.abs(Math.hypot(node.x, node.y) - (node.kind === "pill" ? 244 : 210)) < 0.01, node.id);
+    assert.ok(Math.abs(Math.hypot(node.x, node.y) - (node.kind === "pill" ? 268 : 210)) < 0.01, node.id);
   // Parties sits above the focus, money to the lower right, places to the lower left.
   const at = id => layout.nodes.find(node => node.id === id);
   assert.ok(at("pill:parties").y < 0);

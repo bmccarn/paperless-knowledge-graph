@@ -23,6 +23,7 @@ try {
   assert.equal(await page.locator('canvas').count(), 0);
   assert.equal(await page.getByText('Rowan Vale: 105 links in 9 families.', { exact: true }).count(), 0, 'Table uses its own full link count');
   assert.equal(await page.getByRole('region', { name: /^Evidence ·/ }).count(), 0);
+  assert.ok(await table.evaluate(t => t.offsetWidth <= t.parentElement.offsetWidth), "all ten columns fit at 1440 px");
   const expected = tableRows(hub, neighborhoodLayout(hub, familyCap(true, false)));
   const keys = [], drawn = [];
   do {
@@ -33,6 +34,8 @@ try {
     const next = page.getByRole('button', { name: 'Next page', exact: true });
     if (await next.isDisabled()) break;
     await table.locator('tbody tr').last().scrollIntoViewIfNeeded();
+    const top = await table.evaluate(t => t.parentElement.parentElement.getBoundingClientRect().top);
+    assert.ok(Math.abs((await table.locator('thead').boundingBox()).y - top) < 2, 'headers stay with the rows while scrolling');
     await next.click();
     assert.equal(await table.evaluate(element => element.parentElement.parentElement.scrollTop), 0);
   } while (true);
@@ -56,12 +59,45 @@ try {
   await page.keyboard.press('Enter');
   await page.getByRole('region', { name: 'Inspector: link' }).waitFor();
   assert.equal(await table.locator('tr[aria-current=true]').getAttribute('data-link-key'), key);
+  await page.evaluate(() => document.fonts.ready);
+  const organization = table.getByRole('cell', { name: 'Organization', exact: true }).first();
+  assert.equal(await organization.evaluate(cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    return range.getClientRects().length;
+  }), 1, 'Organization stays on one line with the inspector open');
+  assert.ok(await documents.locator('button span').evaluate(text => text.scrollWidth <= text.clientWidth),
+    'The sorted column label leaves room for its arrow');
   await page.waitForFunction(() => {
     const selected = document.querySelector('tr[aria-current=true]');
     return selected && [...selected.cells].every(cell => getComputedStyle(cell).color === getComputedStyle(selected).color);
   });
   assert.equal(new URL(page.url()).searchParams.get('sel'), key);
   assert.equal(await page.evaluate(() => window.history.length), history, 'Selecting replaces history');
+  // With the inspector open on a small laptop, the name must travel with the evidence columns.
+  await page.setViewportSize({ width: 1024, height: 768 });
+  const nameHeader = table.getByRole('columnheader').filter({ hasText: 'Other entity' });
+  await table.evaluate(t => { t.parentElement.parentElement.scrollLeft = t.scrollWidth; });
+  assert.ok(await nameHeader.evaluate(header => {
+    const t = header.closest('table'), viewport = t.parentElement.parentElement;
+    const name = t.querySelector('tr[aria-current=true]').cells[header.cellIndex];
+    const bounds = viewport.getBoundingClientRect();
+    return viewport.scrollLeft > 0 && [header, name, header.parentElement.lastElementChild].every(cell => {
+      const rect = cell.getBoundingClientRect();
+      return rect.left >= bounds.left && rect.right <= bounds.right;
+    });
+  }), 'The selected name and Latest document column are visible together');
+  await row.press('ArrowUp');
+  await page.keyboard.press('End');
+  for (let step = 0; step < 8; step++) {
+    await page.keyboard.press('ArrowLeft');
+    assert.ok(await nameHeader.evaluate(header => {
+      const focused = document.activeElement.getBoundingClientRect();
+      return focused.left >= header.getBoundingClientRect().right
+        && focused.right <= header.closest('table').parentElement.parentElement.getBoundingClientRect().right;
+    }), 'A focused heading stays visible beside the pinned name');
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
   await page.waitForURL(url => !url.searchParams.has('sel'));
   // Keyboard row navigation reaches sortable headers and leaves exactly one table Tab stop.

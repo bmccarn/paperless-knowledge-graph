@@ -78,7 +78,12 @@ async function open(page, url = hubUrl, ready = /^Rowan Vale: /) {
   await page.goto(url);
   await page.getByText(ready, { exact: true }).waitFor();
   await page.locator('canvas').first().waitFor({ state: 'visible' });
-  // The first layout is fitted once; wait until the camera and the paint stay still.
+  await settled(page);
+  return frameNow(page);
+}
+
+// Read world coordinates only after a fit has finished moving the camera.
+async function settled(page) {
   await page.waitForFunction(() => {
     const zoom = document.querySelector('canvas')?.__zoom;
     if (!zoom || zoom.k === 1 || !Object.keys(window.__frame).length) return false;
@@ -86,7 +91,6 @@ async function open(page, url = hubUrl, ready = /^Rowan Vale: /) {
     if (window.__still?.signature !== signature) window.__still = { signature, since: Date.now() };
     return Date.now() - window.__still.since > 300;
   });
-  return frameNow(page);
 }
 const pillsOf = frame => Object.keys(frame).filter(text => text.startsWith('+')).sort();
 const neighborsOf = frame => Object.keys(frame).filter(text => !text.startsWith('+') && text !== 'Rowan Vale').sort();
@@ -161,7 +165,7 @@ try {
   assert.equal(await page.locator('canvas').first().evaluate(element => element.__zoom.k), closeZoom);
   // Labels keep their screen size at every zoom.
   const close = await frameNow(page);
-  for (const frame of [second, close]) assert.equal(frame['Rowan Vale'].font, 12, `label ${frame['Rowan Vale'].font}px`);
+  for (const frame of [second, close]) assert.equal(frame['Rowan Vale'].font, 15, `label ${frame['Rowan Vale'].font}px`);
   // Fit view returns from the close-up.
   await page.getByRole('button', { name: 'Fit view', exact: true }).click();
   await page.waitForTimeout(600);
@@ -180,17 +184,24 @@ try {
   await page.keyboard.up('Shift');
   // Over 40 nodes, labels that would overlap are skipped; the pill count shows the 22 added neighbors.
   await page.waitForFunction(() => window.__frame['+1 Parties and roles']);
-  await page.waitForTimeout(300);
+  await settled(page);
   const after = await frameNow(page);
   // Harbor Mutual's parties link stays folded: it is drawn once, in money.
   assert.ok(after['+1 Parties and roles'] && !after['+23 Parties and roles'], 'The press adds the 22 hidden parties neighbors');
-  for (const name of ['Harbor Mutual Insurance', 'Hypertension', '+20 Money and accounts'])
-    assert.deepEqual([after[name].worldX, after[name].worldY], [before[name].worldX, before[name].worldY], `${name} keeps its place`);
+  for (const name of ['Harbor Mutual Insurance', 'Hypertension', '+20 Money and accounts']) {
+    const fit = after[name] ?? after[name.split(' ')[0]];
+    assert.deepEqual([fit.worldX, fit.worldY], [before[name].worldX, before[name].worldY], `${name} keeps its place`);
+  }
   await page.screenshot({ path: path.join(artifacts, 'graph-neighborhood-more.png') });
+  await page.getByRole('button', { name: 'Collapse families' }).click();
+  await page.getByText(hubReady, { exact: true }).waitFor();
+  await page.waitForFunction(() => window.__frame['+23 Parties and roles']);
+  await settled(page);
+  assert.deepEqual(world(await frameNow(page)), world(first), 'Collapsing families restores every original position');
 
   // A node selected at the right edge stays visible beside the inspector.
   // Pan the node next to the right edge with a background drag.
-  const start = after['Policy HO-5130 (home)'];
+  const start = (await frameNow(page))['Policy HO-5130 (home)'];
   await page.mouse.move(box.x + 30, box.y + 30);
   await page.mouse.down();
   await page.mouse.move(box.x + 30 + box.width - 40 - start.x, box.y + 30, { steps: 8 });
@@ -207,7 +218,7 @@ try {
   const narrowed = await page.locator('canvas').first().boundingBox();
   assert.ok(selected.x > 10 && selected.x < narrowed.width - 10, `Selected node stays in view: ${selected.x} of ${narrowed.width}`);
   // The selected node's links carry their type and document count, still at 12 px or more.
-  assert.ok((await frameNow(page))['COVERS · 4 docs'], 'The selected link is labeled');
+  assert.ok((await frameNow(page))['Covers · 4 docs'], 'The selected link is labeled');
   assert.ok(await page.evaluate(() => window.__minFont) >= 12, 'No canvas text is smaller than 12 px');
 
   // Names are drawn as literal text; a node without a name shows its kind and a short id, never the id.

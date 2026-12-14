@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { ChevronRight, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { KindShape } from "@/components/kind-shape";
-import { documentsByDate, entityName, linksByFamily, plural, supportText, typeWords, type FamilyGroup } from "@/lib/graph-inspector";
+import { directedType, documentsByDate, entityName, hiddenLinksText, linksByFamily, plural, supportText, type FamilyGroup } from "@/lib/graph-inspector";
 import type { NodeSummary, SummaryLink } from "@/lib/graph-layout";
 import { askHref, DocumentList } from "./entity-inspector";
 
@@ -25,7 +25,7 @@ function LinkRow({ link, selected, onSelectLink }: { link: SummaryLink; selected
         <span className="col-span-2 flex min-w-0 items-center gap-x-1.5 truncate label-12 text-fg-subtle">
           <KindShape label={link.neighbor.label} className="label-12 text-fg-subtle" />
           <span aria-hidden>·</span>
-          <span className="truncate">{typeWords(link.type)}{link.support_state !== "supported" && ` · ${supportText(link)}`}</span>
+          <span className="truncate">{directedType(link)}{link.support_state !== "supported" && ` · ${supportText(link)}`}</span>
         </span>
       </button>
       <Link href={`/graph?focus=${encodeURIComponent(link.neighbor.id)}`} aria-label={`Open ${name}`} className="flex items-center justify-center rounded-md text-fg-muted hover:bg-raised hover:text-fg">
@@ -59,13 +59,12 @@ function FamilySection({ group, selection, onSelectLink }: { group: FamilyGroup;
   );
 }
 
-/** The Graph tab's bar: the view selector and Ask about this, in the height the canvas cannot spare for the entity facts. */
-export function GraphBar({ name, children }: { name: string; children: ReactNode }) {
+/** Keep Ask reachable without spending another row above the map. */
+export function PhoneAsk({ name }: { name: string }) {
   return (
-    <div className="flex shrink-0 items-center gap-2 border-b px-4 py-1">
-      {children}
-      <Button variant="outline" asChild className="h-11 shrink-0 gap-2 text-sm"><Link href={askHref(name)}><MessageSquareText />Ask about this</Link></Button>
-    </div>
+    <Button variant="outline" size="icon-lg" asChild>
+      <Link href={askHref(name)} aria-label="Ask about this" title="Ask about this"><MessageSquareText /></Link>
+    </Button>
   );
 }
 
@@ -78,7 +77,7 @@ export function PhoneLinks({ summary, selection, onSelectLink, unfilteredTotal, 
     <div className="flex flex-col items-center gap-3 px-4 py-10 text-center">
       {unfilteredTotal ? (
         <>
-          <p className="copy-14 text-fg-muted">Your filters hide all {unfilteredTotal} links.</p>
+          <p className="copy-14 text-fg-muted">{hiddenLinksText(unfilteredTotal)}</p>
           <Button variant="outline" onClick={onResetFilters}>Reset filters</Button>
         </>
       ) : <p className="copy-14 text-fg-muted">No direct links extracted. This entity appears in {plural(documentsByDate(summary).length, "document")}.</p>}

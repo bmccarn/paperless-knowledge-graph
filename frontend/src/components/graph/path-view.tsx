@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, ArrowLeftRight, ArrowUp, CircleX, Loader2, MessageSquareText } from "lucide-react";
+import { ArrowDown, ArrowLeftRight, ArrowUp, CircleX, FileText, Loader2, MessageSquareText, Route } from "lucide-react";
 import { KindShape } from "@/components/kind-shape";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,7 @@ import { kindColor, nodeKind } from "@/lib/categories";
 import { nodeLabel, nodeRadius, shapePath } from "@/lib/graph-encoding";
 import { ownerHidden, parseFilters } from "@/lib/graph-filters";
 import { plural, quoteParts, supportText, typeWords } from "@/lib/graph-inspector";
-import { entityName, entityRow, type EntityRow } from "@/lib/graph-landing";
+import { entityName, type EntityRow } from "@/lib/graph-landing";
 import { graphNavigation, listedViews } from "@/lib/graph-url-state";
 import {
   askRelated, bestQuote, forward, linkDocs, MAX_LEN, parseMaxLen, pathLayout, routeText, weakestDocs,
@@ -20,6 +20,7 @@ import {
 } from "@/lib/graph-paths";
 import { cn, errMsg } from "@/lib/utils";
 import { iconData } from "./canvas-icons";
+import { mapBackground } from "./canvas-paint";
 import { GraphHeader } from "./graph-landing";
 import { HeaderViewSwitcher } from "./view-switcher";
 
@@ -32,8 +33,8 @@ export function Toggle({ on, label, onClick }: { on: boolean; label: string; onC
   return (
     <button type="button" aria-pressed={on} onClick={onClick}
       className="inline-flex h-11 items-center gap-2 rounded-md pr-1 label-13 text-fg hover:text-fg md:h-8">
-      <span aria-hidden className={cn("relative h-[18px] w-8 shrink-0 rounded-full border", on ? "border-fg bg-fg" : "border-border-strong")}>
-        <span className={cn("absolute top-[2px] size-3 rounded-full", on ? "left-4 bg-bg" : "left-[2px] bg-fg-muted")} />
+      <span aria-hidden className={cn("relative h-[18px] w-8 shrink-0 rounded-full border", on ? "border-ink bg-accent-solid" : "border-border-strong")}>
+        <span className={cn("absolute top-[2px] size-3 rounded-full", on ? "left-4 bg-on-accent" : "left-[2px] bg-fg-muted")} />
       </span>
       {label}
     </button>
@@ -48,18 +49,19 @@ function EntityPicker({ id, label, value, onChoose }: { id: string; label: strin
   const query = text?.trim() ?? "";
   useEffect(() => {
     if (query.length < 2) return;
-    let current = true;
-    const timer = setTimeout(() => searchEntities(query, 8).then(
-      data => { if (current) setFound({ query, rows: ((data.results ?? []) as unknown[]).map(entityRow).filter((row): row is EntityRow => row !== null) }); },
-      () => { if (current) setFound({ query, rows: null }); }), 150);
-    return () => { current = false; clearTimeout(timer); };
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => searchEntities(query, 8, signal).then(
+      data => { if (!signal.aborted) setFound({ query, rows: data.rows }); },
+      () => { if (!signal.aborted) setFound({ query, rows: null }); }), 150);
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [query]);
   const shown = found?.query === query ? found : null;
   const options = shown?.rows ?? [];
   const open = query.length >= 2 && shown !== null;
   const choose = (row: EntityRow) => { setText(null); onChoose(row); };
   return (
-    <div className="relative min-w-0 max-md:w-full md:w-[240px]" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setText(null); }}>
+    <div className="relative min-w-0 max-md:w-full min-[560px]:max-md:w-[calc(50%-8px)] md:w-[240px]" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setText(null); }}>
       <label htmlFor={id} className="mb-1 block label-12 text-fg-muted">{label}</label>
       <div className="flex h-11 items-center gap-2 rounded-(--r-ctl) border border-border-strong bg-surface px-2.5 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring md:h-8">
         {value && text === null && <KindShape label={value.label} bare />}
@@ -84,7 +86,7 @@ function EntityPicker({ id, label, value, onChoose }: { id: string; label: strin
       </div>
       {open && (
         <div id={`${id}-results`} role={options.length ? "listbox" : undefined} aria-label={options.length ? `${options.length} results` : undefined}
-          className="absolute inset-x-0 top-full z-30 mt-1 min-w-[280px] rounded-(--r-panel) border border-border bg-overlay p-1.5 shadow-(--shadow-overlay)">
+          className="absolute inset-x-0 top-full z-30 mt-1 max-h-[min(380px,45dvh)] overflow-y-auto rounded-(--r-panel) border border-border bg-overlay p-1.5 shadow-(--shadow-overlay)">
           {options.length ? options.map((row, index) => (
             <div key={row.id} id={`${id}-option-${index}`} role="option" aria-selected={index === active}
               className={cn("grid h-11 cursor-pointer grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-3 rounded-(--r-ctl) px-2 md:h-9",
@@ -145,7 +147,7 @@ function PathNodeMark({ node, x, y, r, faded }: { node: PathNode; x: number; y: 
   );
 }
 
-/** Layered paths, one lane per path; the selected path draws at 3.5 px in --fg with arrows and link labels. */
+/** The selected route joins the colors of its entities. Arrows follow each recorded link. */
 function PathCanvas({ data, a, b, selected, onSelect, width, height }: {
   data: PathsResponse; a: string; b: string; selected: number; onSelect: (index: number) => void; width: number; height: number;
 }) {
@@ -163,7 +165,7 @@ function PathCanvas({ data, a, b, selected, onSelect, width, height }: {
   const order = [...data.paths.keys()].filter(index => index !== selected).concat(selected);
   const onPath = new Set(data.paths[selected].nodes);
   const ends = new Set([a, b]);
-  const lines = [], marks = [];
+  const lines = [], marks = [], gradients = [];
   for (const index of order) {
     const path = data.paths[index];
     const on = index === selected;
@@ -171,38 +173,60 @@ function PathCanvas({ data, a, b, selected, onSelect, width, height }: {
       const link = data.links_detail[key];
       const from = positions.get(path.nodes[k])!, to = positions.get(path.nodes[k + 1])!;
       const { d, at } = curve(from, to, path.length === 1 ? bow[index] : lifts.get(key)!, path.length === 1);
+      const id = `path-light-${k}`;
+      const dash = link.support_state === "inferred" ? "6 4" : undefined;
+      if (on) gradients.push(
+        <linearGradient key={id} id={id} gradientUnits="userSpaceOnUse" x1={from.x} y1={from.y} x2={to.x} y2={to.y}>
+          <stop stopColor={kindColor(nodeKind(data.nodes[path.nodes[k]].label).kind)} />
+          <stop offset="1" stopColor={kindColor(nodeKind(data.nodes[path.nodes[k + 1]].label).kind)} />
+        </linearGradient>);
       lines.push(
-        <g key={`${index}-${key}`} onClick={() => onSelect(index)} className="cursor-pointer">
-          <path d={d} fill="none" stroke="transparent" strokeWidth={14} />
-          <path d={d} fill="none" stroke={on ? "var(--fg)" : "var(--border-strong)"} strokeWidth={on ? 3.5 : 1.5}
-            strokeDasharray={link.support_state === "inferred" ? "6 4" : undefined} />
+        <g key={`${index}-${key}`} onClick={() => onSelect(index)} className="group cursor-pointer" fill="none">
+          <title>{`Path ${index + 1} · ${typeWords(link.type)} · ${supportText(link)}`}</title>
+          <path d={d} stroke="transparent" strokeWidth={18} />
+          {on && <path d={d} stroke={`url(#${id})`} strokeOpacity={0.12} strokeWidth={10} strokeDasharray={dash} />}
+          <path d={d} stroke={on ? `url(#${id})` : "var(--graph-edge)"} strokeWidth={on ? 3 : 1.5}
+            className={on ? undefined : "group-hover:stroke-ink"} strokeDasharray={dash} />
         </g>);
       if (!on) continue;
-      // The arrow sits 90% along the link in its own direction, which can run against the path.
+      // Leave enough room between the arrow and the target symbol, including short links.
       const ahead = forward(data, path, k);
-      const tip = at(ahead ? 0.9 : 0.1);
+      const offset = Math.min(0.33, 32 / Math.max(1, Math.hypot(to.x - from.x, to.y - from.y)));
+      const tip = at(ahead ? 1 - offset : offset);
       const angle = (Math.atan2(ahead ? tip.dy : -tip.dy, ahead ? tip.dx : -tip.dx) * 180) / Math.PI;
       const mid = at(0.5);
-      const flat = Math.abs(to.y - from.y) < 1;
-      const anchor = flat ? "middle" : (to.y < from.y) === (to.x > from.x) ? "end" : "start";
-      const text = `${link.type} · ${plural(linkDocs(link), "doc")}`;
+      const text = typeWords(link.type);
+      const count = plural(linkDocs(link), "doc");
+      const split = Math.abs(to.x - from.x) < (text.length + count.length + 3) * 7 + 44;
       marks.push(
-        <path key={`arrow-${key}`} d="M0,0L-6,-3.5L-6,3.5Z" fill="var(--fg)" transform={`translate(${tip.x},${tip.y}) rotate(${angle})`} />,
-        <text key={`label-${key}`} x={mid.x + (flat ? 0 : anchor === "end" ? -14 : 14)} y={mid.y - (flat ? 10 : 4)} textAnchor={anchor}
-          className="fill-fg text-[12px] font-medium" stroke="var(--bg)" strokeWidth={3} paintOrder="stroke" strokeLinejoin="round">{text}</text>);
+        <path key={`arrow-${key}`} d="M1,0L-8,-5L-8,5Z" fill="var(--fg)" stroke="var(--bg)" strokeWidth={2} paintOrder="stroke" transform={`translate(${tip.x},${tip.y}) rotate(${angle})`} />,
+        <text key={`label-${key}`} x={mid.x} y={mid.y - (split ? 26 : 12)} textAnchor="middle" data-path-label={key}
+          className="fill-fg text-[13px] font-medium" stroke="var(--bg)" strokeWidth={5} paintOrder="stroke" strokeLinejoin="round">
+          {text}<tspan x={split ? mid.x : undefined} dy={split ? 15 : 0} className="fill-fg-muted text-[12px]">{split ? count : ` · ${count}`}</tspan>
+        </text>);
     }
   }
   const nodes = [...positions].map(([id, { x, y }]) => {
     const node = data.nodes[id];
     const end = ends.has(id);
     const faded = !onPath.has(id);
-    const r = end ? 18 : nodeRadius(node.evidence_doc_count ?? 0);
+    const r = end ? 21 : Math.max(12, nodeRadius(node.evidence_doc_count ?? 0));
+    const color = kindColor(nodeKind(node.label).kind);
+    const light = `path-node-${gradients.length}`;
+    if (!faded) gradients.push(<radialGradient key={light} id={light}>
+      <stop stopColor={color} stopOpacity={0.23} /><stop offset="1" stopColor={color} stopOpacity={0} />
+    </radialGradient>);
+    const limit = Math.min(28, Math.floor(((width - 240) / Math.max(1, data.paths[selected].length) - 12) / 7));
+    const name = nodeLabel(node.name, id, node.label);
     return (
       <g key={id}>
+        <title>{nameOf(node)}</title>
+        {!faded && <circle cx={x} cy={y} r={r * 3.8} fill={`url(#${light})`} pointerEvents="none" />}
+        {end && <circle cx={x} cy={y} r={r + 8} stroke={color} strokeOpacity={0.6} fill="var(--bg)" />}
         <PathNodeMark node={node} x={x} y={y} r={r} faded={faded} />
-        <text x={x} y={y + r + 18} textAnchor="middle" stroke="var(--bg)" strokeWidth={3} paintOrder="stroke" strokeLinejoin="round"
-          className={cn(end ? "text-[13px] font-medium" : "text-[12px]", faded ? "fill-fg-subtle" : "fill-fg")}>
-          {nodeLabel(node.name, id, node.label)}
+        <text x={x} y={y + r + (end ? 27 : 22)} textAnchor="middle" stroke="var(--bg)" strokeWidth={3} paintOrder="stroke" strokeLinejoin="round"
+          className={cn(end ? "text-[14px] font-semibold" : "text-[13px] font-medium", faded ? "fill-fg-subtle" : "fill-fg")}>
+          {name.length > limit ? `${name.slice(0, Math.max(1, limit - 1))}…` : name}
         </text>
       </g>
     );
@@ -210,22 +234,14 @@ function PathCanvas({ data, a, b, selected, onSelect, width, height }: {
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" className="absolute inset-0 font-sans"
       aria-label={`${plural(data.paths.length, "path")} from ${nameOf(data.nodes[a])} to ${nameOf(data.nodes[b])}; path ${selected + 1} selected`}>
-      {lines}{nodes}{marks}
+      <defs>{gradients}</defs>
+      {lines}{marks}{nodes}
     </svg>
   );
 }
 
 /** The links of one path as a stepper: each entity, then the link to the next with its support state and best quote. */
 function Steps({ data, path }: { data: PathsResponse; path: GraphPath }) {
-  // Quotes arrive per link from GET /graph/link; a link whose quote fails to load shows none.
-  const [quotes, setQuotes] = useState<Record<string, string | null>>({});
-  useEffect(() => {
-    let active = true;
-    for (const key of path.links) getGraphLink(key).then(
-      found => { if (active) setQuotes(value => ({ ...value, [key]: bestQuote(found.records) })); },
-      () => { if (active) setQuotes(value => ({ ...value, [key]: null })); });
-    return () => { active = false; };
-  }, [path]);
   return (
     <ol aria-label="Steps of the path">
       {path.nodes.map((id, k) => {
@@ -235,21 +251,19 @@ function Steps({ data, path }: { data: PathsResponse; path: GraphPath }) {
         const Arrow = ahead ? ArrowDown : ArrowUp;
         return (
           <li key={id}>
-            <p className="flex min-h-7 items-center gap-2 label-13 font-medium text-fg"><KindShape label={node.label} bare />{nameOf(node)}</p>
+            <p className="flex min-h-8 items-center gap-2 label-13 font-medium text-fg">
+              <KindShape label={node.label} bare />
+              <Link href={`/graph?focus=${encodeURIComponent(id)}`} className="hover:text-ink hover:underline">{nameOf(node)}</Link>
+            </p>
             {link && (
-              <div className="ml-[7px] border-l-2 border-fg py-2 pl-4">
+              <div className={cn("ml-[7px] border-l-2 border-border-strong py-2 pl-4", link.support_state === "inferred" && "border-dashed")}>
                 <p className="flex flex-wrap items-center gap-x-2 label-13 text-fg">
                   <Arrow aria-hidden className="size-3.5 text-fg-muted" />
                   <span aria-hidden>{typeWords(link.type)}</span>
                   <span className="sr-only">{nameOf(data.nodes[link.source])} {typeWords(link.type).toLowerCase()} {nameOf(data.nodes[link.target])}.</span>
                   <span className="label-12 text-fg-muted">{supportText(link)}, <span className="tabular-nums">{plural(linkDocs(link), "doc")}</span></span>
                 </p>
-                {quotes[path.links[k]] && (
-                  <blockquote className="quote mt-2 text-fg">
-                    “{quoteParts(quotes[path.links[k]]!, [nameOf(data.nodes[link.source]), nameOf(data.nodes[link.target])]).map((part, at) => part.match
-                      ? <mark key={at} className="rounded-[2px] bg-mark px-px text-on-mark">{part.text}</mark> : part.text)}”
-                  </blockquote>
-                )}
+                <PathQuote key={path.links[k]} linkKey={path.links[k]} names={[nameOf(data.nodes[link.source]), nameOf(data.nodes[link.target])]} />
               </div>
             )}
           </li>
@@ -257,6 +271,31 @@ function Steps({ data, path }: { data: PathsResponse; path: GraphPath }) {
       })}
     </ol>
   );
+}
+
+/** Keep the selected quote, its inference status and the link to its document together. */
+function PathQuote({ linkKey, names }: { linkKey: string; names: string[] }) {
+  const [quote, setQuote] = useState<ReturnType<typeof bestQuote> | "failed">();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    getGraphLink(linkKey).then(
+      found => { if (active) setQuote(bestQuote(found.records)); },
+      () => { if (active) setQuote("failed"); });
+    return () => { active = false; };
+  }, [linkKey, attempt]);
+  if (quote === "failed") return <p className="label-13 text-fg-muted">Could not load the source.{" "}
+    <button type="button" className="min-h-8 text-ink underline" onClick={() => { setQuote(undefined); setAttempt(value => value + 1); }}>Retry</button>
+  </p>;
+  if (!quote) return null;
+  return <>
+    <blockquote className="quote mt-2 text-fg">
+      “{quoteParts(quote.text, names).map((part, at) => part.match
+        ? <mark key={at} className="rounded-[2px] bg-mark px-px text-on-mark">{part.text}</mark> : part.text)}”
+    </blockquote>
+    <Link className="mt-1 inline-flex min-h-8 items-center gap-1.5 label-12 font-medium text-ink hover:underline max-md:min-h-11"
+      href={`/documents/${quote.docId}`}><FileText aria-hidden className="size-3.5" />Open source{quote.inferred && " · Inferred"}</Link>
+  </>;
 }
 
 /** "2 links · weakest link 3 docs · has an inferred link" */
@@ -276,8 +315,8 @@ function PathList({ data, indexes, selected, onSelect }: { data: PathsResponse; 
       {indexes.map(index => (
         <li key={index}>
           <button type="button" aria-pressed={index === selected} onClick={() => onSelect(index)}
-            className="grid min-h-12 w-full grid-cols-[20px_minmax(0,1fr)] gap-x-2 rounded-(--r-ctl) border border-transparent px-2.5 py-2 text-left hover:bg-raised aria-pressed:border-border-strong aria-pressed:bg-surface">
-            <span className="label-13 tabular-nums text-fg-muted">{index + 1}</span>
+            className="group grid min-h-12 w-full grid-cols-[22px_minmax(0,1fr)] gap-x-2 rounded-(--r-ctl) border border-transparent px-2.5 py-2 text-left hover:bg-raised aria-pressed:border-ink/60 aria-pressed:bg-ink/5">
+            <span className="grid size-5 place-items-center rounded-full border border-border-strong label-12 font-semibold tabular-nums text-fg-muted group-aria-pressed:border-transparent group-aria-pressed:bg-accent-solid group-aria-pressed:text-on-accent">{index + 1}</span>
             <span className="grid gap-0.5">
               <span className="label-13 text-fg">{routeText(data, data.paths[index], nameOf)}</span>
               <PathMeta data={data} path={data.paths[index]} />
@@ -407,17 +446,22 @@ export function PathView({ focus, phone }: { focus: PathNode | null; phone: bool
   );
   else if (!data?.paths.length) message = (
     <p role="status" className="max-w-md text-balance text-center copy-14 text-fg-muted">
-      No path of at most {maxLen} links joins {nameOf(known(a))} and {nameOf(known(b))}.{includeOwner ? "" : " The owner is left out."}
+      {data?.exhausted === false
+        ? `The search stopped early. None of the paths checked between ${nameOf(known(a))} and ${nameOf(known(b))} matched your filters.`
+        : `No path of at most ${maxLen} links joins ${nameOf(known(a))} and ${nameOf(known(b))}.`}
+      {includeOwner ? "" : " The owner is left out."}{allowInferred ? "" : " Inferred links are left out."}
     </p>
   );
 
+  // Keep two paths visible in a short landscape window. Extra lanes can scroll.
+  const minHeight = 140 + Math.max(1, (data?.paths.length ?? 0) - 1) * 72;
   const results = data && data.paths.length > 0 && a && b && (
     <PathResults data={data} a={a} b={b} selected={selected} onSelect={select} maxLen={maxLen}
       includeOwner={includeOwner} allowInferred={allowInferred} phone={phone} />
   );
   return (
-    <div className="flex min-h-0 flex-1 flex-col max-md:overflow-y-auto">
-      <div className="flex flex-wrap items-end gap-x-4 gap-y-3 border-b px-4 py-3 md:px-5">
+    <div className="flex min-h-0 flex-1 flex-col wrap-anywhere max-md:overflow-y-auto">
+      <div className="flex flex-wrap items-end gap-x-4 gap-y-3 border-b bg-surface/50 px-4 py-3 md:px-5">
         <EntityPicker id="path-from" label="From" value={known(a)} onChoose={pick("a")} />
         <Button variant="ghost" size="icon" aria-label="Swap the two entities" title="Swap the two entities" disabled={!a && !b}
           className="size-11 max-md:hidden md:size-8" onClick={() => update({ a: b, b: a }, "push")}><ArrowLeftRight /></Button>
@@ -443,15 +487,17 @@ export function PathView({ focus, phone }: { focus: PathNode | null; phone: bool
           {message ? <div className="flex justify-center px-4 py-10">{message}</div> : results}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1">
-          {/* Below about 1100 px the inspector leaves the canvas too narrow to draw; it scrolls sideways instead. */}
-          <div className="min-h-0 min-w-0 flex-1 overflow-x-auto">
-          <section ref={stage} aria-label="Graph workspace" className="relative h-full min-w-[520px]">
+        <div className="flex min-h-0 flex-1 max-lg:flex-col max-lg:overflow-y-auto">
+          <div className="min-h-0 min-w-0 flex-1 overflow-auto max-lg:shrink-0 max-lg:basis-auto" style={{ minHeight: "min(100%, 212px)" }}>
+          <section ref={stage} aria-label="Graph workspace" style={{ background: mapBackground, minHeight }} className="relative h-full min-w-[660px]">
+            {results && <div className="absolute left-5 top-4 z-10 flex items-center gap-2 label-13 font-medium text-fg-muted">
+              <Route className="size-4 text-ink" />Path {selected + 1} of {data.paths.length} · {plural(data.paths[selected].length, "link")}
+            </div>}
             {message ? <div className="flex h-full items-center justify-center p-8">{message}</div>
               : data && a && b && size && <PathCanvas data={data} a={a} b={b} selected={selected} onSelect={select} width={size.width} height={size.height} />}
           </section>
           </div>
-          {results && <aside aria-label="Evidence inspector" className="w-[380px] shrink-0 overflow-y-auto border-l border-border">{results}</aside>}
+          {results && <aside aria-label="Evidence inspector" className="shrink-0 border-border bg-surface max-lg:border-t lg:w-[330px] lg:overflow-y-auto lg:border-l xl:w-[380px]">{results}</aside>}
         </div>
       )}
     </div>

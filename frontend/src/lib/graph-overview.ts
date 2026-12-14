@@ -200,7 +200,9 @@ export function addMentions(map: OverviewMap, mentions: { doc_id: number; entity
     if (node >= map.nodes.length) nodes[node].documents++;
     pairs[index * 2] = document;
     pairs[index * 2 + 1] = node;
-    entities.set(document, [...(entities.get(document) ?? []), node]);
+    const members = entities.get(document);
+    if (members) members.push(node);
+    else entities.set(document, [node]);
   });
   const unit = 1 / map.scale;
   const placed = (node: number) => !Number.isNaN(positions[node * 2]);
@@ -362,8 +364,12 @@ export function arrangeOverview(response: OverviewResponse, filters: OverviewFil
   const big = ranked.filter(members => members.length >= GROUP_MIN)
     .sort((a, b) => b.length - a.length || lead(a[0], b[0]));
   big.forEach((members, group) => { for (const node of members) groupOf[node] = group; });
-  const inner = new Int32Array(big.length);
-  for (const link of links) if (groupOf[link.source] >= 0 && groupOf[link.source] === groupOf[link.target]) inner[groupOf[link.source]]++;
+  // Bucket in route order so every simulation receives exactly its own edges, in a stable order.
+  const inner = big.map(() => [] as OverviewLink[]);
+  for (const link of links) {
+    const group = groupOf[link.source];
+    if (group >= 0 && group === groupOf[link.target]) inner[group].push(link);
+  }
   const small = ranked.filter(members => members.length < GROUP_MIN)
     .sort((a, b) => b.length - a.length || (nameKey(nodes[a[0]]) < nameKey(nodes[b[0]]) ? -1 : nameKey(nodes[a[0]]) > nameKey(nodes[b[0]]) ? 1 : a[0] - b[0]));
   const linked = new Uint8Array(nodes.length);
@@ -374,7 +380,7 @@ export function arrangeOverview(response: OverviewResponse, filters: OverviewFil
   const grouped = now();
 
   const positions = new Float64Array(nodes.length * 2).fill(NaN);
-  const shapes = big.map(members => layoutGroup(members, links, nodes));
+  const shapes = big.map((members, group) => layoutGroup(members, inner[group], nodes));
   // Packed for a scale, then measured at the scale that fits it; a few rounds settle the room for names and the band.
   const radii = shapes.map(shape => shape.r);
   const widths = big.slice(0, NAMED).map(members => nameWidth(nodeLabel(nodes[members[0]].name, nodes[members[0]].id, nodes[members[0]].label), members.length));
@@ -422,7 +428,7 @@ export function arrangeOverview(response: OverviewResponse, filters: OverviewFil
     });
     const kinds = new Map<string, number>();
     for (const node of members) kinds.set(nodes[node].label, (kinds.get(nodes[node].label) ?? 0) + 1);
-    return { id: nodes[members[0]].id, lead: members[0], members, links: inner[index], x: center.x, y: center.y, r,
+    return { id: nodes[members[0]].id, lead: members[0], members, links: inner[index].length, x: center.x, y: center.y, r,
       kinds: [...kinds].map(([label, count]) => ({ label, count })).sort((p, q) => q.count - p.count || (p.label < q.label ? -1 : 1)) };
   });
   let band = null;

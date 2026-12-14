@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import defaultdict
+from itertools import pairwise
 from typing import Any
 from app.source_text import certifying_text
 
@@ -73,37 +75,27 @@ DATE_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
+def retrieval_terms(question: str) -> set[str]:
+    """Include short phrases and common plurals for routing, never for exact evidence matches."""
+    terms = _signal_terms(question)
+    words = re.findall(r"[^\W_]+", question.lower())
+    terms.update(f"{left} {right}" for left, right in pairwise(words))
+    terms |= {term[:-1] for term in terms if term.endswith("s") and len(term) > 3}
+    terms |= {term[:-3] + "y" for term in terms if term.endswith("ies")}
+    return terms
+
+
 def is_high_stakes_query(question: str, plan: dict[str, Any] | None = None) -> bool:
     plan = plan or {}
     domain = str(plan.get("domain") or "").lower()
     if domain in HIGH_STAKES_DOMAINS:
         return True
-    q = question.lower()
-    return any(
-        term in q
-        for term in (
-            "medical",
-            "blood",
-            "lab",
-            "doctor",
-            "diagnosis",
-            "tax",
-            "irs",
-            "insurance",
-            "policy",
-            "deductible",
-            "mortgage",
-            "loan",
-            "contract",
-            "legal",
-            "lease",
-            "bank",
-            "account",
-            "balance",
-            "va",
-            "disability",
-        )
-    )
+    return not retrieval_terms(question).isdisjoint({
+        "medical", "blood", "bloodwork", "lab", "laboratory", "doctor", "diagnosis", "diagnoses",
+        "tax", "taxes", "taxable", "irs", "w2", "w2s", "k1", "k1s", "1099", "1099s",
+        "insurance", "policy", "deductible", "mortgage", "loan", "contract", "legal", "lease",
+        "bank", "banking", "account", "balance", "va", "disability",
+    })
 
 
 def build_evidence_item(result: dict[str, Any], rank: int, question: str = "") -> dict[str, Any]:
@@ -315,12 +307,12 @@ def structured_fact_count(content: str) -> int:
               | gallons?
               | kwh
               | sq\.?\s*ft\.?
-            )\b
+            )(?!\w)
         )
         """,
         content,
         flags=re.I | re.X,
-    ))
+    )) if re.search(r"\d", content) else 0
     identifier_facts = len(re.findall(
         r"""
         \b(?:
@@ -334,7 +326,7 @@ def structured_fact_count(content: str) -> int:
         content,
         flags=re.I | re.X,
     ))
-    labeled_values = len(re.findall(r"\b[A-Za-z][A-Za-z0-9 /()%.-]{2,50}:\s*\$?\d", content))
+    labeled_values = len(re.findall(r"\b[A-Za-z][A-Za-z0-9 /()%.-]{2,50}:\s*\$?\d", content)) if ":" in content else 0
     return min(80, table_rows + numeric_facts + identifier_facts + labeled_values)
 
 
@@ -361,15 +353,14 @@ def _signal_terms(text: str) -> set[str]:
     EIN, W-2, K-1, 1099, SKU, SSN, VA, etc. Matching is token-based instead of
     substring-based, so short terms do not fire inside unrelated words.
     """
-    terms: set[str] = set()
-    for raw in re.findall(r"[a-z0-9]+(?:[-/][a-z0-9]+)*", text.lower()):
-        terms.add(raw)
-        compact = re.sub(r"[-/]", "", raw)
-        if len(compact) >= 2:
-            terms.add(compact)
-        for part in re.split(r"[-/]", raw):
-            if len(part) >= 2:
-                terms.add(part)
+    # Underscores separate words in document types. Split each distinct compound only once.
+    normalized = unicodedata.normalize("NFC", text.lower()).replace("_", " ")
+    terms = set(re.findall(r"\w+(?:[-/]\w+)*", normalized))
+    compounds = [term for term in terms if "-" in term or "/" in term]
+    for raw in compounds:
+        parts = raw.replace("/", "-").split("-")
+        terms.add("".join(parts))
+        terms.update(part for part in parts if len(part) >= 2)
     return terms
 
 

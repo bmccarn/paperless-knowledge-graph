@@ -241,6 +241,36 @@ try {
   await page.goto(`${base}/entities/review`);
   record('entity_merge_status_retries_stop_when_the_reader_leaves_the_page');
 
+  // A manually started steward holds the same write lock as a post-merge review.
+  await context.request.post(`${base}/api/_fixture/reset`);
+  await page.reload();
+  await candidate('Cedar Lab 1').waitFor();
+  await page.route('**/api/entity-review/steward/task*', route => route.fulfill({ json: { task_id: 'manual' } }));
+  let releaseManual;
+  const manual = new Promise(resolve => { releaseManual = resolve; });
+  await page.route('**/api/task/manual', route => releaseManual(route));
+  await runSteward.click();
+  const pendingManual = await manual;
+  assert.deepEqual(await enabledControls(), []);
+  await pendingManual.fulfill({ json: { status: 'completed', result: { reviewed_count: 3 } } });
+  await page.waitForFunction(() => document.querySelector('article button:enabled'));
+  await page.unroute('**/api/entity-review/steward/task*');
+  record('manual_steward_locks_competing_writes');
+
+  // A late initial journal response cannot replace the result of a merge.
+  let releaseJournal;
+  const journal = new Promise(resolve => { releaseJournal = resolve; });
+  await page.route('**/api/entity-review/merges', route => releaseJournal(route), { times: 1 });
+  await page.reload();
+  const oldJournal = await journal;
+  await candidate('Cedar Lab 1').getByRole('button', { name: 'Merge', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Merge', exact: true }).click();
+  await recent.getByRole('button', { name: 'Undo', exact: true }).waitFor();
+  await oldJournal.fulfill({ json: { merges: [] } });
+  await page.waitForLoadState('networkidle');
+  assert.equal(await recent.getByRole('button', { name: 'Undo', exact: true }).count(), 1);
+  record('late_journal_cannot_remove_undo');
+
   // A merge whose undo hit a conflict shows that status instead of Undo.
   await page.route('**/api/entity-review/merges', route => route.fulfill({ json: { merges: [
     { merge_id: 'synthetic-conflict', primary_uuid: 'synthetic-review-9-left', duplicate_uuid: 'synthetic-review-9-right',

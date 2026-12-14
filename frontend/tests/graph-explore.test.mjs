@@ -85,6 +85,20 @@ test("an expansion adds at most 6 new entities, strongest first, and draws its l
   assert.deepEqual(again.expansions[1].added, ["tag", "tires"], "a second expansion of a node adds what it still has");
 });
 
+test("repeated expansions of a hub never put two entities on the same target", () => {
+  const all = world(Array.from({ length: 130 }, (_, index) => ["hub", "COVERS", "item-" + index]));
+  for (const limits of [DESKTOP, exploreLimits(true)]) {
+    const expanded = Array(20).fill("hub");
+    const layout = exploreLayout(all.get("hub"), all, expanded, limits);
+    assert.equal(layout.nodes.length, Math.min(limits.entities, 1 + limits.start + limits.step * expanded.length));
+    for (const [index, node] of layout.nodes.entries()) for (const other of layout.nodes.slice(0, index)) {
+      const extent = item => shapeExtent(item.label, nodeRadius(item.evidence_doc_count));
+      assert.ok(Math.hypot(node.x - other.x, node.y - other.y) >= extent(node) + extent(other) + 31.99,
+        `${node.id} overlaps ${other.id}`);
+    }
+  }
+});
+
 test("a hop-3 node does not expand", () => {
   const all = sample();
   const layout = exploreLayout(all.get("root"), all, ["car", "loan", "lender"], DESKTOP);

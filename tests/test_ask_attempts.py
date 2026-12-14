@@ -318,8 +318,8 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         status = (await self.status(conv_id)).json()
         self.assertEqual((status["state"], status["error"]), ("failed", main.QUERY_FAILED))
         history = (await self.client.get(f"/conversations/{conv_id}")).json()["messages"]
-        self.assertEqual([m["role"] for m in history], ["user"])
-        self.assertNotIn("999", json.dumps(history))
+        self.assertEqual([(m["role"], m["content"]) for m in history], [("user", "Synthetic question")])
+        self.assertNotIn("UNVERIFIED DRAFT", json.dumps(history))
 
     async def test_generation_errors_and_unfinalized_answers_leave_safe_failures(self):
         self.engine.release.set()

@@ -423,3 +423,45 @@ test("the three columns show each saved answer's state and question, the duplica
   const types = await page.getByRole("region", { name: "Archive by type" }).getByRole("listitem").allInnerTexts();
   assert.deepEqual(types.map(row => row.replace(/\s+/g, " ")), ["Invoice 151", "Medical 150", "Financial statement 1", "Insurance 1"]);
 });
+
+test("an unavailable graph search keeps the query on Status without sending it to Ask", async t => {
+  const { page } = await fixturePage(t);
+  const asked = [];
+  page.on("request", request => { if (request.url().endsWith("/api/query/stream")) asked.push(request.url()); });
+  const unavailable = route => route.fulfill({ status: 503, json: { detail: "Graph unavailable" } });
+  await page.route("**/api/graph/search?*", unavailable);
+  await page.goto(base);
+  const input = page.getByRole("textbox", { name: "Search the knowledge graph" });
+  await input.fill("Alex Example");
+  await input.press("Enter");
+  const failure = page.getByRole("alert").filter({ hasText: "The graph search failed" });
+  await failure.or(page.locator("textarea")).first().waitFor();
+  assert.equal(new URL(page.url()).pathname, "/");
+  assert.equal(await input.inputValue(), "Alex Example");
+  assert.deepEqual(asked, []);
+  await page.unroute("**/api/graph/search?*", unavailable);
+  await failure.getByRole("button", { name: "Retry" }).click();
+  await page.waitForURL(url => url.pathname === "/graph");
+});
+
+test("a delayed first task read cannot reverse completion", async t => {
+  const { page, healthy } = await fixturePage(t);
+  healthy.active_tasks = { "delayed-sync": { status: "running", type: "sync" } };
+  await page.route("**/api/status", route => route.fulfill({ json: healthy }));
+  let pending;
+  const first = new Promise(resolve => { pending = resolve; });
+  let reads = 0;
+  await page.route("**/api/task/delayed-sync", route => {
+    if (!reads++) return pending(route);
+    return route.fulfill({ json: { status: "completed", total_docs: 2, processed: 2, errors: 0 } });
+  });
+  await page.goto(base);
+  const old = await first;
+  await page.clock.runFor(2100);
+  const completed = page.getByRole("heading", { name: "Sync Completed" });
+  await completed.waitFor();
+  await old.fulfill({ json: { status: "running", total_docs: 2, processed: 1, errors: 0 } });
+  await page.clock.runFor(500);
+  await completed.waitFor();
+  assert.equal(await page.getByRole("button", { name: "Cancel", exact: true }).count(), 0);
+});

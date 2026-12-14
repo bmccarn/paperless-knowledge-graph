@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import dynamic from "next/dynamic";
-import { ChevronUp, Info, Loader2, Maximize, Minus, Plus, RotateCw, X } from "lucide-react";
+import { ChevronRight, ChevronUp, GitFork, Info, Loader2, Maximize, Minus, Plus, RotateCw, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { nodeLabelText } from "@/lib/categories";
 import { KindShape } from "@/components/kind-shape";
 import { getGraphNodeSummary, getGraphSubgraph } from "@/lib/api";
 import type { ExplorerGraph, ExplorerLink, ExplorerNode } from "@/lib/graph-data";
@@ -20,7 +21,7 @@ import {
   type ExploreNode,
 } from "@/lib/graph-explore";
 import { defaultFilters, filterLinks, ownerHidden, type GraphFilters } from "@/lib/graph-filters";
-import { documentsByDate, entityName, legendItems, linksOfDocument, plural } from "@/lib/graph-inspector";
+import { documentsByDate, entityName, hiddenLinksText, legendItems, plural } from "@/lib/graph-inspector";
 import { crossCap, drawableLinks, type NodeSummary, type Subgraph, type SubgraphLink, type SummaryLink } from "@/lib/graph-layout";
 import { EXPANSION_LIMIT, parseLinkKey, type GraphUrlState } from "@/lib/graph-url-state";
 import { cn } from "@/lib/utils";
@@ -31,34 +32,39 @@ import { GraphLegend, LegendContent } from "./graph-legend";
 
 const ForceGraphClient = dynamic(() => import("./force-graph-client").then((module) => module.ForceGraphClient), { ssr: false });
 
+const SHORT_SCREEN = "(max-height: 640px)";
+function subscribeShortScreen(notify: () => void) {
+  const query = window.matchMedia(SHORT_SCREEN);
+  query.addEventListener("change", notify);
+  return () => query.removeEventListener("change", notify);
+}
+
 /** The trail panel's width plus its 16 px margin, kept clear of nodes on desktop. */
 const TRAIL_INSET = 288;
 
-// Summaries of expanded entities, cached for the session; a failed request is dropped so Retry asks again.
-const summaries = new Map<string, NodeSummary>();
-const requests = new Map<string, Promise<NodeSummary>>();
-function loadSummary(id: string): Promise<NodeSummary> {
-  let request = requests.get(id);
-  if (!request) {
-    request = getGraphNodeSummary(id).then(data => { summaries.set(id, data); return data; });
-    request.catch(() => requests.delete(id));
-    requests.set(id, request);
-  }
-  return request;
-}
-
-/** Loads the summaries of `wanted`, once each; `arrived` and `setFailed` report back. */
-function useLoad(wanted: readonly string[], failed: ReadonlySet<string>, arrived: () => void, setFailed: (update: (previous: ReadonlySet<string>) => ReadonlySet<string>) => void) {
+// Requests belong to one Explore visit. Share a pending fetch across a hover, a click and an expansion.
+function useLoad(wanted: readonly string[], summaries: ReadonlyMap<string, NodeSummary>, failed: ReadonlySet<string>,
+  setSummaries: (update: (map: ReadonlyMap<string, NodeSummary>) => ReadonlyMap<string, NodeSummary>) => void,
+  setFailed: (update: (previous: ReadonlySet<string>) => ReadonlySet<string>) => void) {
+  const pending = useRef(new Map<string, Promise<NodeSummary>>());
   const missing = [...new Set(wanted)].filter(id => !summaries.has(id) && !failed.has(id)).sort().join(",");
   useEffect(() => {
     if (!missing) return;
     let active = true;
-    for (const id of missing.split(",")) loadSummary(id).then(
-      () => { if (active) arrived(); },
-      () => { if (active) setFailed(previous => new Set(previous).add(id)); },
-    );
+    const requests = pending.current;
+    for (const id of missing.split(",")) {
+      let request = requests.get(id);
+      if (!request) {
+        request = getGraphNodeSummary(id).finally(() => requests.delete(id));
+        requests.set(id, request);
+      }
+      request.then(
+        data => { if (active) setSummaries(previous => new Map(previous).set(id, data)); },
+        () => { if (active) setFailed(previous => new Set(previous).add(id)); },
+      );
+    }
     return () => { active = false; };
-  }, [missing, arrived, setFailed]);
+  }, [missing, setSummaries, setFailed]);
 }
 
 interface ExploreViewProps {
@@ -80,12 +86,14 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
   const [markedDoc, setMarkedDoc] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ x: string; text: string } | null>(null);
   const [trailOpen, setTrailOpen] = useState(false);
+  const short = useSyncExternalStore(subscribeShortScreen, () => window.matchMedia(SHORT_SCREEN).matches, () => false);
+  const compactTrail = phone || short;
   const cameraRef = useRef<Camera | null>(null);
   const rootId = rawRoot.focus.id;
 
   const selectedLinkId = url.selection && parseLinkKey(url.selection) ? url.selection : null;
   const selectedNodeId = selectedLinkId ? null : url.selection;
-  const [version, arrived] = useReducer((value: number) => value + 1, 0);
+  const [summaries, setSummaries] = useState<ReadonlyMap<string, NodeSummary>>(() => new Map());
   const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
   const retry = (id: string) => setFailed(previous => {
     const next = new Set(previous);
@@ -95,10 +103,16 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
   const filtered = useCallback((summary: NodeSummary): NodeSummary =>
     ({ ...summary, links: filterLinks(summary.links, summary.documents, filters, undefined, "explore") }), [filters]);
   const root = useMemo(() => filtered(rawRoot), [filtered, rawRoot]);
+  // Only the root and expanded branches contribute links and source metadata. Hovering another
+  // entity must not reorder the graph or overwrite titles and dates in the current inspector.
   const known = useMemo(() => {
-    void version; // the cache is module state; a new version means a new summary arrived
-    return new Map([...summaries].map(([id, summary]) => [id, filtered(summary)])).set(rootId, root);
-  }, [filtered, version, rootId, root]);
+    const branches = new Map([[rootId, root]]);
+    for (const id of x) {
+      const summary = summaries.get(id);
+      if (summary && !branches.has(id)) branches.set(id, filtered(summary));
+    }
+    return branches;
+  }, [filtered, summaries, x, rootId, root]);
   const layout = useMemo(() => exploreLayout(root, known, x, limits), [root, known, x, limits]);
   const pendingId = layout.pending === null ? null : x[layout.pending];
   const pendingFailed = pendingId !== null && failed.has(pendingId);
@@ -115,7 +129,7 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
 
   const nodes = useMemo(() => new Map(layout.nodes.map(node => [node.id, node])), [layout]);
   // Expansions of entities in view, and the selected and hovered entities, whose summaries give their handle's count.
-  useLoad([...x, selectedNodeId, hovered].filter((id): id is string => id !== null && id !== rootId && nodes.has(id)), failed, arrived, setFailed);
+  useLoad([...x, selectedNodeId, hovered].filter((id): id is string => id !== null && id !== rootId && nodes.has(id)), summaries, failed, setSummaries, setFailed);
   // Links among everything in view that no summary holds, such as two branches that meet.
   const ids = useMemo(() => layout.nodes.map(node => node.id).sort().join(","), [layout]);
   const wantCross = drawn && !loadingId && layout.nodes.length >= 2;
@@ -145,9 +159,9 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
   const inView = useMemo(() => new Set(nodes.keys()), [nodes]);
   /** The entities a node could still add, or null before its summary arrives. */
   const hidden = useCallback((id: string) => {
-    const summary = known.get(id);
-    return summary ? hiddenNeighbors(summary, inView) : null;
-  }, [known, inView]);
+    const summary = known.get(id) ?? summaries.get(id);
+    return summary ? hiddenNeighbors(known.has(id) ? summary : filtered(summary), inView) : null;
+  }, [known, summaries, filtered, inView]);
   const handles = useMemo(() => new Map(layout.nodes.flatMap(node => {
     if (node.hop >= MAX_HOP) return [[node.id, "Open in Focus"] as const];
     const count = hidden(node.id);
@@ -167,8 +181,10 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
   }, [nodes, hidden, x, layout, limits.entities, navigate, openFocus]);
   const collapseAt = useCallback((indices: number[]) => {
     const next = collapse(layout, x, indices);
-    // A selected entity that the collapse removes is no longer selected.
-    const removed = url.selection && !parseLinkKey(url.selection) && !exploreLayout(root, known, next, limits).nodes.some(node => node.id === url.selection);
+    // Clear the selection when either endpoint leaves the graph.
+    const remaining = new Set(exploreLayout(root, known, next, limits).nodes.map(node => node.id));
+    const link = url.selection && parseLinkKey(url.selection);
+    const removed = link ? !remaining.has(link.source) || !remaining.has(link.target) : url.selection && !remaining.has(url.selection);
     navigate({ expanded: next, ...(removed ? { selection: null } : {}) });
   }, [layout, x, url.selection, root, known, limits, navigate]);
   const expansionsOf = useCallback((id: string) => layout.expansions.filter(item => item.id === id).map(item => item.index), [layout]);
@@ -194,9 +210,13 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
   const clearSelection = useCallback(() => { navigate({ selection: null }); setKeyboardNodeId(null); }, [navigate]);
   const onReady = useCallback((camera: Camera | null) => { cameraRef.current = camera; }, []);
 
-  const documents = useMemo(() => documentsByDate(root), [root]);
-  const allDocuments = useMemo(() => Object.assign({}, cross?.data?.documents, ...[...known.values()].map(summary => summary.documents)) as NodeSummary["documents"], [known, cross]);
-  const markedLinkIds = useMemo(() => (markedDoc !== null ? linksOfDocument(root, markedDoc) : undefined), [root, markedDoc]);
+  const allDocuments = useMemo(() => {
+    const documents = { ...cross?.data?.documents };
+    for (const { id } of layout.expansions) Object.assign(documents, known.get(id)?.documents);
+    return Object.assign(documents, root.documents);
+  }, [known, layout.expansions, root, cross]);
+  const markedLinkIds = useMemo(() => markedDoc === null ? undefined : new Set(links
+    .filter(({ link }) => link.records.some(record => record.doc_id === markedDoc)).map(link => link.key)), [links, markedDoc]);
   const legend = useMemo(() => legendItems({ nodes: layout.nodes.map(node => ({ ...node, kind: "neighbor" as const, family: null })), links }), [layout, links]);
   /** A drawn link as a link of `from`, for the inspector's rows and link evidence. */
   const asLink = useCallback(({ source, target, ...link }: SubgraphLink, from: string): SummaryLink => {
@@ -210,6 +230,10 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
 
   const selectedLink = links.find(link => link.key === selectedLinkId);
   const selectedNode = selectedNodeId ? nodes.get(selectedNodeId) : undefined;
+  const documents = useMemo(() => {
+    if (!selectedLink) return documentsByDate(root);
+    return documentsByDate({ documents: allDocuments }, selectedLink.link.records);
+  }, [root, selectedLink, allDocuments]);
   const selected = Boolean(selectedLink || selectedNode);
   const rowEvents = { onSelectLink: selectLinkKey, onFocusRow: setKeyboardNodeId };
   let inspector = null;
@@ -238,18 +262,23 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
     .some(summary => summary && drawableLinks(summary).some(link => link.neighbor.is_owner));
   const crossNote = extra && extra.total > extra.links.length ? ` Showing the ${extra.links.length} strongest of ${extra.total} links between branches.` : "";
   const trail = (
-    <Trail rootId={root.focus.id} rootName={rootName} rootLabel={root.focus.label} onSelect={id => navigate({ selection: id })} rootLinks={layout.links.filter(link => link.source === root.focus.id || link.target === root.focus.id).length}
+    <Trail rootId={root.focus.id} rootName={rootName} rootLabel={root.focus.label}
+      nodes={layout.nodes} onHighlight={setKeyboardNodeId} onSelect={id => {
+        setTrailOpen(false);
+        setKeyboardNodeId(null);
+        navigate({ selection: id });
+      }} rootLinks={layout.links.filter(link => link.source === root.focus.id || link.target === root.focus.id).length}
       expansions={layout.expansions.map(item => ({ ...item, node: nodes.get(item.id)! }))} pending={pendingId ? { name: entityName(nodes.get(pendingId) ?? { id: pendingId, name: "", label: "Entity" }), failed: pendingFailed } : null}
       onCollapse={index => collapseAt([index])} onRetry={() => pendingId && retry(pendingId)} />
   );
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col md:flex-row">
+    <div className="relative graph-inspection flex min-h-0 flex-1 flex-col lg:flex-row">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <section className="relative min-h-0 flex-1" aria-label="Graph workspace">
+        <section className="map-workspace relative min-h-0 flex-1" aria-label="Graph workspace">
           {hiddenAll ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
-              <p className="copy-14 text-fg-muted">Your filters hide all {drawableLinks(rawRoot).length} links.</p>
+              <p className="copy-14 text-fg-muted">{hiddenLinksText(drawableLinks(rawRoot).length)}</p>
               <Button variant="outline" onClick={() => onResetFilters(defaultFilters())}>Reset filters</Button>
             </div>
           ) : leaf ? (
@@ -264,7 +293,7 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
               selectedNodeId={selectedNodeId} selectedLinkId={selectedLinkId}
               onSelectNode={selectNode} onSelectLink={selectLink} onClear={clearSelection} onReady={onReady}
               name={name} phone={phone} handles={handles} onHandle={expand} onHover={setHovered}
-              inset={phone ? 0 : TRAIL_INSET} panToNew maxZoom={0.9} skipOverlaps />
+              inset={compactTrail ? 0 : TRAIL_INSET} panToNew maxZoom={phone ? 0.9 : 1.42} skipOverlaps />
           ) : (
             <div role="status" className="flex h-full items-center justify-center gap-2 text-sm">
               <Loader2 className="h-5 w-5 animate-spin" />Loading links…
@@ -272,9 +301,9 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
           )}
           {drawn && !leaf && !hiddenAll && (
             <>
-              {!phone && <div className="absolute left-4 top-4 w-[272px]">{trail}</div>}
-              <p role="status" className={cn("absolute top-4 label-13 text-fg-muted", phone ? "left-4 right-16" : "left-[304px] right-16 max-w-[640px]")}>
-                <span className={phone && !limitText ? "sr-only" : undefined}>
+              {!compactTrail && <div className="absolute top-4 bottom-16 left-4 w-[272px] pointer-events-none [&>section]:pointer-events-auto">{trail}</div>}
+              <p role="status" className={cn("absolute top-4 label-13 text-fg-muted pointer-events-none [&_button]:pointer-events-auto", compactTrail ? "left-4 right-16" : "left-[304px] right-10 max-w-[640px] text-pretty")}>
+                <span className={compactTrail && !limitText ? "sr-only" : undefined}>
                   {name}{ownerSkipped && " The owner is hidden by the Owner filter."}{crossNote}
                 </span>
                 {crossFailed && <> Links between branches did not load.{" "}
@@ -282,11 +311,11 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
                 {loadingId && slow === loadingId && <span className="block">Loading links of {entityName(nodes.get(loadingId)!)}</span>}
                 {limitText && <span className="block text-fg">{limitText}</span>}
               </p>
-              <div role="group" aria-label="Zoom" className="absolute bottom-3 right-3 flex flex-col overflow-hidden rounded-(--r-ctl) border border-border-strong bg-surface md:bottom-4 md:right-4">
+              <div role="group" aria-label="Zoom" className="map-zoom absolute bottom-3 right-3 flex md:flex-col overflow-hidden rounded-(--r-ctl) border border-border-strong bg-surface md:bottom-4 md:right-4">
                 {([["Zoom in", Plus, 1.5], ["Zoom out", Minus, 1 / 1.5], ["Fit view", Maximize, 0]] as const).map(([label, Icon, factor]) => (
                   <Button key={label} variant="ghost" size="icon-lg" aria-label={label} title={label}
                     onClick={() => (factor ? cameraRef.current?.zoomBy(factor) : cameraRef.current?.fit())}
-                    className="rounded-none text-fg not-first:border-t not-first:border-border md:size-8"><Icon /></Button>
+                    className="rounded-none text-fg not-first:border-border max-md:not-first:border-l md:not-first:border-t md:size-8"><Icon /></Button>
                 ))}
               </div>
               <Sheet>
@@ -302,28 +331,30 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
           )}
         </section>
         {drawn && !leaf && !hiddenAll && <GraphLegend items={legend} className="max-md:hidden" />}
-        {phone && drawn && !leaf && !hiddenAll && !selected && (
+        {compactTrail && drawn && !leaf && !hiddenAll && (!phone || !selected) && (
           <Sheet open={trailOpen} onOpenChange={setTrailOpen}>
             <SheetTrigger asChild>
-              <button type="button" className="flex h-14 shrink-0 items-center justify-between gap-2 rounded-t-xl border-t border-border bg-overlay pl-4 pr-2 text-left shadow-(--shadow-overlay)">
+              {short ? <Button variant="outline" size="sm" className="absolute top-3 left-3" aria-label="Open the trail">
+                <GitFork /> Trail
+              </Button> : <button type="button" className="flex h-14 shrink-0 items-center justify-between gap-2 rounded-t-xl border-t border-border bg-overlay pl-4 pr-2 text-left shadow-(--shadow-overlay)">
                 <span className="truncate label-14 font-medium text-fg">Explored from {rootName}{" "}
                   <span className="font-normal text-fg-muted">· {plural(layout.expansions.length, "expansion")}</span></span>
                 <span className="flex size-11 items-center justify-center"><ChevronUp aria-hidden className="size-5" /></span>
                 <span className="sr-only">Open the trail</span>
-              </button>
+              </button>}
             </SheetTrigger>
-            <SheetContent side="bottom" aria-describedby={undefined} className="rounded-t-xl px-2 pb-[calc(16px+env(safe-area-inset-bottom))] pt-3">
+            <SheetContent side="bottom" aria-describedby={undefined} className="max-h-[88dvh] overflow-y-auto rounded-t-xl px-2 pb-[calc(16px+env(safe-area-inset-bottom))] pt-3">
               <SheetTitle className="sr-only">Trail</SheetTitle>
               {trail}
             </SheetContent>
           </Sheet>
         )}
-        <EvidenceShelf documents={documents} entityId={root.focus.id} marked={new Set(selectedLink?.link.records.map(record => record.doc_id))}
+        <EvidenceShelf documents={documents} entityId={root.focus.id} owner={rootName} linkOnly={Boolean(selectedLink)} records={selectedLink?.link.records}
           onMark={setMarkedDoc} className="max-md:hidden" />
       </div>
       {inspector && (
         <aside aria-label="Evidence inspector"
-          className="h-[300px] shrink-0 overflow-y-auto border-t border-border bg-background max-md:rounded-t-xl max-md:shadow-(--shadow-overlay) md:h-auto md:w-[380px] md:border-l md:border-t-0">
+          className="h-[min(300px,40dvh,50%)] shrink-0 overflow-y-auto border-t border-border bg-surface max-lg:rounded-t-xl max-lg:shadow-(--shadow-overlay) lg:h-auto lg:w-[380px] lg:border-l lg:border-t-0">
           {inspector}
         </aside>
       )}
@@ -332,7 +363,9 @@ export function ExploreView({ root: rawRoot, filters, url, phone, navigate, onRe
 }
 
 /** "Explored from <root>": the root and each expansion in order, with the entities it added and Collapse. */
-function Trail({ rootId, rootName, rootLabel, rootLinks, expansions, pending, onSelect, onCollapse, onRetry }: {
+function Trail({ rootId, rootName, rootLabel, rootLinks, expansions, pending, nodes, onHighlight, onSelect, onCollapse, onRetry }: {
+  nodes: ExploreNode[];
+  onHighlight: (id: string | null) => void;
   rootId: string;
   rootName: string;
   rootLabel: string;
@@ -344,25 +377,28 @@ function Trail({ rootId, rootName, rootLabel, rootLinks, expansions, pending, on
   onRetry: () => void;
 }) {
   // The name fills the row's height, so on a phone it is a 44 px target.
-  const name = "flex min-w-0 items-center self-stretch text-left label-13 text-fg underline-offset-4 hover:underline";
+  const name = "flex min-w-0 items-center self-stretch text-left label-13 text-fg underline-offset-4 hover:text-ink hover:underline";
   const row = "grid h-8 grid-cols-[16px_minmax(0,1fr)_auto_28px] items-center gap-2 rounded-(--r-ctl) pl-2 max-md:h-11";
   return (
-    <section aria-label={`Explored from ${rootName}`} className="rounded-(--r-panel) border border-border bg-surface px-2 pb-2 pt-3 max-md:border-0 max-md:bg-transparent">
-      <h2 className="truncate px-2 label-12 font-semibold text-fg">Explored from {rootName}</h2>
-      <p className="mb-1 border-b border-border px-2 pb-2 label-12 text-fg-muted">
-        {expansions.length ? `${plural(expansions.length, "expansion")}. ` : ""}Select a node, then press +.
+    <section aria-label={`Explored from ${rootName}`} className="max-h-full overflow-auto rounded-(--r-panel) border border-border bg-surface px-2 pb-2 pt-3 max-md:max-h-[70dvh] max-md:border-0 max-md:bg-transparent">
+      <h2 className="flex items-center gap-2 px-2 label-14 font-semibold text-fg">
+        <GitFork className="size-4 text-ink" aria-hidden />Exploration trail
+        <span className="ml-auto label-12 font-normal tabular-nums text-fg-muted">{plural(expansions.length, "expansion")}</span>
+      </h2>
+      <p className="mb-1 mt-1.5 border-b border-border px-2 pb-3 label-12 text-fg-muted">
+        Select an entity. Use <kbd className="text-ink">+</kbd> to expand or <kbd className="text-ink">−</kbd> to collapse.
       </p>
-      <ol className="max-h-[50vh] overflow-y-auto">
+      <ol className="max-h-[min(30vh,260px)] overflow-y-auto">
         <li className={cn(row, "grid-cols-[16px_minmax(0,1fr)_auto] pr-2")}>
           <KindShape label={rootLabel} bare />
-          <button type="button" className={name} onClick={() => onSelect(rootId)}><span className="truncate">{rootName}</span></button>
+          <button type="button" className={name} title={rootName} onClick={() => onSelect(rootId)}><span className="truncate">{rootName}</span></button>
           <span className="label-12 tabular-nums text-fg-muted">{plural(rootLinks, "link")}</span>
         </li>
         {expansions.map(({ index, added, node }) => (
           <li key={index} className={row}>
             <KindShape label={node.label} bare />
-            <button type="button" className={name} onClick={() => onSelect(node.id)}><span className="truncate">{entityName(node)}</span></button>
-            <span className="label-12 tabular-nums text-fg-muted">+{added.length}</span>
+            <button type="button" className={name} title={entityName(node)} onClick={() => onSelect(node.id)}><span className="truncate">{entityName(node)}</span></button>
+            <span className="label-12 rounded-sm bg-accent-bg px-1.5 py-0.5 tabular-nums text-ink">+{added.length}</span>
             <Button variant="ghost" size="icon-xs" aria-label={`Collapse ${entityName(node)}`} title="Collapse" onClick={() => onCollapse(index)}>
               <X />
             </Button>
@@ -378,6 +414,54 @@ function Trail({ rootId, rootName, rootLabel, rootLinks, expansions, pending, on
           </li>
         )}
       </ol>
+      <VisibleEntities nodes={nodes} onSelect={onSelect} onHighlight={onHighlight} />
     </section>
+  );
+}
+
+/** Reach every dot by name or kind, including those with no room for a canvas label. */
+function VisibleEntities({ nodes, onSelect, onHighlight }: {
+  nodes: ExploreNode[];
+  onSelect: (id: string) => void;
+  onHighlight: (id: string | null) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLocaleLowerCase();
+  const matches = nodes.filter(node => `${entityName(node)} ${nodeLabelText(node.label)}`.toLocaleLowerCase().includes(term));
+  const field = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  return (
+    <details className="group mt-1 border-t border-border" onToggle={event => {
+      if (!event.currentTarget.open) { setQuery(""); onHighlight(null); }
+    }}>
+      <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md px-2 label-13 font-medium text-ink hover:bg-raised md:min-h-9">
+        <Search aria-hidden className="size-4" />Browse {plural(nodes.length, "entity", "entities")}
+        <ChevronRight className="ml-auto size-4 group-open:rotate-90" aria-hidden />
+      </summary>
+      <div className="px-1 pt-1" onKeyDown={event => {
+        const buttons = results.current?.querySelectorAll("button");
+        if (!buttons?.length) return;
+        const index = Array.from(buttons).findIndex(button => event.target === button);
+        if (event.key === "ArrowDown") buttons[Math.min(buttons.length - 1, index + 1)].focus();
+        else if (event.key === "ArrowUp" && index >= 0) (index ? buttons[index - 1] : field.current)?.focus();
+        else if (event.key === "Enter" && event.target === field.current) onSelect(matches[0].id);
+        else return;
+        event.preventDefault();
+      }}>
+        <input ref={field} type="search" className="h-11 w-full min-w-0 rounded-md border border-border-strong bg-background px-2.5 text-base md:h-9 md:text-sm"
+          aria-label="Find in this graph" placeholder="Find by name or type" value={query} onChange={event => setQuery(event.target.value)} />
+        <div ref={results} className="mt-1 max-h-60 overflow-y-auto p-1">
+          {!matches.length && <p role="status" className="py-3 label-13 text-fg-muted">No entity in this graph matches.</p>}
+          {matches.map((node, index) => (
+            <button type="button" key={node.id} tabIndex={index ? -1 : 0} onFocus={() => onHighlight(node.id)} onBlur={() => onHighlight(null)}
+              className="flex min-h-11 w-full items-center gap-2 rounded-md px-1.5 text-left label-13 hover:bg-raised focus-visible:bg-raised md:min-h-8"
+              title={entityName(node)} onClick={() => onSelect(node.id)}>
+              <KindShape label={node.label} bare /><span className="min-w-0 flex-1 truncate">{entityName(node)}</span>
+              <span className="shrink-0 label-12 tabular-nums text-fg-muted">{node.hop ? plural(node.hop, "hop") : "Start"}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </details>
   );
 }

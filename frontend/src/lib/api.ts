@@ -6,6 +6,7 @@ import type { OverviewResponse } from "@/lib/graph-overview";
 import { parseDocumentDate } from "@/lib/answer-state";
 import { rejectionDetail } from "@/lib/api-detail";
 import { taskFailureMessage } from "@/lib/task-failure";
+import { entityRow, type EntityRow } from "@/lib/graph-landing";
 
 export const API_URL = "/api";
 
@@ -238,10 +239,10 @@ export async function graphSearch(q: string, type?: string, limit = 20, offset =
   return apiFetch(`/graph/search?${params}`);
 }
 
-export async function getDocuments(q = "", docType = "", offset = 0, limit = 25, sort = "title", direction = "asc", entity = "") {
+export async function getDocuments(q = "", docType = "", offset = 0, limit = 25, sort = "title", direction = "asc", entity = "", signal?: AbortSignal) {
   const params = new URLSearchParams({ q, doc_type: docType, offset: String(offset), limit: String(limit), sort, direction });
   if (entity) params.set("entity", entity);
-  return apiFetch(`/documents?${params}`);
+  return apiFetch(`/documents?${params}`, { signal });
 }
 
 export async function getGraphNode(uuid: string) {
@@ -251,6 +252,11 @@ export async function getGraphNode(uuid: string) {
 /** Stored dates can be named; every graph view compares calendar dates in ISO order. */
 function isoDates(documents: NodeSummary["documents"]) {
   for (const document of Object.values(documents)) {
+    // The server distinguishes an unknown date (null) from a missing field on older responses.
+    if (document.parsed_date !== undefined) {
+      document.date = document.parsed_date;
+      continue;
+    }
     const parts = parseDocumentDate(document.date ?? "");
     document.date = parts?.map((part, index) => String(part).padStart(index === 0 ? 4 : 2, "0")).join("-") ?? null;
   }
@@ -272,7 +278,9 @@ export async function getGraphLink(key: string): Promise<{ records: LinkRecord[]
 
 /** The links among 2 to 150 entities, for the links between neighbors in Focus. */
 export async function getGraphSubgraph(ids: string[]): Promise<Subgraph> {
-  return apiFetch(`/graph/subgraph?${new URLSearchParams({ ids: ids.join(",") })}`);
+  const graph: Subgraph = await apiFetch(`/graph/subgraph?${new URLSearchParams({ ids: ids.join(",") })}`);
+  isoDates(graph.documents);
+  return graph;
 }
 
 /** Every linked entity and the merged links between them, for Overview. */
@@ -332,9 +340,32 @@ export async function getGraphPaths(a: string, b: string, maxLen: number, includ
   return apiFetch(`/graph/paths?${new URLSearchParams({ a, b, max_len: String(maxLen), include_owner: includeOwner ? "1" : "0", allow_inferred: allowInferred ? "1" : "0" })}`);
 }
 
-/** Entities only, for the graph landing; `sort=documents` with an empty query lists the most connected. */
-export async function searchEntities(q: string, limit: number, sort: "relevance" | "documents" = "relevance") {
-  return apiFetch(`/graph/search?${new URLSearchParams({ q, limit: String(limit), sort, exclude_documents: "1" })}`);
+/** Read through document references and, in Most connected, owner matches.
+ * The next offset counts server rows, including the hidden ones. */
+export async function searchEntities(q: string, count: number, signal: AbortSignal, offset = 0) {
+  const browsing = !q;
+  const sort = browsing ? "documents" : "relevance";
+  const rows: EntityRow[] = [];
+  let limit = browsing ? 20 : count;
+  for (;;) {
+    const params = new URLSearchParams({ q, limit: String(limit), sort, exclude_documents: "1" });
+    if (offset) params.set("offset", String(offset));
+    const page: { results: unknown[]; owner?: string; has_more?: boolean } =
+      await apiFetch(`/graph/search?${params}`, { signal });
+    // Opening the graph can go directly to its owner even if the first page is all references.
+    if (browsing && count === 1 && page.owner) return { rows, owner: page.owner, next: null };
+    for (const raw of page.results) {
+      const row = entityRow(raw);
+      if (row && !(browsing && (row.owner || row.ownerMatch))) {
+        if (rows.length === count) return { rows, owner: page.owner, next: offset };
+        rows.push(row);
+      }
+      offset++;
+    }
+    if (!page.has_more || !page.results.length) return { rows, owner: page.owner, next: null };
+    if (rows.length === count) return { rows, owner: page.owner, next: offset };
+    limit = Math.min(200, limit * 2);
+  }
 }
 
 export async function getEntityReviewCandidates(limit = 50) {

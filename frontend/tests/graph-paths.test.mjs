@@ -67,11 +67,25 @@ test("path text: route, weakest link documents, link direction and the Ask quest
   assert.deepEqual(["2", "3", "4", "5", "1", null, "x"].map(parseMaxLen), [2, 3, 4, 4, 4, 4, 4]);
 });
 
+test("routes through the same entities name the distinguishing links in their own direction", () => {
+  const parallel = response([
+    [A, ["b", "OWNS", 3]], [A, ["b", "PAID_TO", 2, true]],
+    [A, ["m", "EMPLOYED_BY", 3], ["b", "OWNS", 2]],
+    [A, ["m", "INSURED_BY", 1], ["b", "OWNS", 2]],
+  ]);
+  assert.deepEqual(parallel.paths.map(path => routeText(parallel, path, node => node.name)), [
+    "Name a owns Name b", "Name b paid to Name a",
+    "Name a employed by Name m", "Name a insured by Name m",
+  ]);
+});
+
 test("the best quote comes from a stated record first, then the highest score, then the document id", () => {
   const record = (doc_id, inferred, confidence, quotes) => ({ doc_id, inferred, confidence, quotes });
-  assert.equal(bestQuote([record(1, true, 0.99, ["inferred"]), record(2, false, 0.5, ["stated"])]), "stated");
-  assert.equal(bestQuote([record(3, false, null, ["no score"]), record(4, false, 0.7, ["scored"])]), "scored");
-  assert.equal(bestQuote([record(6, false, 0.7, ["six"]), record(5, false, 0.7, ["five"])]), "five");
-  assert.equal(bestQuote([record(7, false, 0.9, []), record(8, true, 0.2, ["only quote"])]), "only quote");
+  assert.equal(bestQuote([record(1, true, 0.99, ["inferred"]), record(2, false, 0.5, ["stated"])])?.text, "stated");
+  assert.equal(bestQuote([record(3, false, null, ["no score"]), record(4, false, 0.7, ["scored"])])?.text, "scored");
+  assert.equal(bestQuote([record(6, false, 0.7, ["six"]), record(5, false, 0.7, ["five"])])?.text, "five");
+  assert.equal(bestQuote([record(7, false, 0.9, []), record(8, true, 0.2, ["only quote"])])?.text, "only quote");
   assert.equal(bestQuote([record(9, false, 0.9, [])]), null);
+  assert.deepEqual(bestQuote([record(11, false, 0.95, ["  "]), record(4, true, 0.85, ["", "source"])]),
+    { text: "source", docId: 4, inferred: true, score: 0.85 });
 });

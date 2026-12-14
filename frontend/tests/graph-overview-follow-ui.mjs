@@ -245,6 +245,35 @@ try {
   await page.waitForURL(url => url.searchParams.get('view') === 'overview');
   await panel.getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
 
+  // Search must do more than add a focus to the URL. It selects and locates
+  // a visible match and opens a hidden match in its own neighborhood.
+  const search = page.getByRole('combobox', { name: 'Search entities' });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${base}/graph?view=overview`);
+    if (width === 390) await page.getByRole('list', { name: 'Groups' }).waitFor();
+    else await canvas.waitFor();
+    await search.fill('Harbor Mutual Insurance');
+    await page.getByRole('option', { name: /Harbor Mutual Insurance/ }).first().waitFor();
+    await search.press('Enter');
+    await page.waitForURL(url => url.searchParams.has('focus'));
+    const result = new URL(page.url()).searchParams;
+    assert.equal(result.get('sel'), 'nb-money-0');
+    assert.equal(result.get('view'), 'overview');
+    await page.getByRole('region', { name: 'Inspector: entity' }).getByRole('heading', { name: 'Harbor Mutual Insurance' }).waitFor();
+    if (width === 1440) {
+      await settle();
+      assert.ok((await frame()).texts.some(text => text.text === 'Harbor Mutual Insurance' && text.size !== 15), 'search zooms to the entity label');
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${base}/graph?view=overview&owner=hide`);
+  await canvas.waitFor();
+  await search.fill('Rowan Vale');
+  await page.getByRole('option', { name: /Rowan Vale/ }).first().click();
+  await page.waitForURL(url => url.searchParams.get('focus') === 'nb-rowan' && !url.searchParams.has('view'));
+  await page.getByRole('region', { name: 'Inspector: Rowan Vale' }).waitFor();
+
   assert.deepEqual(errors, []);
   console.log('Graph overview follow browser checks passed');
 } finally { await browser.close(); }

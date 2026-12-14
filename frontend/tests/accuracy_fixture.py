@@ -928,6 +928,17 @@ def saved_conversations():
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Keep length-delimited JSON connections open like the real API. The two unbounded
+    # event streams still use the connection close to mark the end of the body.
+    protocol_version = 'HTTP/1.1'
+
+    def handle(self):
+        # Navigation and cancelled page requests can close a keep-alive connection mid-response.
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def log_message(self, format, *args):
         return
 
@@ -957,6 +968,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == '/logs/stream':
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Connection', 'close')
             self.send_header('Cache-Control', 'no-cache')
             self.end_headers()
             try:
@@ -1038,8 +1050,10 @@ class Handler(BaseHTTPRequestHandler):
                     if get('sort') == 'documents':
                         rows.sort(key=lambda row: (-row['evidence_doc_count'], backend_name(row['properties']).lower()))
                     else:
-                        # Relevance ties fall back to the uuid, as in the backend; an empty query lists nothing.
-                        rows = sorted(rows, key=lambda row: row['properties']['uuid']) if query else []
+                        # Exact entity names precede partial matches. These fixtures have equal dates.
+                        rows = sorted(rows, key=lambda row: (
+                            backend_name(row['properties']).strip().lower() != query, row['properties']['uuid']
+                        )) if query else []
                     offset, limit = int(get('offset', '0')), int(get('limit', '20'))
                     return self.reply({'query': get('q'), 'owner': HUB, 'total': len(rows), 'offset': offset, 'limit': limit,
                                        'has_more': offset + limit < len(rows), 'results': rows[offset:offset + limit]})
@@ -1298,6 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
                                    error=QUERY_FAILED if state == 'failed' else None)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Connection', 'close')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()

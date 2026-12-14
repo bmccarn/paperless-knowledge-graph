@@ -47,7 +47,9 @@ from app.evidence import (
     format_evidence_pack_for_llm,
     infer_source_quality,
     is_high_stakes_query,
+    retrieval_terms,
     query_terms as evidence_query_terms,
+    _signal_terms as evidence_signal_terms,
     structured_fact_count,
 )
 from app.strands_orchestrator import strands_orchestrator
@@ -58,7 +60,7 @@ from app.query_metrics import CURRENT_QUERY_METRICS, QueryMetrics
 from app.answer_coverage import restore_question_coverage, restored_sources, question_presentation
 
 logger = logging.getLogger(__name__)
-QUERY_CACHE_VERSION = f"{POLICY_VERSION}:bounded-context-v1"
+QUERY_CACHE_VERSION = f"{POLICY_VERSION}:bounded-context-v2"
 _REQUEST_MODEL = ContextVar("query_model", default=None)
 _REQUEST_GENERATION = ContextVar("query_generation", default="initial")
 
@@ -442,9 +444,8 @@ class QueryEngine:
         follow_ups_used = []
         follow_up_queries = first_pass.get("follow_up_queries", [])[:5 if broad else 3]
         if broad:
-            q_lower = question.lower()
             injected = []
-            if any(s in q_lower for s in ["mortgage", "payment", "bill", "obligation", "financial"]):
+            if not retrieval_terms(question).isdisjoint({"mortgage", "payment", "bill", "billing", "obligation", "financial"}):
                 injected.append("mortgage current monthly payment amount payment change notice")
             if injected:
                 follow_up_queries = injected + [q for q in follow_up_queries if q not in injected]
@@ -956,10 +957,12 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
     async def _retrieve_light(self, query_text: str) -> dict:
         """Fast retrieval: vector + keyword only, no LLM entity extraction."""
-        vector_results = await _timed_call("document_vector", self._cached_vector_search(query_text, limit=15))
-        keyword_results = await _timed_call("document_keyword", embeddings_store.keyword_search(query_text, limit=10))
-        entity_results = await _timed_call("entity_vector", embeddings_store.entity_vector_search(query_text, limit=5))
-        entity_kw_results = await _timed_call("entity_keyword", embeddings_store.entity_keyword_search(query_text, limit=5))
+        vector_results, keyword_results, entity_results, entity_kw_results = await _gather_owned(
+            _timed_call("document_vector", self._cached_vector_search(query_text, limit=15)),
+            _timed_call("document_keyword", embeddings_store.keyword_search(query_text, limit=10)),
+            _timed_call("entity_vector", embeddings_store.entity_vector_search(query_text, limit=5)),
+            _timed_call("entity_keyword", embeddings_store.entity_keyword_search(query_text, limit=5)),
+        )
         return {
             "vector_results": vector_results,
             "keyword_results": keyword_results,
@@ -1091,28 +1094,28 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
 
     async def _get_relevant_entity_types(self, question: str) -> list[str]:
         """Determine which entity types to query from the graph based on the question."""
-        q_lower = question.lower()
+        terms = retrieval_terms(question)
         types = []
 
         financial_signals = [
-            "bill", "payment", "financial", "obligation", "recurring", "monthly", "expense",
+            "bill", "billing", "payment", "finance", "financial", "obligation", "recurring", "monthly", "expense",
             "mortgage", "loan", "subscription", "utility", "owe", "pay", "cost", "fee",
-            "charge", "balance", "statement", "account", "bank", "credit",
+            "charge", "balance", "statement", "account", "bank", "banking", "credit", "owed", "paying", "paid",
         ]
-        if any(s in q_lower for s in financial_signals):
+        if not terms.isdisjoint(financial_signals):
             types.extend(["FinancialItem", "Contract"])
 
         insurance_signals = ["insurance", "policy", "coverage", "premium", "deductible", "claim", "insured", "underwriter", "liability"]
-        if any(s in q_lower for s in insurance_signals):
+        if not terms.isdisjoint(insurance_signals):
             types.extend(["InsurancePolicy"])
 
         medical_signals = [
-            "medical", "health", "diagnosis", "condition", "disability", "medication",
-            "treatment", "doctor", "hospital", "va ", "veteran", "rating", "vaccine",
-            "immunization", "lab", "blood", "test result", "prescription", "surgery",
+            "medical", "health", "healthcare", "diagnosis", "diagnoses", "condition", "disability", "medication",
+            "treatment", "doctor", "hospital", "va", "veteran", "rating", "vaccine",
+            "immunization", "lab", "laboratory", "blood", "bloodwork", "test result", "prescription", "surgery",
             "dental", "vision", "therapy", "physical",
         ]
-        if any(s in q_lower for s in medical_signals):
+        if not terms.isdisjoint(medical_signals):
             types.extend(["MedicalResult", "Condition"])
 
         equipment_signals = [
@@ -1120,38 +1123,38 @@ Return JSON: {{"sub_queries": ["focused query 1", "focused query 2", ...]}}"""
             "instructions", "oil change", "maintenance", "repair", "equipment",
             "tool", "machine", "model", "serial number", "warranty",
         ]
-        if any(s in q_lower for s in equipment_signals):
+        if not terms.isdisjoint(equipment_signals):
             types.extend(["Product", "System"])
 
         legal_signals = ["contract", "agreement", "lease", "terms", "deed", "legal", "court", "attorney", "settlement", "notarized", "signed"]
-        if any(s in q_lower for s in legal_signals):
+        if not terms.isdisjoint(legal_signals):
             types.extend(["Contract", "DocumentRef"])
 
         event_signals = ["when did", "date", "timeline", "history", "deployment", "service record", "stationed", "assigned", "milestone", "ceremony", "graduation"]
-        if any(s in q_lower for s in event_signals):
+        if not terms.isdisjoint(event_signals):
             types.extend(["DateEvent", "Event"])
 
-        location_signals = ["where", "location", "address", "stationed", "deployed", "lived", "moved", "residence", "city", "state", "base"]
-        if any(s in q_lower for s in location_signals):
+        location_signals = ["where", "location", "address", "addresses", "stationed", "deployed", "lived", "moved", "residence", "city", "state", "base"]
+        if not terms.isdisjoint(location_signals):
             types.extend(["Location", "Address"])
 
         property_signals = ["property", "house", "home", "real estate", "mortgage", "escrow", "hoa", "homeowner"]
-        if any(s in q_lower for s in property_signals):
+        if not terms.isdisjoint(property_signals):
             types.extend(["Address", "Contract", "FinancialItem"])
 
         people_signals = ["who", "person", "people", "family", "contact", "employee", "spouse", "dependent", "beneficiary"]
-        if any(s in q_lower for s in people_signals):
+        if not terms.isdisjoint(people_signals):
             types.extend(["Person"])
 
         org_signals = ["company", "employer", "provider", "vendor", "agency", "organization"]
-        if any(s in q_lower for s in org_signals):
+        if not terms.isdisjoint(org_signals):
             types.extend(["Organization"])
 
-        is_broad = re.search(r"\b(?:all|every|everything|comprehensive|complete)\b", q_lower)
+        is_broad = not terms.isdisjoint({"all", "every", "everything", "comprehensive", "complete"})
         if is_broad and len(set(types)) < 3:
             types.extend(["FinancialItem", "InsurancePolicy", "Contract", "MedicalResult"])
 
-        return list(set(types))
+        return list(dict.fromkeys(types))
 
     # ── Gap analysis (TUNED: smarter follow-ups) ────────────────────
 
@@ -1397,15 +1400,22 @@ TEMPORAL AWARENESS — CRITICAL:
                 return names
             return [str(value)] if value else []
 
-        for key in ("vector_results", "keyword_results"):
-            seen = set()
-            combined = []
-            for r in ctx1.get(key, []) + ctx2.get(key, []):
-                k = stable_key((r.get("document_id"), r.get("chunk_index", 0)))
-                if k not in seen:
-                    seen.add(k)
-                    combined.append(r)
-            merged[key] = combined
+        # The same chunk can reappear in a follow-up or a graph search. Preserve order,
+        # the best score in each channel, and graph membership without changing cached hits.
+        for key, score, default in (("vector_results", "similarity", 0), ("keyword_results", "rank_score", 0.5)):
+            by_chunk = {}
+            for row in ctx1.get(key, []) + ctx2.get(key, []):
+                identity = (row["document_id"], row.get("chunk_index", 0))
+                previous = by_chunk.get(identity)
+                if previous is None:
+                    by_chunk[identity] = row
+                    continue
+                best = max(previous.get(score, default), row.get(score, default))
+                hit = {**previous, score: best}
+                if row.get("_source") == "graph_driven":
+                    hit["_source"] = "graph_driven"
+                by_chunk[identity] = hit
+            merged[key] = list(by_chunk.values())
 
         for key in ("entity_results", "entity_kw_results"):
             seen = set()
@@ -1657,31 +1667,28 @@ TEMPORAL AWARENESS — CRITICAL:
         return expanded
 
     def _rank_full_document_chunks(self, question: str, chunks: list[str]) -> list[tuple[int, str]]:
-        query_terms = self._query_terms_with_concept_expansion(question)
+        exact = evidence_query_terms(question)
+        expanded = self._query_terms_with_concept_expansion(question)
 
         def score(index_and_text: tuple[int, str]) -> float:
-            idx, text = index_and_text
-            lower = text.lower()
-            hits = sum(1 for term in query_terms if term in lower)
+            _, text = index_and_text
+            terms = evidence_signal_terms(text)
+            hits = len(exact & terms) + len(expanded & terms)
             structured = min(1.0, structured_fact_count(text[:4000]) / 3)
             table = 1 if "|" in text[:2500] and text.count("|") >= 4 else 0
-            date = 1 if re.search(r"\b(19|20)\d{2}\b", lower) else 0
-            return hits + 0.75 * structured + 0.5 * table + 0.25 * date - (idx * 0.01)
+            date = 1 if re.search(r"\b(19|20)\d{2}\b", text) else 0
+            return hits + 0.75 * structured + 0.5 * table + 0.25 * date
 
-        indexed = list(enumerate(chunks))
-        return sorted(indexed, key=score, reverse=True)
+        # Stable sorting breaks ties in document order without penalizing later pages.
+        return sorted(enumerate(chunks), key=score, reverse=True)
 
     def _query_terms_with_concept_expansion(self, question: str) -> set[str]:
-        terms = {
-            term
-            for term in re.findall(r"[a-z0-9$]+", question.lower())
-            if len(term) >= 3
-        }
+        terms = evidence_query_terms(question)
         expanded = set(terms)
-        for term in list(terms):
+        for term in terms:
             if term.endswith("s") and len(term) > 3:
                 expanded.add(term[:-1])
-            else:
+            elif term.isalpha() and len(term) >= 3:
                 expanded.add(f"{term}s")
 
         # Domain-neutral concept groups. If the user asks for a result, amount,
@@ -1696,8 +1703,10 @@ TEMPORAL AWARENESS — CRITICAL:
             {"income", "tax", "return", "w2", "1099", "k1", "schedule"},
             {"record", "report", "summary", "document", "source", "form", "notice"},
         ]
+        # Words like "latest" are normally stopwords, but can trigger a concept group.
+        requested = evidence_signal_terms(question)
         for group in concept_groups:
-            if expanded & group:
+            if expanded & group or requested & group:
                 expanded.update(group)
         return expanded
 
@@ -1792,13 +1801,12 @@ TEMPORAL AWARENESS — CRITICAL:
         )
 
         doc_groups = defaultdict(list)
-        # Consider top 25 results for source grouping (was 15)
+        # Insertion order keeps documents and their excerpts in reranked order.
         for r in combined[:25]:
             doc_groups[r["document_id"]].append(r)
 
         sources = []
         for doc_id, chunks in doc_groups.items():
-            chunks.sort(key=lambda x: x.get("combined_score", x.get("similarity", 0)), reverse=True)
             best = chunks[0]
 
             source = {
@@ -1830,8 +1838,7 @@ TEMPORAL AWARENESS — CRITICAL:
             source["excerpt"] = best.get("content", "")[:300]
             sources.append(source)
 
-        sources.sort(key=lambda x: x["similarity"], reverse=True)
-        return sources[:15]  # Return up to 15 sources (was 10)
+        return sources[:15]
 
     def _build_source_summary(
         self,
@@ -1959,12 +1966,12 @@ TEMPORAL AWARENESS — CRITICAL:
         sensitive_terms = {
             "insurance", "policy", "policies", "coverage", "premium", "premiums", "deductible", "deductibles",
             "medical", "health", "doctor", "doctors", "diagnosis", "diagnoses", "medication", "medications",
-            "prescription", "prescriptions", "tax", "taxes", "irs", "return", "returns", "w2", "w2s", "1099",
+            "prescription", "prescriptions", "tax", "taxes", "irs", "return", "returns", "w2", "w2s", "k1", "k1s", "1099",
             "1099s", "mortgage", "mortgages", "loan", "loans", "balance", "balances", "finance", "financial",
             "bank", "banks", "account", "accounts", "contract", "contracts", "legal", "lease", "leases",
             "rating", "ratings", "disability", "disabilities", "va",
         }
-        return not sensitive_terms.isdisjoint(re.findall(r"\w+", question.lower()))
+        return not sensitive_terms.isdisjoint(evidence_query_terms(question))
 
     def _latest_check_query(self, question: str) -> str:
         return f"{question} latest current final most recent updated revised declaration statement policy"
@@ -2051,36 +2058,36 @@ TEMPORAL AWARENESS — CRITICAL:
             else:
                 scored[key]["keyword_score"] = max(scored[key].get("keyword_score", 0), float(r.get("rank_score", 0.5)))
 
-        for key, r in scored.items():
+        terms = evidence_query_terms(question)
+        for r in scored.values():
             r["combined_score"] = 0.7 * r.get("vector_score", 0) + 0.3 * r.get("keyword_score", 0)
-            r["rerank_score"] = self._rerank_score(r, question)
+            r["rerank_score"] = self._rerank_score(r, terms)
 
         return sorted(scored.values(), key=lambda x: x["rerank_score"], reverse=True)
 
-    def _rerank_score(self, result: dict, question: str) -> float:
+    def _rerank_score(self, result: dict, terms: set[str]) -> float:
         base = float(result.get("combined_score", 0))
-        query = question.lower()
         title = (result.get("title") or "").lower()
         doc_type = (result.get("doc_type") or "").lower()
         content = (result.get("content") or "").lower()
 
-        score = base + self._doc_type_boost(query, doc_type) + self._recency_boost(result)
-        exact_hits = evidence_exact_term_hits(question, f"{title} {doc_type} {content[:5000]}")
+        score = base + self._doc_type_boost(terms, doc_type) + self._recency_boost(result)
+        exact_hits = len(terms & evidence_signal_terms(f"{title} {doc_type} {content[:5000]}")) if terms else 0
         score += 0.18 * exact_hits
         if self._looks_superseded(content):
             score -= 0.18
         return score
 
-    def _doc_type_boost(self, query: str, doc_type: str) -> float:
+    def _doc_type_boost(self, query: set[str], doc_type: str) -> float:
         mappings = [
-            (("insurance", "policy", "coverage", "premium"), ("insurance", "policy"), 0.12),
-            (("tax", "irs", "return", "w-2", "1099"), ("tax", "financial"), 0.12),
-            (("medical", "doctor", "diagnosis", "medication", "lab", "labs", "blood", "bloodwork"), ("medical",), 0.12),
-            (("mortgage", "loan", "escrow", "home"), ("mortgage", "statement", "contract"), 0.10),
-            (("vehicle", "auto", "car", "truck", "vin"), ("vehicle", "registration", "insurance"), 0.10),
+            (("insurance", "policy", "policies", "coverage", "premium", "premiums"), ("insurance", "policy"), 0.12),
+            (("tax", "taxes", "irs", "return", "returns", "w2", "w2s", "k1", "k1s", "1099", "1099s"), ("tax", "financial"), 0.12),
+            (("medical", "doctor", "doctors", "diagnosis", "medication", "medications", "lab", "labs", "blood", "bloodwork"), ("medical",), 0.12),
+            (("mortgage", "mortgages", "loan", "loans", "escrow", "home", "homes"), ("mortgage", "statement", "contract"), 0.10),
+            (("vehicle", "vehicles", "auto", "car", "cars", "truck", "trucks", "vin"), ("vehicle", "registration", "insurance"), 0.10),
         ]
         for terms, types, boost in mappings:
-            if any(term in query for term in terms) and any(t in doc_type for t in types):
+            if not query.isdisjoint(terms) and any(t in doc_type for t in types):
                 return boost
         return 0.0
 

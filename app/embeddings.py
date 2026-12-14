@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 _QUERY_EMBEDDINGS = ContextVar("query_embeddings", default=None)
 
 
+def _literal_substring(query: str) -> str:
+    """Keep the exact ILIKE branch literal. Trigram search still takes the original query."""
+    return query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @asynccontextmanager
 async def query_embedding_scope():
     """Share search vectors only within one request; drain tasks before I/O closes."""
@@ -709,7 +714,7 @@ class EmbeddingsStore:
                     WHERE content ILIKE '%' || $1 || '%'
                     LIMIT $2
                     """,
-                    query, limit,
+                    _literal_substring(query), limit,
                 )
                 # Deduplicate
                 seen = set()
@@ -752,7 +757,7 @@ class EmbeddingsStore:
                     WHERE content ILIKE '%' || $1 || '%'
                     LIMIT $2
                     """,
-                    query, limit,
+                    _literal_substring(query), limit,
                 )
                 # Deduplicate by (document_id, chunk_index)
                 seen = set()

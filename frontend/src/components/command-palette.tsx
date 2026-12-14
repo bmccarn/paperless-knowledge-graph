@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search } from "lucide-react";
-import { apiFetch, getDocuments, graphSearch } from "@/lib/api";
+import { ArrowUpRight, FileText, History, PanelsTopLeft, Search } from "lucide-react";
+import { KindShape } from "@/components/kind-shape";
+import { nodeLabelText } from "@/lib/categories";
+import { apiFetch, getDocuments, searchEntities } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -19,26 +21,21 @@ const pages = [
   { title: "Hubs", href: "/hubs" },
   { title: "Logs", href: "/debug" },
 ];
-type Row = { title: string; href: string };
+type Row = { title: string; href: string; label?: string };
 type Group = { title: string; rows: Row[]; failed?: boolean };
-type SearchNode = { labels: string[]; properties: { uuid: string; name?: string; display_name?: string } };
 
-async function findEntities(query: string, current: () => boolean): Promise<Row[]> {
-  const rows: Row[] = [];
-  for (let offset = 0; rows.length < 5 && current(); offset += 50) {
-    const data = await graphSearch(query, undefined, 50, offset);
-    rows.push(...data.results.filter((node: SearchNode) => !node.labels.includes("Document") && !node.labels.includes("DocumentRef"))
-      .map((node: SearchNode) => ({ title: displayName(node.properties.name ?? node.properties.display_name ?? "", node.properties.uuid, node.labels[0] ?? ""), href: `/graph?focus=${encodeURIComponent(node.properties.uuid)}` })));
-    if (!data.has_more) break;
-  }
-  return rows.slice(0, 5);
+async function findEntities(query: string, signal: AbortSignal): Promise<Row[]> {
+  const { rows } = await searchEntities(query, 5, signal);
+  return rows.map(row => ({ label: row.label, title: displayName(row.name, row.id, row.label),
+    href: `/graph?focus=${encodeURIComponent(row.id)}` }));
 }
 
-async function findConversations(query: string, current: () => boolean): Promise<Row[]> {
+async function findConversations(query: string, signal: AbortSignal): Promise<Row[]> {
   const rows: Row[] = [];
-  for (let offset = 0; rows.length < 5 && current(); offset += 50) {
-    const conversations: { id: string; title: string }[] = await apiFetch(`/conversations?limit=50&offset=${offset}`);
-    rows.push(...conversations.filter(row => row.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
+  const needle = query.toLocaleLowerCase();
+  for (let offset = 0; rows.length < 5 && !signal.aborted; offset += 50) {
+    const conversations: { id: string; title: string }[] = await apiFetch(`/conversations?limit=50&offset=${offset}`, { signal });
+    rows.push(...conversations.filter(row => row.title.toLocaleLowerCase().includes(needle))
       .map(row => ({ title: row.title, href: `/query?conversation=${encodeURIComponent(row.id)}` })));
     if (conversations.length < 50) break;
   }
@@ -61,14 +58,15 @@ export function CommandPalette({ open, onOpenChange, returnFocus }: {
 
   useEffect(() => {
     if (!open || search.length < 2) return;
-    let current = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     const timer = setTimeout(async () => {
       const searches = [
-        getDocuments(search, "", 0, 5, "relevance", "desc").then(data => data.results.map((node: { properties: { title: string; paperless_id: number } }) => ({
-          title: node.properties.title, href: `/documents/${node.properties.paperless_id}`,
+        getDocuments(search, "", 0, 5, "relevance", "desc", "", signal).then(data => data.results.map((node: { properties: { title: string; paperless_id: number } }) => ({
+          title: node.properties.title || `Document #${node.properties.paperless_id}`, href: `/documents/${node.properties.paperless_id}`,
         }))),
-        findEntities(search, () => current),
-        findConversations(search, () => current),
+        findEntities(search, signal),
+        findConversations(search, signal),
       ];
       setGroups([
         { title: "Pages", rows: pages.filter(page => page.title.toLocaleLowerCase().includes(search.toLocaleLowerCase())) },
@@ -78,11 +76,11 @@ export function CommandPalette({ open, onOpenChange, returnFocus }: {
         let group: Group;
         try { group = { title: ["Documents", "Entities", "Conversations"][index], rows: await request }; }
         catch { group = { title: ["Documents", "Entities", "Conversations"][index], rows: [], failed: true }; }
-        if (current) setGroups(groups => groups.map((old, i) => i === index + 1 ? group : old));
+        if (!signal.aborted) setGroups(groups => groups.map((old, i) => i === index + 1 ? group : old));
       }));
-      if (current) setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }, 150);
-    return () => { current = false; clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [open, search, retry]);
 
   useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [active]);
@@ -98,9 +96,10 @@ export function CommandPalette({ open, onOpenChange, returnFocus }: {
         <DialogTitle>Search pages and archive</DialogTitle>
         <DialogDescription>Find a page, document, entity or saved conversation.</DialogDescription>
       </div>
-      <div className="p-4">
+      <div className="relative p-4 pb-3">
+        <Search aria-hidden className="absolute top-1/2 left-7 size-4 -translate-y-1/2 text-fg-muted" />
         <label htmlFor="palette-query" className="sr-only">Search pages and archive</label>
-        <Input id="palette-query" role="combobox" aria-autocomplete="list" aria-expanded={rows.length > 0} aria-controls={rows.length ? "palette-results" : undefined}
+        <Input id="palette-query" className="h-11 pl-10" role="combobox" aria-autocomplete="list" aria-expanded={rows.length > 0} aria-controls={rows.length ? "palette-results" : undefined}
           aria-activedescendant={rows[active] ? `palette-option-${active}` : undefined}
           placeholder="Type at least 2 characters…" value={query}
           onChange={event => {
@@ -131,10 +130,17 @@ export function CommandPalette({ open, onOpenChange, returnFocus }: {
           <p aria-hidden="true" className="label-12 px-2 py-2 text-fg-muted">{group.title}</p>
           {group.rows.map(row => {
             const index = rows.indexOf(row);
+            const kind = row.label ? nodeLabelText(row.label) : undefined;
+            const ambiguous = group.rows.some(other => other !== row && other.title === row.title);
+            const Icon = group.title === "Documents" ? FileText : group.title === "Conversations" ? History : PanelsTopLeft;
             return <div key={`${index}-${row.href}`} id={`palette-option-${index}`} role="option" aria-selected={active === index}
-              className={`label-14 min-h-11 cursor-pointer rounded-md px-2 py-3 md:min-h-9 md:py-2 ${active === index ? "bg-raised" : "hover:bg-raised"}`}
+              aria-label={row.title} aria-describedby={kind ? `palette-kind-${index}` : undefined}
+              className={`flex min-h-11 cursor-pointer items-center gap-3 rounded-md px-3 py-2.5 label-14 ${active === index ? "bg-accent-bg text-ink" : "hover:bg-raised"}`}
               onMouseDown={event => event.preventDefault()} onMouseMove={() => setActiveRow(row)} onClick={() => choose(row)}>
-              <span className={group.title === "Documents" ? "doc-title" : undefined}>{row.title}</span>
+              {row.label ? <KindShape label={row.label} bare /> : <Icon className="size-4 shrink-0 text-fg-muted" aria-hidden />}
+              <span className={`min-w-0 flex-1 [overflow-wrap:anywhere] ${group.title === "Documents" ? "doc-title" : ""}`}>{row.title}</span>
+              {kind && <span id={`palette-kind-${index}`} hidden={!ambiguous} className="label-12 text-fg-muted">{kind}</span>}
+              {active === index && <ArrowUpRight className="size-4 shrink-0" aria-hidden />}
             </div>;
           })}
           {group.failed && <p className="label-13 px-2 py-1 text-fg-muted">Search unavailable.</p>}

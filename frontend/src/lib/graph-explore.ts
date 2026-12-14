@@ -62,7 +62,9 @@ export function asSubgraphLink(summary: NodeSummary, { direction, neighbor, ...l
 
 /** Entities linked to this summary's entity that are not in view. */
 export function hiddenNeighbors(summary: NodeSummary, inView: ReadonlySet<string>): number {
-  return ranked(summary).filter(neighbor => !inView.has(neighbor.id)).length;
+  const hidden = new Set<string>();
+  for (const { neighbor } of drawableLinks(summary)) if (!inView.has(neighbor.id)) hidden.add(neighbor.id);
+  return hidden.size;
 }
 
 /**
@@ -74,9 +76,12 @@ export function exploreLayout(root: NodeSummary, summaries: ReadonlyMap<string, 
   limits: ExploreLimits): ExploreLayout {
   const nodes = new Map<string, ExploreNode>();
   const links = new Map<string, ExploreLink>();
+  const obstacles: { x: number; y: number; radius: number }[] = [];
+  const rankedById = new Map<string, Neighbor[]>();
   const place = (entity: ExploreEntity, at: { x: number; y: number }, hop: number, parent: string | null, angle: number) => {
     const { id, label, name, evidence_doc_count, link_count, is_owner } = entity;
     nodes.set(id, { id, label, name, evidence_doc_count, link_count, is_owner, x: at.x, y: at.y, hop, parent, angle });
+    obstacles.push({ ...at, radius: extent(entity) });
   };
   // Every link of an expanded entity to an entity in view, including loops back to earlier branches.
   const draw = (summary: NodeSummary) => {
@@ -89,13 +94,15 @@ export function exploreLayout(root: NodeSummary, summaries: ReadonlyMap<string, 
   const { focus } = root;
   place(focus, { x: 0, y: 0 }, 0, null, 0);
   // The strongest links, spaced from 12 o'clock in family order, then rank (the sort is stable).
-  const start = ranked(root).slice(0, Math.min(limits.start, limits.entities - 1))
+  const initial = ranked(root);
+  rankedById.set(focus.id, initial);
+  const start = initial.slice(0, Math.min(limits.start, limits.entities - 1))
     .sort((a, b) => familyOrder.indexOf(a.family) - familyOrder.indexOf(b.family));
   start.forEach((neighbor, index) => {
     const angle = (index * 360) / start.length;
     place(neighbor.links[0].neighbor, polar(angle, START_RADIUS), 1, focus.id, angle);
   });
-  draw(root);
+  const expanded = new Map([[focus.id, root]]);
   const expansions: Expansion[] = [];
   let pending: number | null = null;
   let clipped = false;
@@ -107,7 +114,9 @@ export function exploreLayout(root: NodeSummary, summaries: ReadonlyMap<string, 
       pending = index;
       break;
     }
-    const fresh = ranked(summary).filter(neighbor => !nodes.has(neighbor.id));
+    const candidates = rankedById.get(id) ?? ranked(summary);
+    rankedById.set(id, candidates);
+    const fresh = candidates.filter(neighbor => !nodes.has(neighbor.id));
     const kids = fresh.slice(0, Math.max(0, Math.min(limits.step, limits.entities - nodes.size)));
     if (kids.length < Math.min(limits.step, fresh.length)) clipped = true;
     // The root's children use the full ring; any other node fans them around its own direction.
@@ -119,8 +128,9 @@ export function exploreLayout(root: NodeSummary, summaries: ReadonlyMap<string, 
         const offset = polar(angle, radius);
         return { x: round(node.x + offset.x), y: round(node.y + offset.y) };
       };
-      const free = (at: { x: number; y: number }) => [...nodes.values()]
-        .every(other => Math.hypot(at.x - other.x, at.y - other.y) >= extent(entity) + extent(other) + GAP);
+      const clearance = extent(entity) + GAP;
+      const free = (at: { x: number; y: number }) => obstacles.every(other =>
+        (at.x - other.x) ** 2 + (at.y - other.y) ** 2 >= (clearance + other.radius) ** 2);
       let chosen: { at: { x: number; y: number }; angle: number } | null = null;
       for (const radius of FAN_RADII) {
         const angle = FAN_TURNS.map(turn => base + turn).find(angle => free(spot(angle, radius)));
@@ -129,12 +139,27 @@ export function exploreLayout(root: NodeSummary, summaries: ReadonlyMap<string, 
           break;
         }
       }
-      chosen ??= { at: spot(base + 24, 210), angle: base + 24 };
+      // Repeated expansions can fill every spot in the first fan. Grow another arc
+      // instead of sending the next batch to the same already occupied fallback.
+      for (let radius = 270; !chosen; radius += 60) {
+        const step = 60 * 180 / (Math.PI * radius);
+        for (let turn = 0; turn <= 60 && !chosen; turn += step) {
+          for (const angle of turn ? [base + turn, base - turn] : [base]) {
+            const at = spot(angle, radius);
+            if (free(at)) {
+              chosen = { at, angle };
+              break;
+            }
+          }
+        }
+      }
       place(entity, chosen.at, node.hop + 1, id, chosen.angle);
     });
-    draw(summary);
+    expanded.set(id, summary);
     expansions.push({ index, id, added: kids.map(kid => kid.id) });
   }
+  // A later branch may introduce the other end of a link from an earlier branch.
+  for (const summary of expanded.values()) draw(summary);
   const placed = [...nodes.values()];
   return { nodes: placed, links: [...links.values()], expansions, pending, clipped, hops: Math.max(...placed.map(node => node.hop)) };
 }
@@ -163,12 +188,13 @@ export function collapse(layout: ExploreLayout, x: readonly string[], indices: r
 export function exploreCrossLinks(layout: ExploreLayout, subgraph: Subgraph, cap: number): { links: ExploreLink[]; total: number } {
   const ids = new Set(layout.nodes.map(node => node.id));
   const seen = new Set(layout.links.map(link => link.key));
-  const docs = (link: SubgraphLink) => new Set(link.records.map(record => record.doc_id)).size;
+  const docs = new Map<string, number>();
   const kept = subgraph.links.filter(link => {
     if (link.family === "evidence" || link.source === link.target || !ids.has(link.source) || !ids.has(link.target) || seen.has(link.key)) return false;
     seen.add(link.key);
+    docs.set(link.key, new Set(link.records.map(record => record.doc_id)).size);
     return true;
-  }).sort((a, b) => docs(b) - docs(a) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }).sort((a, b) => docs.get(b.key)! - docs.get(a.key)! || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return {
     links: kept.slice(0, cap).map(link => ({ key: link.key, source: link.source, target: link.target, type: link.type, family: link.family, link })),
     total: kept.length,

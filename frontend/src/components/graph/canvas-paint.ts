@@ -1,11 +1,12 @@
 /** Canvas colors from the CSS tokens, and the entity shape of the shared encoding, for every graph canvas. */
+import { familyInk, RING_RADIUS, type LayoutSector } from "@/lib/graph-layout";
 import { nodeKind } from "@/lib/categories";
 import { shapeExtent, shapePath } from "@/lib/graph-encoding";
 import { iconPath } from "./canvas-icons";
 
 const KINDS = ["people", "org", "place", "money", "agree", "thing", "health", "time", "docs"];
 const TOKENS = ["bg", "surface", "fg", "fg-muted", "fg-subtle", "border", "border-strong", "ring", "mark",
-  "graph-edge", "graph-faded", ...KINDS.flatMap(kind => [`cat-${kind}`, `on-cat-${kind}`])];
+  "graph-edge", "graph-faded", "accent", "accent-solid", "on-accent", "raised", "accent-bg", ...KINDS.flatMap(kind => [`cat-${kind}`, `on-cat-${kind}`])];
 export type Colors = Record<string, string>;
 
 /** Every canvas color from the CSS tokens, resolved to sRGB through a 1 x 1 canvas. */
@@ -68,10 +69,73 @@ export function paintShape(ctx: CanvasRenderingContext2D, label: string, r: numb
   if (keyboard) ring(shape(r + 4), colors.ring, 2, [4, 3]);
   const icon = r >= 10 ? iconPath(label) : null;
   if (icon) {
-    const size = r >= 14 ? 16 : 12;
+    ctx.save();
+    const size = r >= 20 ? 22 : r >= 14 ? 16 : 12;
     ctx.translate(-size / 2, -size / 2 + (kind === "thing" ? r * 0.16 : 0));
     ctx.scale(size / 24, size / 24);
     ctx.lineCap = "round"; // lucide draws its dots as zero-length round-capped segments
     ring(icon, outlined || kind === "unknown" ? color : faded ? colors.bg : colors[`on-cat-${kind}`], size < 16 ? 2 : 1.9);
+    ctx.restore();
   }
+}
+
+export const nodeInk = (label: string) => {
+  const { kind } = nodeKind(label);
+  return kind === "unknown" ? "fg-subtle" : `cat-${kind}`;
+};
+
+export const mapBackground = "radial-gradient(circle, var(--map-dot) 0.8px, transparent 1px) center / 22px 22px, radial-gradient(ellipse at 50% 46%, color-mix(in srgb, var(--cat-org) 4%, var(--bg)), transparent 75%) var(--bg)";
+
+/** Draw family sectors behind the ring. The solid part of each arc is the fraction of links on the canvas. */
+export function paintSectors(ctx: CanvasRenderingContext2D, scale: number, colors: Colors, sectors: readonly LayoutSector[],
+  active?: string) {
+  if (!sectors.length || scale < 0.35) return;
+  ctx.save();
+  const radians = (degrees: number) => (degrees - 90) * Math.PI / 180;
+  const radius = RING_RADIUS - 25;
+  ctx.lineCap = "round";
+  for (const { family, start, end, total, drawn } of sectors) {
+    const from = radians(start + 1.5), to = radians(end - 1.5);
+    const ink = colors[familyInk(family)];
+    const emphasis = !active ? 1 : family === active ? 1.8 : 0.48;
+    const band = new Path2D();
+    band.arc(0, 0, radius, from, to);
+    band.arc(0, 0, 48, to, from, true);
+    band.closePath();
+    const tint = ctx.createRadialGradient(0, 0, 48, 0, 0, radius);
+    tint.addColorStop(0, colors.bg);
+    tint.addColorStop(1, ink);
+    ctx.globalAlpha = 0.075 * emphasis;
+    ctx.fillStyle = tint;
+    ctx.fill(band);
+    const arc = (fraction: number, alpha: number, width: number) => {
+      const line = new Path2D();
+      line.arc(0, 0, radius, from, from + (to - from) * fraction);
+      ctx.strokeStyle = ink;
+      ctx.globalAlpha = Math.min(1, alpha * emphasis);
+      ctx.lineWidth = width / scale;
+      ctx.stroke(line);
+    };
+    arc(1, 0.32, 1);
+    if (drawn) arc(drawn / total, 0.85, 2.5);
+  }
+  ctx.restore();
+}
+
+/** A fine, broken outline keeps the starting point recognizable even among other large hubs. */
+export function paintOrigin(ctx: CanvasRenderingContext2D, extent: number, ink: string, colors: Colors) {
+  const disc = new Path2D();
+  disc.arc(0, 0, extent + 9, 0, Math.PI * 2);
+  ctx.fillStyle = colors.bg;
+  ctx.fill(disc);
+  ctx.save();
+  ctx.fillStyle = ink;
+  ctx.globalAlpha = 0.15;
+  ctx.fill(disc);
+  ctx.strokeStyle = ink;
+  ctx.globalAlpha = 0.75;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 3]);
+  ctx.stroke(disc);
+  ctx.restore();
 }

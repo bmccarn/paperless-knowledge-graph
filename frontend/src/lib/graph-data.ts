@@ -83,15 +83,20 @@ export function relationshipSupport(props: Record<string, unknown>): Array<{
     if (typeof value !== "string") return value;
     try { return JSON.parse(value); } catch { return undefined; }
   };
-  const records = Array.isArray(props.support_records) ? [...props.support_records] : [];
-  const legacyId = documentId(props.source_doc);
-  if (legacyId !== null && !records.some(raw => documentId(record(parsed(raw)).source_doc) === legacyId)) {
-    records.push(props);
-  }
-  return records.flatMap((raw) => {
+  // Match the graph's per-document policy. Explicit records take precedence
+  // over the legacy scalar, then bare source IDs fill any remaining gaps.
+  const records = new Map<number, Record<string, unknown>>();
+  for (const raw of Array.isArray(props.support_records) ? props.support_records : []) {
     const support = record(parsed(raw));
     const id = documentId(support.source_doc);
-    if (id === null) return [];
+    if (id !== null) records.set(id, support);
+  }
+  const legacyId = documentId(props.source_doc);
+  if (legacyId !== null && !records.has(legacyId)) records.set(legacyId, props);
+  for (const id of sourceDocumentIds(props)) {
+    if (!records.has(id)) records.set(id, {});
+  }
+  return [...records].map(([id, support]) => {
     const quotes = [...new Set([support.evidence_spans, support.evidence_json].flatMap(value => {
       const spans = parsed(value);
       return Array.isArray(spans) ? spans.flatMap(span => {
@@ -101,7 +106,7 @@ export function relationshipSupport(props: Record<string, unknown>): Array<{
     }))];
     const rationale = (Array.isArray(support.rationale) ? support.rationale : [support.rationale])
       .filter((value): value is string => typeof value === "string");
-    return [{ documentId: id, inferred: support.inferred === true || support.implied === true, quotes, rationale }];
+    return { documentId: id, inferred: support.inferred === true || support.implied === true, quotes, rationale };
   });
 }
 

@@ -27,8 +27,10 @@ try {
   assert.equal(await timeline.locator('[data-month="2024-03"]').count(), 3, 'Parsed named date lands in March');
   assert.equal(await timeline.locator('[data-month="no-date"]').count(), 2, 'Unparsed and undated documents use No date');
   assert.equal(await timeline.locator('[data-inferred="true"]').count(), 3);
-  const row = timeline.getByRole('button', { name: /^Harbor Mutual Insurance, outgoing issued by link, 3 documents/ });
+  const row = timeline.getByRole('button', { name: 'Harbor Mutual Insurance Issued by', exact: true });
   await row.waitFor();
+  const description = await row.evaluate(button => document.getElementById(button.getAttribute('aria-describedby'))?.textContent);
+  assert.match(description, /^outgoing issued by link, 3 documents/);
   const positions = await timeline.locator('[data-month="2024-03"]').evaluateAll(nodes => nodes.map(n => n.querySelector('circle').getAttribute('cx')));
   assert.notEqual(positions[0], positions[1], 'Two documents in one month sit side by side');
   const before = await page.evaluate(() => history.length);
@@ -42,7 +44,7 @@ try {
   const range = new URL(page.url()).searchParams;
   assert.equal(await page.evaluate(() => history.length), before, 'Dragging replaces history');
   await page.keyboard.press('1');
-  await page.getByText(/1 of 3 links match/).waitFor();
+  await page.getByText(/1 of 3 links matches,/).waitFor();
   assert.equal(new URL(page.url()).searchParams.get('from'), range.get('from'));
   await page.keyboard.press('3');
   await timeline.waitFor();
@@ -59,7 +61,7 @@ try {
   assert.ok(new URL(page.url()).searchParams.get('sel').includes('~'));
   await page.mouse.move(0, 0);
   await page.getByRole('heading', { name: 'Graph', exact: true }).click();
-  assert.equal(await page.locator('#evidence-shelf-title').locator('..').locator('a[data-marked]').count(), 1, 'Clicked source stays highlighted after blur and mouse leave');
+  assert.equal(await page.getByRole('region', { name: /^Evidence ·/ }).locator('a[data-marked]').count(), 1, 'Clicked source stays highlighted after blur and mouse leave');
   await page.goto(`${base}/graph?focus=nb-rowan&view=timeline`);
   await page.getByRole('region', { name: 'Timeline of Rowan Vale', exact: true }).waitFor();
   const olderMark = page.locator('[data-document-ids="9030"]');
@@ -132,7 +134,7 @@ try {
     const viewControl = width === 390 ? page.getByRole('button', { name: 'View: Timeline', exact: true }) : page.getByRole('toolbar', { name: 'View', exact: true });
     const controls = await Promise.all([search.locator(".."), viewControl, page.getByRole('button', { name: 'Filters', exact: true })].map(control => control.boundingBox()));
     assert.ok(controls.every(box => box && box.x >= 0 && box.x + box.width <= width), 'Search, view and Filters fit the header');
-    if (width === 1440) assert.equal(Math.round(controls[0].width), 300);
+    if (width === 1440) assert.equal(Math.round(controls[0].width), 340);
     for (let i = 0; i < controls.length; i++) for (let j = i + 1; j < controls.length; j++) {
       const a = controls[i], b = controls[j];
       assert.equal(a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y, false, 'Header controls do not overlap');

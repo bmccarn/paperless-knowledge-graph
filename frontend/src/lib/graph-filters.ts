@@ -1,5 +1,5 @@
 /** Shared graph filters: document records are reduced before link-level predicates run. */
-import { drawableLinks, FAMILIES, MORE_STEP, neighborhoodLayout, VIEW_LIMIT, type NeighborhoodLayout, type NodeSummary, type SubgraphLink, type SummaryLink } from "./graph-layout";
+import { drawableLinks, FAMILIES, MORE_STEP, neighborhoodLayout, placeNeighbors, PILL_RADIUS, VIEW_LIMIT, type NeighborhoodLayout, type NodeSummary, type SubgraphLink, type SummaryLink } from "./graph-layout";
 import type { GraphView } from "./graph-url-state";
 
 export interface GraphFilters {
@@ -104,14 +104,17 @@ export function filterLayout(layout: NeighborhoodLayout, summary: NodeSummary): 
 
 /** Extend through hidden records until up to 25 matching links are added, with at most 150 visible entities. */
 export function showMoreFiltered(raw: NodeSummary, filtered: NodeSummary, cap: number, extra: Record<string, number>, family: string): Record<string, number> {
-  const base = neighborhoodLayout(raw, cap, extra);
+  // A larger budget changes the slots, never the ranking of the original neighbors.
+  const placed = placeNeighbors(raw);
+  const layoutFor = (budget: Record<string, number>) => neighborhoodLayout(raw, cap, budget, PILL_RADIUS, placed);
+  const base = layoutFor(extra);
   const before = filterLayout(base, filtered).sectors.find(sector => sector.family === family)?.drawn ?? 0;
   let low = 0;
   let high = base.sectors.find(sector => sector.family === family)?.hidden ?? 0;
   while (low < high) {
     const added = Math.ceil((low + high) / 2);
     const next = { ...extra, [family]: (extra[family] ?? 0) + added };
-    const original = neighborhoodLayout(raw, cap, next);
+    const original = layoutFor(next);
     const layout = filterLayout(original, filtered);
     const drawn = (layout.sectors.find(sector => sector.family === family)?.drawn ?? 0) - before;
     // Keep the original slot budget capped too: clearing filters must never reveal more than 150 entities.
@@ -119,6 +122,6 @@ export function showMoreFiltered(raw: NodeSummary, filtered: NodeSummary, cap: n
     else low = added;
   }
   const next = { ...extra, [family]: (extra[family] ?? 0) + low };
-  const after = filterLayout(neighborhoodLayout(raw, cap, next), filtered).sectors.find(sector => sector.family === family)?.drawn ?? 0;
+  const after = filterLayout(layoutFor(next), filtered).sectors.find(sector => sector.family === family)?.drawn ?? 0;
   return after > before ? next : extra;
 }

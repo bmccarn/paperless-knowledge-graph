@@ -263,6 +263,47 @@ test("without an owner /graph opens the first Most connected entity, and an empt
   await record(page, "graph-empty-archive");
 });
 
+test("Graph opens and fills entity lists even when the first page contains only document references", async t => {
+  const { page } = await fixturePage(t);
+  const pages = [];
+  await page.route("**/api/graph/search?**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const offset = Number(params.get("offset"));
+    const limit = Number(params.get("limit"));
+    const browsing = params.get("sort") === "documents";
+    pages.push([browsing, offset]);
+    const refs = Array.from({ length: 20 }, (_, i) => ({
+      labels: i % 2 ? ["DocumentRef"] : ["Person", "DocumentRef"], properties: { uuid: "ref-" + i, name: "Lake file" }
+    }));
+    const entities = [{ labels: ["Organization"], properties: { uuid: "nb-pharmacy", name: "Lakeshore Pharmacy" } },
+      ...Array.from({ length: 12 }, (_, i) => ({ labels: ["Person"], properties: { uuid: "p-" + i, name: "Lake " + i } }))];
+    const rows = [...refs, ...entities];
+    return route.fulfill({ json: { results: rows.slice(offset, offset + limit), owner: null, has_more: offset + limit < rows.length } });
+  });
+  await page.goto(`${base}/graph`);
+  await page.waitForURL(url => url.search === "?focus=nb-pharmacy", { timeout: 5000 });
+  const search = page.getByRole("combobox", { name: "Search entities" });
+  await search.focus();
+  const most = page.getByRole("group", { name: "Most connected" });
+  await most.getByRole("option").first().waitFor();
+  assert.equal(await most.getByRole("option").count(), 10);
+  await search.fill("Lake");
+  await page.getByRole("listbox", { name: "8 results" }).waitFor();
+  assert.ok(await page.getByRole("option", { name: /^Lakeshore Pharmacy/ }).count());
+  assert.equal(await page.getByRole("option", { name: /^Lake file/ }).count(), 0);
+  assert.ok(pages.some(([browse, offset]) => browse && offset > 0));
+  assert.ok(pages.some(([browse, offset]) => !browse && offset > 0));
+  await page.getByRole("button", { name: "Next matches" }).click();
+  await page.getByRole("listbox", { name: "5 results" }).waitFor();
+  await page.getByRole("option", { name: /^Lake 11/ }).waitFor();
+  await search.press("PageUp");
+  await page.getByRole("option", { name: /^Lakeshore Pharmacy/ }).waitFor();
+  await search.press("PageDown");
+  await page.getByRole("option", { name: /^Lake 11/ }).waitFor();
+  await page.getByRole("button", { name: "Previous matches" }).click();
+  await page.getByRole("option", { name: /^Lakeshore Pharmacy/ }).waitFor();
+});
+
 test("the header search lists Recent and Most connected when empty, and a choice keeps the view", async t => {
   const { context, page } = await fixturePage(t);
   await page.goto(`${base}/graph?focus=nb-money-0`);
@@ -290,7 +331,14 @@ test("the header search lists Recent and Most connected when empty, and a choice
   assert.ok(!rows.some(row => row.includes("Rowan Vale")), `Neither the owner nor its other matches is listed: ${rows}`);
   assert.match(rows[0], /^Lakeshore Pharmacy.*120 documents$/);
   await record(page, "graph-search-empty");
+  await page.keyboard.press("Tab");
+  assert.ok(await list.evaluate(element => element === document.activeElement), "The scrollable list accepts keyboard focus");
+  await page.keyboard.press("End");
+  assert.equal(await list.getAttribute("aria-activedescendant"), await most.getByRole("option").last().getAttribute("id"));
+  await page.keyboard.press("Home");
+  assert.equal(await list.getAttribute("aria-activedescendant"), await list.getByRole("option").first().getAttribute("id"));
   await page.keyboard.press("Escape");
+  assert.ok(await search.evaluate(element => element === document.activeElement), "Escape returns focus to search");
   assert.equal(await search.getAttribute("aria-expanded"), "false");
   assert.match(page.url(), /\/graph\?focus=nb-rowan&view=table$/);
   await page.keyboard.press("ArrowDown");
@@ -389,6 +437,34 @@ test("a graph URL with one exact name opens that entity, and other text opens th
   assert.equal(await page.locator(":focus").textContent(), "Search documents instead");
   assert.equal(await page.getByRole("link", { name: "Search documents instead", exact: true }).getAttribute("href"),
     "/documents?q=unmatched-entity");
+});
+
+test("an exact name opens ahead of many partial matches, but a duplicate keeps the choices open", async t => {
+  const { page } = await fixturePage(t);
+  const name = "Lakeshore Pharmacy";
+  const rows = [name, ...Array.from({ length: 24 }, (_, index) => name + " " + index)];
+  await page.route("**/api/graph/search?**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("q") !== name) return route.continue();
+    const limit = Number(params.get("limit"));
+    return route.fulfill({ json: {
+      results: rows.slice(0, limit).map((value, i) => ({
+        labels: ["Organization"], properties: { name: value, uuid: i ? "other-" + i : "nb-pharmacy" },
+      })),
+      has_more: rows.length > limit,
+    } });
+  });
+  const url = base + "/graph?q=" + encodeURIComponent(name);
+  await page.goto(url);
+  await page.waitForURL(url => url.searchParams.has("focus"));
+  assert.equal(new URL(page.url()).search, "?focus=nb-pharmacy");
+  await page.getByText("Lakeshore Pharmacy: 5 links", { exact: false }).waitFor();
+  await page.evaluate(() => localStorage.removeItem("graph-recent"));
+  rows[1] = name;
+  await page.goto(url);
+  await page.waitForURL(url => url.searchParams.has("focus"));
+  assert.equal(new URL(page.url()).search, "?focus=nb-rowan&q=Lakeshore+Pharmacy");
+  await page.getByRole("option", { name: /Lakeshore Pharmacy/ }).nth(1).waitFor();
 });
 
 test("snapshot-rejected SSE answers do not display obsolete supported claims", async t => {

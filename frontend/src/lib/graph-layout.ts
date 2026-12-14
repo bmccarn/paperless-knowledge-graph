@@ -13,9 +13,16 @@ export const FAMILIES = [
   ["loose", "Loose association"],
   ["other", "Other"],
 ] as const;
+/** The rim and the matching group controls share one ink per relationship family. */
+const FAMILY_INK: Record<string, string> = {
+  parties: "people", money: "money", coverage: "agree", health: "health", service: "org",
+  places: "place", time: "time", doclinks: "docs", loose: "thing", other: "docs",
+};
+export const familyInk = (family: string) => `cat-${FAMILY_INK[family] ?? "docs"}`;
+
 export const RING_RADIUS = 210;
 /** Pills sit just outside the ring, clear of the neighbor labels, as in the approved mockup. */
-export const PILL_RADIUS = RING_RADIUS + 34;
+export const PILL_RADIUS = RING_RADIUS + 58;
 /** On phone the canvas is fitted to a smaller zoom, so pills sit further out to clear the ring's nodes. */
 export const PHONE_PILL_RADIUS = RING_RADIUS + 80;
 export const MORE_STEP = 25;
@@ -81,20 +88,30 @@ export function placeNeighbors(summary: NodeSummary): Map<string, Neighbor[]> {
   for (const link of drawableLinks(summary)) {
     const families = byNeighbor.get(link.neighbor.id) ?? new Map<string, SummaryLink[]>();
     const family = drawnFamily(link.family);
-    families.set(family, [...(families.get(family) ?? []), link]);
+    const links = families.get(family) ?? [];
+    links.push(link);
+    families.set(family, links);
     byNeighbor.set(link.neighbor.id, families);
   }
   const placed = new Map<string, Neighbor[]>();
   for (const families of byNeighbor.values()) {
     const candidates = [...families].map(([family, links]) => {
-      const docs = new Set(links.flatMap(link => link.records.map(record => record.doc_id)));
-      const latest = [...docs].map(id => summary.documents[String(id)]?.date || "").sort().pop() || "";
+      const docs = new Set<number>();
+      let latest = "";
+      for (const link of links) for (const record of link.records) {
+        docs.add(record.doc_id);
+        const doc = summary.documents[record.doc_id];
+        const date = doc?.parsed_date === undefined ? doc?.date : doc.parsed_date;
+        if (date && date > latest) latest = date;
+      }
       const { id, label, name } = links[0].neighbor;
-      return { id, label, name, family, links: [...links].sort((a, b) => a.key.localeCompare(b.key)), documents: docs.size, latest };
+      return { id, label, name, family, links: links.sort((a, b) => a.key.localeCompare(b.key)), documents: docs.size, latest };
     });
     candidates.sort((a, b) => b.documents - a.documents || familyIndex(a.family) - familyIndex(b.family));
     const best = candidates[0];
-    placed.set(best.family, [...(placed.get(best.family) ?? []), best]);
+    const members = placed.get(best.family) ?? [];
+    members.push(best);
+    placed.set(best.family, members);
   }
   for (const members of placed.values())
     members.sort((a, b) => b.documents - a.documents || b.latest.localeCompare(a.latest)
@@ -146,8 +163,7 @@ export const polar = (degrees: number, radius: number) => {
  * by "+N more". Pill counts plus drawn links equal each family's link total.
  */
 export function neighborhoodLayout(summary: NodeSummary, cap: number, extra: Record<string, number> = {},
-  pillRadius = PILL_RADIUS): NeighborhoodLayout {
-  const placed = placeNeighbors(summary);
+  pillRadius = PILL_RADIUS, placed = placeNeighbors(summary)): NeighborhoodLayout {
   const totals = new Map<string, number>();
   for (const link of drawableLinks(summary)) totals.set(drawnFamily(link.family), (totals.get(drawnFamily(link.family)) ?? 0) + 1);
   const present = ORDER.filter(family => totals.has(family));
@@ -170,10 +186,21 @@ export function neighborhoodLayout(summary: NodeSummary, cap: number, extra: Rec
     const total = totals.get(family)!;
     const hidden = total - drawn;
     const start = index * width - width / 2;
+    // Keep the small ring intact. A crowded sector grows outwards in rows, with more
+    // room for targets on each successive arc. Other families keep their coordinates.
     const slots = shown.length + (hidden ? 1 : 0);
-    const angle = (slot: number) => start + ((slot + 0.5) / slots) * width;
+    const angle = (slot: number, count: number) => start + ((slot + 0.5) / count) * width;
+    const arc = width * Math.PI / 180;
+    const crowded = slots > 1 && 2 * RING_RADIUS * Math.sin(arc / (2 * slots)) < 43;
+    let radius = RING_RADIUS, first = 0, row = crowded ? 0 : slots;
     shown.forEach((member, slot) => {
-      nodes.push({ id: member.id, kind: "neighbor", label: member.label, name: member.name, family, ...polar(angle(slot), RING_RADIUS) });
+      if (slot === first + row) {
+        if (slot) radius += 62;
+        first = slot;
+        row = Math.min(shown.length - slot, Math.max(1, Math.floor(arc * radius / 54)));
+      }
+      const position = polar(angle(slot - first, row), radius);
+      nodes.push({ id: member.id, kind: "neighbor", label: member.label, name: member.name, family, ...position });
       for (const link of member.links) {
         const [source, target] = link.direction === "out" ? [focus.id, member.id] : [member.id, focus.id];
         links.push({ key: link.key, source, target, type: link.type, family, link });
@@ -182,7 +209,7 @@ export function neighborhoodLayout(summary: NodeSummary, cap: number, extra: Rec
     if (hidden) {
       const id = `pill:${family}`;
       nodes.push({ id, kind: "pill", label: "Aggregate", name: `+${hidden} ${FAMILIES[ORDER.indexOf(family)][1]}`,
-        family, count: hidden, ...polar(angle(shown.length), pillRadius) });
+        family, count: hidden, ...polar(crowded ? index * width : angle(shown.length, slots), radius + pillRadius - RING_RADIUS) });
       links.push({ key: `${focus.id}~${id}`, source: focus.id, target: id, type: "AGGREGATE", family, link: null });
     }
     sectors.push({ family, name: FAMILIES[ORDER.indexOf(family)][1], start, end: start + width, total, drawn, hidden,
@@ -207,19 +234,21 @@ export interface CrossLink { key: string; source: string; target: string; type: 
 export function crossLinks(layout: NeighborhoodLayout, subgraph: Subgraph, cap: number): { links: CrossLink[]; total: number } {
   const at = new Map(layout.nodes.filter(node => node.kind === "neighbor").map(node => [node.id, node]));
   const seen = new Set(layout.links.map(link => link.key));
-  const docs = (link: SubgraphLink) => new Set(link.records.map(record => record.doc_id)).size;
+  const docs = new Map<string, number>();
   const kept = subgraph.links.filter(link => {
     if (link.family === "evidence" || link.source === link.target || !at.has(link.source) || !at.has(link.target) || seen.has(link.key)) return false;
     seen.add(link.key);
+    docs.set(link.key, new Set(link.records.map(record => record.doc_id)).size);
     return true;
-  }).sort((a, b) => docs(b) - docs(a) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }).sort((a, b) => docs.get(b.key)! - docs.get(a.key)! || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const links = kept.slice(0, cap).map(link => {
     const start = at.get(link.source)!, end = at.get(link.target)!;
     const dx = end.x - start.x, dy = end.y - start.y;
     const mx = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
     // force-graph puts the control point at the midpoint plus curvature * length along (dy, -dx) / length.
     const outward = dy * mx - dx * my >= 0 ? 1 : -1;
-    const curvature = (RING_RADIUS - Math.hypot(mx, my)) / 2 / Math.hypot(dx, dy) * outward;
+    const radius = (Math.hypot(start.x, start.y) + Math.hypot(end.x, end.y)) / 2;
+    const curvature = (radius - Math.hypot(mx, my)) / 2 / Math.hypot(dx, dy) * outward;
     return { key: link.key, source: link.source, target: link.target, type: link.type, family: link.family, link,
       curvature: Math.round(curvature * 1e6) / 1e6 };
   });

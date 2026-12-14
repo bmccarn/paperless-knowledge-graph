@@ -61,3 +61,15 @@ test("source strings cannot inject HTML into canvas library tooltips", () => {
   );
 });
 
+
+test("source IDs fill any missing support records and never replace a document's explicit evidence", () => {
+  assert.deepEqual(relationshipSupport({
+    source_doc_ids: [102, 103, 101, 103],
+    source_doc: 101, inferred: true,
+    support_records: [{ source_doc: 101 }, { source_doc: 102, implied: true }],
+  }), [
+    { documentId: 101, inferred: false, quotes: [], rationale: [] },
+    { documentId: 102, inferred: true, quotes: [], rationale: [] },
+    { documentId: 103, inferred: false, quotes: [], rationale: [] },
+  ]);
+});

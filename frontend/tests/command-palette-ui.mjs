@@ -141,3 +141,27 @@ test("a search with no results shows one empty state, and an unnamed entity show
   await page.getByRole("option", { name: "Person 9b1c77", exact: true }).waitFor();
   assert.equal(await page.getByText("No matches.", { exact: true }).count(), 0);
 });
+
+test("the entity group requests just five non-document matches and disambiguates duplicate names", async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const requests = [];
+  await page.route("**/api/graph/search?**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    requests.push([params.get("limit"), params.get("exclude_documents")]);
+    return route.fulfill({ json: { results: ["Person", "Organization"].map((label, i) => ({
+      labels: [label], properties: { uuid: "retry-" + i, name: "Jordan" }
+    })), has_more: false } });
+  });
+  await page.goto(`${base}/documents`);
+  await page.getByRole("button", { name: "Search Ctrl K, pages and archive" }).click();
+  await page.getByRole("combobox", { name: "Search pages and archive" }).fill("Jordan");
+  const options = page.getByRole("option", { name: "Jordan", exact: true });
+  await options.last().waitFor();
+  assert.deepEqual(requests, [["5", "1"]]);
+  assert.equal(await options.count(), 2);
+  const descriptions = await options.evaluateAll(elements => elements.map(el =>
+    document.getElementById(el.getAttribute("aria-describedby"))?.innerText));
+  assert.deepEqual(descriptions, ["Person", "Organization"]);
+});

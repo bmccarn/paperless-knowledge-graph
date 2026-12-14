@@ -27,14 +27,14 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { KindShape, TypeDot } from "@/components/kind-shape";
+import { DocumentGlyph, KindShape, TypeDot } from "@/components/kind-shape";
 import { cn, errMsg } from "@/lib/utils";
 import { getDocuments, getGraphNode, postReindexDoc, getPaperlessDocUrl, usePaperlessUrl } from "@/lib/api";
 import { Pager } from "@/components/pager";
 import { Search, RefreshCw, Loader2, ExternalLink, ChevronRight, ArrowUp, ArrowDown, X } from "lucide-react";
 import type { GraphNode } from "@/lib/types";
 import { displayName } from "@/lib/graph-encoding";
-import { parseDocumentDate } from "@/lib/answer-state";
+import { formatSourceDate } from "@/lib/answer-state";
 import { PageTitle } from "@/components/page-title";
 
 interface DocumentRow extends GraphNode {
@@ -57,6 +57,7 @@ interface LinkedEntity {
 interface ExpandedDoc {
   entities: LinkedEntity[];
   loading: boolean;
+  error?: string;
 }
 
 interface NodeDetail {
@@ -64,14 +65,6 @@ interface NodeDetail {
 }
 
 const PAGE_SIZE = 25;
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/** "2026-01-31" and "January 31, 2026" become "31 Jan 2026"; the stored date has no time zone to shift. */
-function formatDate(value: unknown): string {
-  const date = parseDocumentDate(String(value || ""));
-  return date ? `${String(date[2]).padStart(2, "0")} ${MONTHS[date[1] - 1]} ${date[0]}` : String(value || "—");
-}
-
 /** The document's entities, once each, in name order. */
 function linkedEntities(node: NodeDetail): LinkedEntity[] {
   const seen = new Map<string, LinkedEntity>();
@@ -120,9 +113,11 @@ export default function DocumentsPage() {
 
 function DocumentsTable() {
   const router = useRouter();
-  const entity = useSearchParams().get("entity") || "";
-  const [searchQuery, setSearchQuery] = useState("");
-  const [query, setQuery] = useState("");
+  const params = useSearchParams();
+  const entity = params.get("entity") || "";
+  const query = params.get("q")?.trim() || "";
+  const [searchQuery, setSearchQuery] = useState(query);
+  const [previousQuery, setPreviousQuery] = useState(query);
   const [typeFilter, setTypeFilter] = useState("");
   const [sortField, setSortField] = useState<string>("title");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
@@ -137,6 +132,12 @@ function DocumentsTable() {
   const [batchReindexing, setBatchReindexing] = useState(false);
   const paperlessBaseUrl = usePaperlessUrl();
 
+  if (previousQuery !== query) {
+    setPreviousQuery(query);
+    setSearchQuery(query);
+    setPage(0);
+  }
+
   const requestKey = JSON.stringify([query, typeFilter, entity, page, sortField, sortDir, refreshVersion]);
   // A new request clears the selection and expansions of the rows it replaces.
   const [rowsKey, setRowsKey] = useState(requestKey);
@@ -147,18 +148,18 @@ function DocumentsTable() {
   }
 
   useEffect(() => {
-    let active = true;
-    getDocuments(query, typeFilter, page * PAGE_SIZE, PAGE_SIZE, sortField, sortDir, entity).then(
+    const controller = new AbortController();
+    getDocuments(query, typeFilter, page * PAGE_SIZE, PAGE_SIZE, sortField, sortDir, entity, controller.signal).then(
       (data: DocumentsPage) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setResult({ key: requestKey, data });
         const total = data.total || 0;
         if (page > 0 && page * PAGE_SIZE >= total) setPage(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1));
       },
       // Keep the last rows, so Retry reloads them with a progress bar instead of skeletons.
-      (e) => { if (active) setResult(prev => ({ key: requestKey, data: prev.data, error: errMsg(e, "Failed to load documents") })); },
+      (e) => { if (!controller.signal.aborted) setResult(prev => ({ key: requestKey, data: prev.data, error: errMsg(e, "Failed to load documents") })); },
     );
-    return () => { active = false; };
+    return () => controller.abort();
   }, [requestKey, query, typeFilter, page, sortField, sortDir, entity]);
 
   const loading = result.key !== requestKey;
@@ -173,30 +174,40 @@ function DocumentsTable() {
 
   const refresh = () => setRefreshVersion(version => version + 1);
 
+  const updateFilter = (name: "entity" | "q", value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(name, value);
+    else next.delete(name);
+    router.replace(next.size ? `/documents?${next}` : "/documents", { scroll: false });
+  };
+
   const submitSearch = () => {
-    if (query === searchQuery.trim() && page === 0) refresh();
-    else { setQuery(searchQuery.trim()); setPage(0); }
+    if (query !== searchQuery.trim()) updateFilter("q", searchQuery.trim());
+    else if (page) setPage(0);
+    else refresh();
   };
 
   const clearFilters = () => {
-    setSearchQuery(""); setQuery(""); setTypeFilter(""); setPage(0);
-    if (entity) router.replace("/documents");
+    setSearchQuery(""); setTypeFilter(""); setPage(0);
+    if (entity || query) router.replace("/documents");
   };
 
-  const toggleExpand = async (docId: number) => {
+  const toggleExpand = async (docId: number, retry = false) => {
     const key = String(docId);
-    if (expanded[key]) {
+    if (expanded[key] && !retry) {
       setExpanded((prev) => { const next = { ...prev }; delete next[key]; return next; });
       return;
     }
-    setExpanded((prev) => ({ ...prev, [key]: { entities: [], loading: true } }));
+    const pending = { entities: [], loading: true };
+    setExpanded((prev) => ({ ...prev, [key]: pending }));
     try {
       const node = await getGraphNode(`doc-${docId}`);
       // A newer request may have cleared this expansion while the details loaded.
-      setExpanded((prev) => prev[key] ? { ...prev, [key]: { entities: linkedEntities(node), loading: false } } : prev);
+      setExpanded((prev) => prev[key] === pending ? { ...prev, [key]: { entities: linkedEntities(node), loading: false } } : prev);
     } catch (e) {
-      setExpanded((prev) => { if (!prev[key]) return prev; const next = { ...prev }; delete next[key]; return next; });
-      setActionError(errMsg(e, "Failed to load document details"));
+      setExpanded((prev) => prev[key] === pending ? { ...prev, [key]: {
+        entities: [], loading: false, error: errMsg(e, "Failed to load document details"),
+      } } : prev);
     }
   };
 
@@ -249,6 +260,7 @@ function DocumentsTable() {
   };
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
+  const writing = batchReindexing || reindexing.size > 0;
 
   const handleSort = (field: string) => {
     setPage(0);
@@ -269,7 +281,7 @@ function DocumentsTable() {
           className={className}
           onClick={() => handleReindex(docId)}
           aria-label={`Reindex document ${docId}`}
-          disabled={reindexing.has(docId)}
+          disabled={writing || loading}
         >
           {reindexing.has(docId) ? <Loader2 className="animate-spin" /> : <RefreshCw strokeWidth={1.75} />}
         </Button>
@@ -281,42 +293,44 @@ function DocumentsTable() {
   return (
     <div className="flex flex-col h-full">
       <div className="px-4 pt-4 md:px-12 md:pt-10 space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
             <h1 className="page-title">Documents</h1>
             <p className="label-13 text-fg-muted mt-1 tabular-nums" aria-live="polite">
               {loading ? "Loading documents…" : error ? "Document results unavailable" : `${total} ${filtered ? "matching indexed documents" : "indexed documents"}`}
             </p>
           </div>
           {selected.size > 0 && (
-            <Button onClick={() => setConfirmBatch(true)} disabled={batchReindexing || loading} size="sm" loading={batchReindexing}>
+            <Button onClick={() => setConfirmBatch(true)} disabled={writing || loading} size="sm" loading={batchReindexing}>
               <RefreshCw strokeWidth={1.75} />
               Reindex {selected.size}
             </Button>
           )}
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex gap-2" role="search" aria-label="Document search">
           <div className="relative flex-1">
             <Search aria-hidden className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-fg-muted" strokeWidth={1.75} />
             <Input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && submitSearch()}
+              onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && submitSearch()}
               placeholder="Search documents..."
               aria-label="Search indexed documents"
-              className="pl-9"
+              className="pr-11 pl-9"
             />
+            {searchQuery && <Button variant="ghost" size="icon" className="absolute top-1/2 right-0 -translate-y-1/2 text-fg-muted" aria-label="Clear document search"
+              onClick={() => { setSearchQuery(""); if (query) updateFilter("q", ""); }}><X aria-hidden /></Button>}
           </div>
-          <Button onClick={submitSearch} disabled={loading} variant="secondary" size="icon" aria-label="Search documents">
-            {loading ? <Loader2 className="animate-spin" /> : <Search strokeWidth={1.75} />}
+          <Button onClick={submitSearch} disabled={loading} aria-label="Search documents">
+            {loading ? <Loader2 className="animate-spin" /> : <Search strokeWidth={1.75} />}<span className="hidden sm:inline">Search</span>
           </Button>
         </div>
 
         {(entity || (!error && Object.keys(typeCounts).length > 0)) && (
           <div className="flex gap-2 overflow-x-auto max-md:-mx-4 max-md:px-4 md:flex-wrap" aria-label="Filters" role="group">
             {entity && (
-              <Button variant="outline" size="xs" className="shrink-0 rounded-full max-md:min-h-11" onClick={() => router.replace("/documents")} aria-label={`Remove entity filter ${entityName}`}>
+              <Button variant="outline" size="xs" className="shrink-0 rounded-full max-md:min-h-11" onClick={() => { setPage(0); updateFilter("entity", ""); }} aria-label={`Remove entity filter ${entityName}`}>
                 <span className="text-fg-muted">Entity</span>
                 <span className="max-w-48 truncate">{entityName}</span>
                 <X aria-hidden strokeWidth={1.75} />
@@ -331,10 +345,10 @@ function DocumentsTable() {
                   size="xs"
                   aria-pressed={typeFilter === type}
                   onClick={() => { setTypeFilter(typeFilter === type ? "" : type); setPage(0); }}
-                  className="shrink-0 rounded-full px-2.5 max-md:min-h-11 aria-pressed:border-fg aria-pressed:bg-raised [&[aria-pressed=true]_[data-type]]:text-fg"
+                  className="shrink-0 rounded-md px-2.5 max-md:min-h-11 aria-pressed:border-ink aria-pressed:bg-accent-bg [&[aria-pressed=true]_[data-type]]:text-ink"
                 >
                   <TypeDot type={type} className="label-12" />{" "}
-                  <span className="label-12 text-fg-muted tabular-nums">{count}</span>
+                  <span className="ml-1 border-l border-border-strong pl-2 label-12 text-fg-muted tabular-nums">{count}</span>
                 </Button>
               ))}
             {typeFilter && (
@@ -357,7 +371,7 @@ function DocumentsTable() {
         {error ? null : (
           <Card className="relative flex h-full flex-col gap-0 overflow-hidden p-0 min-h-0">
             {loading && data && <Progress indeterminate aria-label="Loading documents" className="absolute inset-x-0 top-0 z-10 h-0.5 rounded-none" />}
-            <div className="flex-1 overflow-auto min-h-0">
+            <div className="min-h-0 flex-1 scroll-pt-12 overflow-auto [&>[data-slot=table-container]]:overflow-visible">
               <Table className="table-fixed">
                 {/* Phones hide type, date and entities, so their actions cell fills the fourth column.
                     The last three columns are empty there; zero widths keep full-width rows from widening them. */}
@@ -370,14 +384,14 @@ function DocumentsTable() {
                   <col className="w-0 md:w-20" />
                   <col className="w-0 md:w-20" />
                 </colgroup>
-                <TableHeader>
+                <TableHeader className="sticky top-0 z-10 bg-raised shadow-[0_1px_var(--border-strong)]">
                   <TableRow className="hover:bg-transparent">
                     <TableHead className="pl-3">
                       <Checkbox
-                        checked={selected.size > 0 && selected.size === documents.length}
+                        checked={selected.size > 0 && selected.size < documents.length ? "indeterminate" : selected.size > 0}
                         aria-label="Select documents on this page"
                         onCheckedChange={toggleSelectAll}
-                        disabled={loading || !documents.length}
+                        disabled={loading || writing || !documents.length}
                       />
                     </TableHead>
                     <TableHead><span className="sr-only">Details</span></TableHead>
@@ -406,13 +420,13 @@ function DocumentsTable() {
 
                     return (
                       <Fragment key={key}>
-                        <TableRow className="max-md:h-auto">
+                        <TableRow data-state={selected.has(docId) ? "selected" : undefined} className="max-md:h-auto data-[state=selected]:bg-accent-bg data-[state=selected]:text-fg">
                           <TableCell className="pl-3">
                             <Checkbox
                               aria-label={`Select document ${docId}`}
                               checked={selected.has(docId)}
                               onCheckedChange={() => toggleSelect(docId)}
-                              disabled={loading}
+                              disabled={loading || writing}
                             />
                           </TableCell>
                           <TableCell>
@@ -427,23 +441,26 @@ function DocumentsTable() {
                               <ChevronRight aria-hidden strokeWidth={1.75} className={cn("text-fg-muted transition-transform duration-(--dur-3)", detail && "rotate-90")} />
                             </Button>
                           </TableCell>
-                          <TableCell className="max-md:py-2">
-                            <Tooltip>
+                          <TableCell className="h-11 max-md:py-2">
+                            <div className="flex items-center gap-2.5">
+                              <DocumentGlyph type={docType} className="hidden w-[18px] lg:block" />
+                              <Tooltip>
                               <TooltipTrigger asChild>
-                                <Link href={`/documents/${docId}`} className="doc-title text-[15px] block truncate hover:underline underline-offset-4">
+                                <Link href={`/documents/${docId}`} className="doc-title block min-w-0 truncate text-[15px] underline-offset-4 hover:text-ink hover:underline max-md:line-clamp-2 max-md:whitespace-normal max-md:[overflow-wrap:anywhere]">
                                   {title}
                                 </Link>
                               </TooltipTrigger>
                               <TooltipContent>{title}</TooltipContent>
-                            </Tooltip>
-                            <div className="md:hidden flex items-center gap-2 label-12 text-fg-muted tabular-nums">
+                              </Tooltip>
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 label-12 text-fg-muted tabular-nums md:hidden">
                               <TypeDot type={docType} className="label-12" />
                               <span aria-hidden>·</span>
-                              <span>{formatDate(p.date)}</span>
+                              <span>{formatSourceDate(String(p.date || ""), true)}</span>
                             </div>
                           </TableCell>
-                          <TableCell className="hidden md:table-cell"><TypeDot type={docType} /></TableCell>
-                          <TableCell className="hidden md:table-cell label-13 text-fg-muted">{formatDate(p.date)}</TableCell>
+                          <TableCell className="hidden whitespace-normal [overflow-wrap:anywhere] md:table-cell"><TypeDot type={docType} /></TableCell>
+                          <TableCell className="hidden whitespace-normal label-13 text-fg-muted [overflow-wrap:anywhere] md:table-cell">{formatSourceDate(String(p.date || ""), true)}</TableCell>
                           <TableCell className="hidden md:table-cell label-13 text-right">{doc.entity_count ?? "—"}</TableCell>
                           <TableCell>
                             <div className="flex justify-end">
@@ -468,7 +485,7 @@ function DocumentsTable() {
                                       </a>
                                     ) : <span key="id">{docId}</span>],
                                     ["Title", <span key="title" className="doc-title text-[15px]">{title}</span>],
-                                    ["Date", formatDate(p.date)],
+                                    ["Date", formatSourceDate(String(p.date || ""), true)],
                                     ["Type", <TypeDot key="type" type={docType} />],
                                   ] as const).map(([label, value]) => (
                                     <div key={label} className="min-w-0 space-y-0.5">
@@ -480,6 +497,11 @@ function DocumentsTable() {
                                 <h2 className="label-12 text-fg-muted mt-4 mb-1.5">Entities</h2>
                                 {detail.loading ? (
                                   <p className="label-13 text-fg-muted" role="status">Loading entities…</p>
+                                ) : detail.error ? (
+                                  <div role="alert" className="flex flex-wrap items-center gap-2 label-13 text-error">
+                                    {detail.error}
+                                    <Button variant="outline" size="sm" onClick={() => toggleExpand(docId, true)}>Retry</Button>
+                                  </div>
                                 ) : detail.entities.length ? (
                                   <ul className="flex flex-wrap gap-x-5 gap-y-2">
                                     {detail.entities.map((item) => (

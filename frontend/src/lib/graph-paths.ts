@@ -1,4 +1,5 @@
 /** Pure path view data: the `/graph/paths` response, its text and the layered layout. */
+import { typeWords } from "./graph-inspector";
 
 export interface PathNode {
   id: string; label: string; name: string;
@@ -31,8 +32,17 @@ export const linkDocs = (link: PathLink) => link.stated_count + link.inferred_co
 export const weakestDocs = (data: PathsResponse, path: GraphPath) =>
   Math.min(...path.links.map(key => linkDocs(data.links_detail[key])));
 
-/** The entities between the two ends, "Loan 88-2031 → Northgate", or "Direct link". */
+/** If the route repeats, name the links that differ, in their stored direction. */
 export function routeText(data: PathsResponse, path: GraphPath, name: (node: PathNode) => string): string {
+  const sameRoute = data.paths.filter(other => other.nodes.length === path.nodes.length &&
+    other.nodes.every((id, index) => id === path.nodes[index]));
+  const distinct = path.links.filter((key, index) => sameRoute.some(other => other.links[index] !== key));
+  if (distinct.length) {
+    return distinct.map(key => {
+      const link = data.links_detail[key];
+      return [name(data.nodes[link.source]), typeWords(link.type).toLowerCase(), name(data.nodes[link.target])].join(" ");
+    }).join(" · ");
+  }
   const middle = path.nodes.slice(1, -1).map(id => name(data.nodes[id]));
   return middle.length ? middle.join(" → ") : "Direct link";
 }
@@ -42,10 +52,16 @@ export const forward = (data: PathsResponse, path: GraphPath, k: number) =>
   data.links_detail[path.links[k]].source === path.nodes[k];
 
 /** The quote shown for a path link: a stated record before an inferred one, then the highest score, then the document id. */
-export function bestQuote(records: { doc_id: number; inferred: boolean; confidence: number | null; quotes: string[] }[]): string | null {
-  const [best] = records.filter(record => record.quotes.length)
-    .sort((x, y) => Number(x.inferred) - Number(y.inferred) || (y.confidence ?? -1) - (x.confidence ?? -1) || x.doc_id - y.doc_id);
-  return best?.quotes[0] ?? null;
+export function bestQuote(records: { doc_id: number; inferred: boolean; confidence: number | null; quotes: string[] }[]) {
+  let best: { text: string; docId: number; inferred: boolean; score: number } | null = null;
+  for (const record of records) {
+    const text = record.quotes.find(quote => quote.trim());
+    if (!text) continue;
+    const score = record.confidence ?? -1;
+    if (best && (Number(record.inferred) - Number(best.inferred) || best.score - score || record.doc_id - best.docId) >= 0) continue;
+    best = { text, docId: record.doc_id, inferred: record.inferred, score };
+  }
+  return best;
 }
 
 export const askRelated = (a: string, b: string) => `How is ${a} related to ${b}?`;

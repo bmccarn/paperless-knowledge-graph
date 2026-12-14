@@ -1,9 +1,33 @@
 import json
 import unittest
-from app.evidence import build_evidence_pack, evidence_item_id, format_evidence_pack_for_llm
+from app.evidence import (
+    build_evidence_pack, evidence_item_id, exact_term_matches, format_evidence_pack_for_llm,
+    is_high_stakes_query, structured_fact_count,
+)
 
 
 class EvidenceInputTests(unittest.TestCase):
+    def test_names_are_whole_terms_in_questions_and_evidence(self):
+        self.assertEqual(exact_term_matches("青空商店 София Müller", "MÜLLER / София / 青空商店"),
+                         {"青空商店", "софия", "müller"})
+        self.assertEqual(exact_term_matches("Müller", "LLER"), set())
+        self.assertEqual(exact_term_matches("Müller Вена", "Müller_Вена"), {"müller", "вена"})
+        self.assertEqual(exact_term_matches("José", "Jose\u0301"), {"josé"})
+
+    def test_evidence_budget_uses_complete_signals_and_keeps_the_planned_domain(self):
+        for text in ("Please show the first available receipt", "Release notes", "Collaboration", "Invalid file"):
+            self.assertFalse(is_high_stakes_query(text), text)
+            self.assertTrue(is_high_stakes_query(text, {"domain": "medical"}), text)
+        for text in ("VA", "IRS", "bank accounts", "Labs", "laboratory", "bloodwork", "Taxes", "W-2",
+                     "K-1", "insurance policies", "mortgages", "leases", "diagnoses", "disabilities"):
+            self.assertTrue(is_high_stakes_query(text), text)
+
+    def test_percentages_end_at_spaces_punctuation_or_the_end_of_a_line(self):
+        self.assertEqual(structured_fact_count("5% applied, 7.5%. New rate 8%"), 3)
+        self.assertEqual(structured_fact_count("5%more"), 0)
+        self.assertEqual(structured_fact_count("| Yes | No |"), 1)
+        self.assertEqual(structured_fact_count("Policy ABC"), 1)
+
     def test_synthesis_sees_relevant_tail_and_declares_selected_windows(self):
         chunk = {"document_id": 101, "chunk_index": 0, "title": "Statement",
                  "content": "Administrative header. " * 130 + "Monthly premium is $321.00 USD."}

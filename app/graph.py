@@ -8,7 +8,7 @@ from datetime import date
 from typing import Any, Collection, Optional
 
 from neo4j import AsyncGraphDatabase, Query
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, process
 
 from app.config import settings
 from app.retry import retry_db
@@ -746,24 +746,30 @@ class GraphStore:
             by_label[label].append(entity)
 
         candidates = []
+        cutoff = {"score_cutoff": 82, "limit": None}
         for label, group in by_label.items():
+            # Sorting a name's tokens once gives token_sort_ratio only where every rapidfuzz backend splits the
+            # name alike. A name with other whitespace, such as a non-breaking space, is left to rapidfuzz.
+            names = [e["name"] for e in group]
+            other = [n if re.search(r"[^\S \t\n]", n) else None for n in names]
+            keys = [" ".join(sorted(n.split())) if o is None else None for n, o in zip(names, other)]
             for i, left in enumerate(group):
-                left_name = left["name"]
-                for right in group[i + 1:]:
-                    pair = tuple(sorted([str(left["uuid"]), str(right["uuid"])]))
-                    if pair[0] == pair[1]:
+                if keys[i] is None:
+                    matches = process.extract(names[i], names[i + 1:], scorer=fuzz.token_sort_ratio, **cutoff)
+                else:  # extract skips a None choice and keeps the positions of the others
+                    matches = process.extract(keys[i], keys[i + 1:], scorer=fuzz.ratio, **cutoff)
+                    matches += process.extract(names[i], other[i + 1:], scorer=fuzz.token_sort_ratio, **cutoff)
+                for _, score, offset in sorted(matches, key=lambda m: m[2]):
+                    right = group[i + 1 + offset]
+                    pair = tuple(sorted([left["uuid"], right["uuid"]]))
+                    if pair[0] == pair[1] or pair in ignored_pairs:
                         continue
-                    if pair in ignored_pairs:
-                        continue
-                    right_name = right["name"]
-                    score = fuzz.token_sort_ratio(left_name, right_name)
-                    if score >= 82:
-                        candidates.append({
-                            "score": score,
-                            "label": label,
-                            "left": left,
-                            "right": right,
-                        })
+                    candidates.append({
+                        "score": score,
+                        "label": label,
+                        "left": left,
+                        "right": right,
+                    })
 
         candidates.sort(key=lambda c: c["score"], reverse=True)
         return candidates[:limit]

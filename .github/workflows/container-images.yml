@@ -104,7 +104,7 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: "1"
         run: |
-          npm ci
+          npm ci --prefer-offline --no-audit --no-fund
           npm run build
           npx --no-install playwright install --with-deps chromium
 
@@ -148,8 +148,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      # The npm cache is keyed on the lockfile, so npm need not check the registry again.
       - name: Install locked frontend dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Check production advisories
         run: npm audit --omit=dev --audit-level=high

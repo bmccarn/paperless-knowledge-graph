@@ -124,9 +124,14 @@ jobs:
           if-no-files-found: ignore
 
   frontend:
-    name: Frontend validation
+    name: Frontend validation (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # A baseline update runs unsplit, so one artifact holds every image.
+        shard: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines && '["1/1"]' || '["1/5", "2/5", "3/5", "4/5", "5/5"]') }}
     container:
       image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
     defaults:
@@ -152,15 +157,19 @@ jobs:
         run: npm ci
 
       - name: Check production advisories
+        if: strategy.job-index == 0
         run: npm audit --omit=dev --audit-level=high
 
+      # Every shard needs this step: some browser suites import its .test-build output.
       - name: Run graph regressions
         run: npm test
 
       - name: Lint
+        if: strategy.job-index == 0
         run: npm run lint
 
       - name: Type check
+        if: strategy.job-index == 0
         run: npm run typecheck
 
       - name: Build production frontend
@@ -172,13 +181,13 @@ jobs:
           python-version: "3.12"
 
       - name: Run production browser regressions
-        run: npm run test:browser
+        run: npm run test:browser -- --shard=${{ matrix.shard }}
 
       - name: Upload screenshot comparison and accessibility results
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: browser-comparison
+          name: browser-comparison-${{ strategy.job-index }}
           path: frontend/.browser-artifacts/
           include-hidden-files: true
           if-no-files-found: warn

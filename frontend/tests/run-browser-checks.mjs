@@ -67,12 +67,16 @@ const testRunnerSuites = ["command-palette-ui", "logs-ui", "document-detail-ui",
 const visuals = ["desktop-dark", "desktop-light", "phone-dark", "phone-light"].map(project => `visual-${project}`);
 // Suite names as arguments run only those suites; "visual" names the screenshot stage in all four projects.
 const realApiSuite = "ask-restore-real-ui";
-const names = process.argv.slice(2).filter(argument => argument !== "--real-api-only").flatMap(name => name === "visual" ? visuals : [name]);
+const names = process.argv.slice(2).filter(argument => !argument.startsWith("--")).flatMap(name => name === "visual" ? visuals : [name]);
 const all = [...suites, ...visuals];
 assert.ok(!(realApiOnly && names.length), "Use --real-api-only or suite names, not both");
 const unknown = names.filter(name => name !== realApiSuite && !all.includes(name));
 if (unknown.length) throw new Error(`Unknown browser suite: ${unknown.join(", ")}. Choose from: ${[...all, "visual", realApiSuite].join(", ")}`);
-const selected = names.length ? names.filter(name => name !== realApiSuite) : all;
+// CI splits the checks over runners: --shard=2/5 takes the second of every five.
+const shard = process.argv.find(argument => argument.startsWith("--shard="))?.slice("--shard=".length) ?? "1/1";
+const [part, parts] = shard.split("/").map(Number);
+if (!(Number.isInteger(part) && Number.isInteger(parts) && part >= 1 && part <= parts)) throw new Error(`Invalid shard: ${shard}`);
+const selected = (names.length ? names.filter(name => name !== realApiSuite) : all).filter((_, index) => index % parts === part - 1);
 // CI runners and performance gates run one check at a time. Each parallel job owns a fixture and a frontend.
 const jobs = Number(process.env.UI_TEST_JOBS)
   || (process.env.CI || process.env.UI_PERF_GATE === "1" ? 1 : Math.max(1, Math.min(4, Math.floor(availableParallelism() / 4))));

@@ -81,10 +81,11 @@ and zero per-pixel threshold. Missing baselines fail without writing files.
 
 To update baselines, dispatch **Container Images** on the ticket branch with
 `update_visual_baselines` selected. Download the `visual-baselines` artifact,
-review the `browser-comparison` artifact, and copy approved images into
+review the `browser-comparison-0` artifact, and copy approved images into
 `frontend/tests/baselines/`. Commit the images in the ticket PR. Run ordinary CI
 again after the commit. The manual update never publishes application images.
-The `browser-comparison` artifact includes `visual-<project>/comparison/index.html`, captures,
+CI splits the browser checks over five runners, and each uploads a `browser-comparison-<n>` artifact.
+Together they include `visual-<project>/comparison/index.html`, captures,
 expected images and differences. CI uploads it even when a browser check fails.
 
 `frontend/tests/accessibility-exceptions.json` records existing violations by

@@ -141,7 +141,7 @@ def _matcher(identities: list[dict]):
         keys = [("uuid", node_uuid)]
         if kind in kinds:
             keys += [("name", kind, name) for name in snapshot.get("names") or []]
-            if canonical and isinstance(canonical, str):
+            if canonical:
                 keys.append(("key", kind, name_key(canonical, kind)))
         found = set().union(*(index.get(key, ()) for key in keys))
         return {at for at in found if _matches(identities[at], node_uuid, snapshot, other_snapshot)}

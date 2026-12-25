@@ -62,7 +62,7 @@ async def source_dates(store, document_ids: list[int]) -> dict[str, str]:
 MERGED_LIST_FIELDS = ("aliases", "alias_records", "identity_hints")
 
 
-# Every label except Document that a node with a uuid can have. init() constrains the uuid of each one.
+# Every label except Document that ingestion gives a node with a uuid. init() constrains the uuid of each one.
 UUID_LABELS = ("Person", "Organization", "Address", "FinancialItem", "MedicalResult", "Contract", "InsurancePolicy",
                "DateEvent", "DocumentRef", "Condition", "Location", "System", "Event", "Product")
 # Neo4j uses a uuid constraint only when the pattern names its label.
@@ -72,8 +72,8 @@ _ENTITY = "|".join(UUID_LABELS)
 def _find_nodes(name: str, where: str) -> str:
     """Bind `name` to the nodes that `where` selects, through the constraints. Needs `_id_params`.
 
-    An early version wrote Document nodes with a uuid, which no constraint covers. When the
-    constraints leave an id without a node, `where` therefore runs on every node.
+    No constraint covers a legacy Document with a uuid, or a label that only an undo restores.
+    When the constraints leave an id without a node, `where` therefore runs on every node.
     """
     return f"""WITH COLLECT {{
                     MATCH ({name}:{_ENTITY}) WHERE {name}.uuid IN $uuids RETURN {name}
@@ -85,6 +85,11 @@ def _find_nodes(name: str, where: str) -> str:
                           + COUNT {{ UNWIND found AS x WITH x WHERE x.paperless_id IN $pids RETURN DISTINCT x.paperless_id }} AS matched
                 UNWIND CASE WHEN matched < size($ids) THEN COLLECT {{ MATCH ({name}) WHERE {where} RETURN {name} }}
                             ELSE found END AS {name}"""
+
+
+def _find_entities(name: str) -> str:
+    """`_find_nodes` by uuid, for operations that never apply to a Document."""
+    return _find_nodes(name, f"{name}.uuid IN $ids") + f" WITH {name} WHERE NOT {name}:Document"
 
 
 class MergeDrift(Exception):
@@ -434,13 +439,12 @@ class GraphStore:
 
     async def record_entity_source(self, node_uuid: str, doc_id: int, *, identity_hint: str = ""):
         async with self.driver.session() as session:
-            result = await session.run(f"MATCH (n:{_ENTITY})" + """
-                WHERE n.uuid = $uuid AND NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 SET n.source_doc_ids = CASE WHEN $doc IN coalesce(n.source_doc_ids, [])
                     THEN n.source_doc_ids ELSE coalesce(n.source_doc_ids, []) + $doc END,
                     n.identity_hints = CASE WHEN $hint = '' OR $hint IN coalesce(n.identity_hints, [])
                     THEN coalesce(n.identity_hints, []) ELSE coalesce(n.identity_hints, []) + $hint END
-                RETURN n.uuid AS uuid""", uuid=node_uuid, doc=doc_id, hint=identity_hint)
+                RETURN n.uuid AS uuid""", **_id_params([node_uuid], []), doc=doc_id, hint=identity_hint)
             if await result.single() is None:
                 raise ValueError("Resolved identity disappeared before source binding")
 
@@ -455,13 +459,12 @@ class GraphStore:
             await self._preserve_alias_revocations([{**node, "properties": {**props, "alias_records": [record]}}])
         serialized = json.dumps(record, sort_keys=True)
         async with self.driver.session() as session:
-            result = await session.run(f"MATCH (n:{_ENTITY})" + """
-                WHERE n.uuid = $uuid AND NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 SET n.alias_records = CASE WHEN $record IN coalesce(n.alias_records, [])
                     THEN n.alias_records ELSE coalesce(n.alias_records, []) + $record END,
                     n.aliases = CASE WHEN $alias IN coalesce(n.aliases, [])
                     THEN n.aliases ELSE coalesce(n.aliases, []) + $alias END
-                RETURN n.uuid AS uuid""", uuid=node_uuid, record=serialized, alias=record["alias"])
+                RETURN n.uuid AS uuid""", **_id_params([node_uuid], []), record=serialized, alias=record["alias"])
             if await result.single() is None:
                 raise ValueError("Alias target disappeared")
 
@@ -548,10 +551,9 @@ class GraphStore:
     async def get_entity_name(self, node_uuid: str) -> Optional[dict]:
         """Name an entity for a filter chip without loading its links."""
         async with self.driver.session() as session:
-            result = await session.run(f"""
-                MATCH (n:{_ENTITY}) WHERE n.uuid = $uuid AND NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 RETURN n.uuid AS uuid, coalesce(n.name, n.display_name) AS name, labels(n) AS labels LIMIT 1
-                """, uuid=node_uuid)
+                """, **_id_params([node_uuid], []))
             record = await result.single()
             return dict(record) if record else None
 
@@ -1095,11 +1097,10 @@ class GraphStore:
         label = f":{node_type}" if node_type else ""
         # Only an entity filter adds this scope, so the default query stays unchanged.
         scope = f"""
-            OPTIONAL MATCH (e:{_ENTITY}) WHERE e.uuid = $entity AND NOT e:Document
+            {_find_entities("e")}
             WITH e, coalesce(e.source_doc_ids, []) AS entity_docs
         """ if entity else ""
-        where = """WHERE e IS NOT NULL AND (n.paperless_id IN entity_docs
-                                         OR EXISTS { (n)-[:MENTIONS]-(e) })""" if entity else ""
+        where = "WHERE (n.paperless_id IN entity_docs OR EXISTS { (n)-[:MENTIONS]-(e) })" if entity else ""
         if exclude_documents:
             # A node with a Paperless id is a document too, whatever its labels.
             clause = "NOT n:Document AND n.paperless_id IS NULL"
@@ -1120,7 +1121,7 @@ class GraphStore:
             WHERE size($terms) = 0 OR score > 0
         """
         parameters = {"terms": terms, "doc_type": doc_type or "", "limit": limit, "offset": offset,
-                      "entity": entity}
+                      **(_id_params([entity], []) if entity else {})}
         async with self.driver.session() as session:
             total = None
             facets = {}
@@ -1403,15 +1404,13 @@ class GraphStore:
 
     async def get_links_among(self, entity_ids: list[str]) -> dict:
         async with self.driver.session() as session:
-            result = await session.run(f"""
-                MATCH (a:{_ENTITY}) WHERE a.uuid IN $ids
+            result = await session.run(_find_entities("a") + """
                 MATCH (a)-[r]->(b)
-                WHERE b.uuid IN $ids
-                  AND NOT a:Document AND NOT b:Document
+                WHERE b.uuid IN $ids AND NOT b:Document
                   AND NOT type(r) IN $evidence_types
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props
                 ORDER BY elementId(r)
-            """, ids=entity_ids, evidence_types=EVIDENCE_TYPES)
+            """, **_id_params(entity_ids, []), evidence_types=EVIDENCE_TYPES)
             merged = {}
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"
@@ -1692,7 +1691,16 @@ class GraphStore:
         `exhausted` is false when that cap stopped the search. No node in `exclude` is on a path.
         """
         candidates, links, checked = {}, {}, 0
+        ends, end_ids = [], {a: [], b: []}
         async with self.driver.session() as session:
+            # Find both ends once, so a missing one costs one scan and not one per length.
+            async for row in await session.run(Query(_find_entities("n") + """
+                RETURN elementId(n) AS element_id, n.uuid AS id, head(labels(n)) AS label,
+                       coalesce(n.name, n.title, n.display_name, '') AS name
+                """, timeout=timeout), **_id_params(list(end_ids), [])):
+                end = row.data()
+                end_ids[end["id"]].append(end.pop("element_id"))
+                ends.append(end)
             for length in range(1, max_len + 1):
                 # Meet in the middle so a four-step search only expands two hops per end.
                 # Keep a predicate on each half to prune evidence links during traversal.
@@ -1709,8 +1717,8 @@ class GraphStore:
                 allowed = " AND ".join(f"all(r IN {leg} WHERE {step})" for leg in legs)
                 # Send support once per distinct key, including parallel edges pruned by the filter.
                 result = await session.run(Query(f"""
-                    MATCH (a:{_ENTITY}) WHERE a.uuid = $a AND NOT a:Document
-                    MATCH (b:{_ENTITY}) WHERE b.uuid = $b AND NOT b:Document
+                    MATCH (a) WHERE elementId(a) IN $a
+                    MATCH (b) WHERE elementId(b) IN $b
                     MATCH p = {pattern}
                     WHERE {allowed}
                       AND all(x IN nodes(p) WHERE NOT x:Document AND x.uuid IS NOT NULL AND NOT x.uuid IN $exclude)
@@ -1730,7 +1738,7 @@ class GraphStore:
                         RETURN {{source: source.uuid, type: kind, target: target.uuid,
                                 props: r {{ .support_records, .source_doc, .source_doc_ids, .inferred, .implied, .weight }}}} AS link
                     }} AS edges
-                    """, timeout=timeout), a=a, b=b, evidence=EVIDENCE_TYPES,
+                    """, timeout=timeout), a=end_ids[a], b=end_ids[b], evidence=EVIDENCE_TYPES,
                     exclude=list(exclude), remaining=PATH_CANDIDATES - checked)
                 row = await result.single()
                 checked += len(row["paths"])
@@ -1759,11 +1767,7 @@ class GraphStore:
                               "weakest_weight": weakest, "inferred": inferred})
             found.sort(key=lambda p: (-p["weakest_weight"], p["length"], p["inferred"], p["links"]))
             found = found[:k]
-            # With no path, the response still names both ends, so the path view can show them.
-            ends = [] if found else [row.data() async for row in await session.run(f"""
-                MATCH (n:{_ENTITY}) WHERE n.uuid IN $ids AND NOT n:Document
-                RETURN n.uuid AS id, head(labels(n)) AS label, coalesce(n.name, n.title, n.display_name, '') AS name
-                """, ids=[a, b])]
+        # With no path, the response still names both ends, so the path view can show them.
         nodes = {n["id"]: n for path in found for n in path["nodes"]} or {n["id"]: n for n in ends}
         fields = await self.get_node_fields(list(nodes), owner)
         return {

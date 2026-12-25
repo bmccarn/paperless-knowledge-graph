@@ -1,5 +1,6 @@
 """Node lookups by uuid or document id: no whole-graph scan for a match, and no node lost to a missing label."""
 import ast
+import asyncio
 import json
 import os
 import unittest
@@ -109,12 +110,13 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
         a, b, doc, store = P + 'a', P + 'b', f'doc-{DOC}', self.store
         calls = {
             'node': store.get_node(a), 'document': store.get_node(doc), 'numeric': store.get_node(str(DOC)),
-            'fields': store.get_node_fields([a, b, doc]), 'name': store.get_entity_name(a), 'missing name': store.get_entity_name(P + 'none'),
+            'fields': store.get_node_fields([a, b, doc]), 'name': store.get_entity_name(a),
             'link': store.get_link(a, 'WORKS_FOR', b), 'document link': store.get_link(doc, 'MENTIONS', a),
             'among': store.get_links_among([a, b]), 'neighbors': store.get_neighbors(a, 1),
             'neighbors without APOC': store._get_neighbors_no_apoc(doc, 1),
             'paths': store.find_paths(a, b, max_len=4, k=5, exclude=[], allow_inferred=True, owner=None, timeout=20),
             'no path': store.find_paths(a, P + 'two', max_len=2, k=5, exclude=[], allow_inferred=True, owner=None, timeout=20),
+            'documents of an entity': store.search_nodes('', node_type='Document', include_page=True, entity=a),
             'source': store.record_entity_source(a, DOC),
             'alias': store.add_entity_alias_record(a, {'alias': 'Lookup Alias', 'status': 'active'}),
             'anchor': store.protect_review_anchor(a),
@@ -144,6 +146,55 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
         self.store.review_store.preserve_alias_revocations.assert_awaited_once()
         deleted = self.store.review_store.delete_entity_embeddings.await_args.args[0]
         self.assertLessEqual({P + 'asset', P + 'asset-edge', P + 'asset-anchor'}, set(deleted))
+
+    async def test_a_label_outside_the_list_works_in_every_operation(self):
+        # Undo restores the labels in the merge journal, so such a node can exist.
+        asset, other, a, store = P + 'asset', P + 'asset-two', P + 'a', self.store
+        await self.query('''MATCH (d:Document {paperless_id: $doc}), (a:Person {uuid: $p + 'a'})
+            CREATE (d)-[:MENTIONS {source_doc: $doc}]->(x:Asset {uuid: $p + 'asset', name: 'Lookup asset'}),
+                   (x)-[:PART_OF {source_doc: $doc}]->(:Asset {uuid: $p + 'asset-two', name: 'Second asset'}),
+                   (a)-[:OWNS {source_doc: $doc}]->(x)''')
+        self.assertEqual((await store.get_node(asset))['labels'], ['Asset'])
+        self.assertEqual(await store.get_entity_name(asset), {'uuid': asset, 'name': 'Lookup asset', 'labels': ['Asset']})
+        self.assertEqual(set(await store.get_node_fields([asset, a])), {asset, a})
+        self.assertEqual((await store.get_node_summary(asset))['focus']['name'], 'Lookup asset')
+        self.assertIsNotNone(await store.get_link(asset, 'PART_OF', other))
+        self.assertEqual({link['type'] for link in (await store.get_links_among([asset, other, a]))['links']}, {'PART_OF', 'OWNS'})
+        for graph in (await store.get_neighbors(asset, 1), await store._get_neighbors_no_apoc(asset, 1)):
+            self.assertEqual({node['props'].get('uuid') for node in graph['nodes']}, {asset, other, a, None})
+        page = await store.search_nodes('', node_type='Document', include_page=True, entity=asset)
+        self.assertEqual((page['total'], [row['properties']['paperless_id'] for row in page['results']]), (1, [DOC]))
+        paths = dict(max_len=2, k=5, exclude=[], allow_inferred=True, owner=None, timeout=20)
+        for ends in ((a, other), (other, a), (asset, other)):
+            self.assertEqual(len((await store.find_paths(*ends, **paths))['paths']), 1, ends)
+        unlinked = await store.find_paths(asset, P + 'two', **paths)
+        self.assertEqual((unlinked['paths'], {uid: node['name'] for uid, node in unlinked['nodes'].items()}),
+                         ([], {asset: 'Lookup asset', P + 'two': 'Two labels'}))
+        await store.record_entity_source(asset, DOC, identity_hint='hint')
+        for status in ('active', 'revoked'):
+            await store.add_entity_alias_record(asset, {'alias': status, 'type': 'Asset', 'status': status})
+        await store.protect_review_anchor(asset)
+        await store.create_relationship(asset, 'Asset', a, 'Person', 'KNOWS', {'source_doc': DOC})
+        node = await store.get_node(asset)
+        self.assertEqual({key: node['properties'][key] for key in ('source_doc_ids', 'identity_hints', 'aliases', 'review_anchor')},
+                         {'source_doc_ids': [DOC], 'identity_hints': ['hint'], 'aliases': ['active', 'revoked'], 'review_anchor': True})
+        self.assertIn('KNOWS', [link['rel_type'] for link in node['relationships']])
+
+    async def test_entity_operations_still_refuse_a_document(self):
+        old, a = P + 'old', P + 'a'
+        self.assertIsNone(await self.store.get_entity_name(old))
+        self.assertEqual((await self.store.get_links_among([old, a]))['links'], [])
+        self.assertEqual((await self.store.search_nodes('', node_type='Document', include_page=True, entity=old))['total'], 0)
+        result = await self.store.find_paths(old, a, max_len=2, k=5, exclude=[], allow_inferred=True, owner=None, timeout=20)
+        self.assertEqual((result['paths'], set(result['nodes'])), ([], {a}))
+        with self.assertRaises(ValueError):
+            await self.store.record_entity_source(old, DOC)
+        with self.assertRaises(ValueError):
+            await self.store.add_entity_alias_record(old, {'alias': 'x', 'status': 'active'})
+
+    async def test_concurrent_sources_on_one_entity_are_all_kept(self):
+        await asyncio.gather(*(self.store.record_entity_source(P + 'a', i) for i in range(1, 41)))
+        self.assertEqual(sorted((await self.store.get_node(P + 'a'))['properties']['source_doc_ids']), list(range(1, 41)))
 
     async def test_a_uuid_under_two_labels_does_not_hide_a_legacy_node(self):
         await self.query("CREATE (:Person {uuid: $p + 'same'}), (:Organization {uuid: $p + 'same'})")

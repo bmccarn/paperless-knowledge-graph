@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import math
+from bisect import bisect_right
 from collections import Counter
 from itertools import islice, zip_longest
 import re
@@ -276,7 +277,8 @@ def _list_marker_ranges(text: str, *, known_start: bool = True, parsed=None) -> 
             start, end = first + marker.start(1), first + marker.end(1)
             # A block-interrupting marker inside balanced raw code delimiters
             # is ambiguous literal text, so it cannot remove a numeric sign.
-            if not any(a <= start < b for a, b in protected):
+            before = bisect_right(protected, (start, len(text)))  # sorted, disjoint spans
+            if not before or start >= protected[before - 1][1]:
                 ranges.add((start, end))
     return [list(pair) for pair in sorted(ranges)]
 

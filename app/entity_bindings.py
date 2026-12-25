@@ -63,7 +63,8 @@ class DocumentBindings:
                 description=entity.get("description"), source=self.source,
                 identity_hint=entity.get("identity_hint") or "",
                 identity_proofs=[proof for proof in self.identity_proofs if entity_id in (proof["left_id"], proof["right_id"])],
-                name_usage=entity.get("name_usage", ""))
+                name_usage=entity.get("name_usage", ""),
+                embed=False)  # _store_entity_embeddings writes a row for everything in self.resolved
             if not uuid:
                 raise ValueError("Accepted identity did not resolve")
             self.resolved[entity_id] = ResolvedEntity(uuid, entity["type"], entity["name"], entity.get("description", ""))

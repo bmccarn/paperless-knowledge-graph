@@ -103,7 +103,7 @@ def resolver_with(graph, ledger):
     module = types.ModuleType("isolated_resolver_contract")
     module.__dict__.update({name: getattr(policy, name) for name in dir(policy) if not name.startswith("_")})
     module.__dict__.update({name: getattr(decisions, name) for name in dir(decisions) if not name.startswith("_")})
-    module.__dict__.update(graph_store=graph, embeddings_store=ledger)
+    module.__dict__.update(graph_store=graph, embeddings_store=ledger, retry_db=lambda write, operation: write())
     exec(compile(tree, str(path), "exec"), module.__dict__)
     return module.EntityResolver()
 

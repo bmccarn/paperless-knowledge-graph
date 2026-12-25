@@ -24,6 +24,7 @@ concurrency:
 jobs:
   backend:
     name: Backend validation
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:

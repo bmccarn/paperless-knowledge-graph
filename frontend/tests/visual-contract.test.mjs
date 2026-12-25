@@ -16,7 +16,7 @@ test("CI uploads the comparison on failure and isolates the manual baseline upda
   assert.match(workflow, /name: Upload screenshot comparison and accessibility results\n        if: always\(\)/);
   assert.match(workflow, /path: frontend\/\.browser-artifacts\/\n          include-hidden-files: true/);
   assert.match(workflow, /if: always\(\) && github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines/);
-  assert.match(workflow, /!\(github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines\)/);
+  assert.match(workflow, /if: github.event_name != 'pull_request' && !\(github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines\)/);
   const images = workflow.match(/mcr\.microsoft\.com\/playwright:[^\s]+/g);
   assert.equal(images.length, 2);
   assert.equal(images[0], images[1]);

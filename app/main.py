@@ -272,7 +272,7 @@ async def _scan_freshness() -> tuple[dict, float]:
     now = time.monotonic()
     checked_at = datetime.now(timezone.utc).isoformat()  # the scan's start, like `now`, which ages the snapshot
     skip_tag_ids = await paperless_client.get_skip_tag_ids(refresh=True)
-    paperless_docs_list = await paperless_client.get_all_documents(page_size=100)
+    paperless_docs_list = await paperless_client.get_all_documents()
     indexable_docs_list, held_docs_list = paperless_client.partition_indexable_documents(
         paperless_docs_list,
         skip_tag_ids,

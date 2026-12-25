@@ -73,15 +73,17 @@ def _find_nodes(name: str, where: str) -> str:
     """Bind `name` to the nodes that `where` selects, through the constraints. Needs `_id_params`.
 
     An early version wrote Document nodes with a uuid, which no constraint covers. When the
-    constraints give fewer nodes than ids, `where` therefore runs on every node.
+    constraints leave an id without a node, `where` therefore runs on every node.
     """
-    # shortcut: two nodes with one uuid hide another id's miss; match per id if a uuid ever repeats across labels.
     return f"""WITH COLLECT {{
                     MATCH ({name}:{_ENTITY}) WHERE {name}.uuid IN $uuids RETURN {name}
                     UNION
                     MATCH ({name}:Document) WHERE {name}.paperless_id IN $pids RETURN {name}
                 }} AS found
-                UNWIND CASE WHEN size(found) < size($ids) THEN COLLECT {{ MATCH ({name}) WHERE {where} RETURN {name} }}
+                // Count ids, not nodes: a uuid is unique only within a label.
+                WITH found, COUNT {{ UNWIND found AS x WITH x WHERE x.uuid IN $uuids RETURN DISTINCT x.uuid }}
+                          + COUNT {{ UNWIND found AS x WITH x WHERE x.paperless_id IN $pids RETURN DISTINCT x.paperless_id }} AS matched
+                UNWIND CASE WHEN matched < size($ids) THEN COLLECT {{ MATCH ({name}) WHERE {where} RETURN {name} }}
                             ELSE found END AS {name}"""
 
 
@@ -673,13 +675,16 @@ class GraphStore:
                    OR a.paperless_id = $pid OR b.paperless_id = $pid
                 SET r._support_lock = true
                 RETURN elementId(r) AS id, properties(r) AS props,
-                       a.uuid AS a_uuid, b.uuid AS b_uuid,
+                       a.uuid AS a_uuid, b.uuid AS b_uuid, elementId(a) AS a_id, elementId(b) AS b_id,
                        a.paperless_id = $pid OR b.paperless_id = $pid AS document_edge
                 """, pid=paperless_id)
-            affected = set()
+            # Follow-ups use the element ids, so cleanup covers every label.
+            affected, affected_ids = set(), set()
             rows = [dict(row) async for row in result]
             for row in rows:
-                affected.update(x for x in (row["a_uuid"], row["b_uuid"]) if x)
+                ends = [(row[f"{end}_uuid"], row[f"{end}_id"]) for end in ("a", "b") if row[f"{end}_uuid"]]
+                affected.update(node_uuid for node_uuid, _ in ends)
+                affected_ids.update(node_id for _, node_id in ends)
                 records = support_records(row["props"])
                 records.pop(paperless_id, None)
                 if records and not row["document_edge"]:
@@ -690,20 +695,23 @@ class GraphStore:
             # Entities this document supported without finishing an edge are cleanup candidates too.
             result = await tx.run("""MATCH (n) WHERE $pid IN coalesce(n.source_doc_ids, []) AND NOT n:Document
                              SET n.source_doc_ids = [id IN n.source_doc_ids WHERE id <> $pid]
-                             RETURN n.uuid AS uuid""", pid=paperless_id)
-            affected.update([row["uuid"] async for row in result if row["uuid"]])
+                             RETURN n.uuid AS uuid, elementId(n) AS id""", pid=paperless_id)
+            async for row in result:
+                if row["uuid"]:
+                    affected.add(row["uuid"])
+                    affected_ids.add(row["id"])
             await tx.run("MATCH (d:Document {paperless_id: $pid}) DETACH DELETE d", pid=paperless_id)
             # Promote legacy node-local negatives before UUID deletion. PG is
             # committed first; a failed graph transaction merely leaves a safe,
             # idempotent revocation. A failed PG write rolls graph cleanup back.
-            result = await tx.run(f"""MATCH (n:{_ENTITY}) WHERE n.uuid IN $affected AND NOT n:Document
-                                  RETURN properties(n) AS props, labels(n) AS labels""", affected=list(affected))
+            result = await tx.run("""MATCH (n) WHERE elementId(n) IN $affected_ids AND NOT n:Document
+                                  RETURN properties(n) AS props, labels(n) AS labels""", affected_ids=list(affected_ids))
             await self._preserve_alias_revocations([{"properties": row["props"], "labels": row["labels"]} async for row in result])
-            await tx.run(f"MATCH (n:{_ENTITY})" + """ WHERE n.uuid IN $affected AND NOT n:Document
+            await tx.run("""MATCH (n) WHERE elementId(n) IN $affected_ids AND NOT n:Document
                              AND NOT coalesce(n.review_anchor, false)
                              AND size(coalesce(n.source_doc_ids, [])) = 0
                              AND NOT EXISTS { (n)--() }
-                             DELETE n""", affected=list(affected))
+                             DELETE n""", affected_ids=list(affected_ids))
             # A surviving entity's vector row can hold text this document wrote, so every affected
             # entity loses its row; the next document that binds the entity writes it again.
             await self._delete_entity_embeddings(list(affected))

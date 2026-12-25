@@ -1,5 +1,6 @@
 """Node lookups by uuid or document id: no whole-graph scan for a match, and no node lost to a missing label."""
 import ast
+import json
 import os
 import unittest
 from pathlib import Path
@@ -130,6 +131,24 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hits.count(True), 2)
         self.assertEqual(await self.query("MATCH (n {uuid: $p + 'unlinked'}) RETURN n"), [])
 
+    async def test_purge_cleans_up_a_label_outside_the_list(self):
+        revoked = json.dumps({'alias': 'Old name', 'type': 'Asset', 'status': 'revoked'})
+        # Support recorded on the node, support given only by an edge, and a review anchor.
+        await self.query('''MATCH (d:Document {paperless_id: $doc})
+            CREATE (:Asset {uuid: $p + 'asset', name: 'Asset', source_doc_ids: [$doc], alias_records: [$revoked]}),
+                   (d)-[:MENTIONS {source_doc: $doc}]->(:Asset {uuid: $p + 'asset-edge', name: 'Linked asset'}),
+                   (:Asset {uuid: $p + 'asset-anchor', source_doc_ids: [$doc], review_anchor: true})''', revoked=revoked)
+        await self.store.delete_document_graph(DOC)
+        self.assertEqual(await self.query('MATCH (n:Asset) WHERE n.uuid STARTS WITH $p RETURN n.uuid AS uuid, n.source_doc_ids AS docs'),
+                         [{'uuid': P + 'asset-anchor', 'docs': []}])
+        self.store.review_store.preserve_alias_revocations.assert_awaited_once()
+        deleted = self.store.review_store.delete_entity_embeddings.await_args.args[0]
+        self.assertLessEqual({P + 'asset', P + 'asset-edge', P + 'asset-anchor'}, set(deleted))
+
+    async def test_a_uuid_under_two_labels_does_not_hide_a_legacy_node(self):
+        await self.query("CREATE (:Person {uuid: $p + 'same'}), (:Organization {uuid: $p + 'same'})")
+        self.assertEqual(set(await self.store.get_node_fields([P + 'same', P + 'old'])), {P + 'same', P + 'old'})
+
     async def test_a_missing_id_still_scans_for_a_legacy_node(self):
         self.assertEqual(await self.scans(self.store.get_node(P + 'none')), [True])
 
@@ -149,7 +168,7 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_node_with_two_labels_is_found_once(self):
         two = P + 'two'
         with patch('warnings.warn') as warn:  # single() warns about a second row
-            self.assertEqual((await self.store.get_node(two))['labels'], ['Person', 'Organization'])
+            self.assertEqual(set((await self.store.get_node(two))['labels']), {'Person', 'Organization'})
         warn.assert_not_called()
         self.assertEqual(set(await self.store.get_node_fields([two])), {two})
 

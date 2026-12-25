@@ -9,6 +9,7 @@ from unittest.mock import patch
 from tests.runtime import configure_test_environment
 configure_test_environment()
 
+from app import entity_decisions
 from app import entity_resolver as module
 from app.entity_decisions import NO_MERGE_DECISIONS, _matches, _snapshot, entity_identity, merge_is_prohibited
 from app.entity_policy import RESOLUTION_POLICY, human_alias_record, name_key
@@ -64,6 +65,8 @@ def random_node(rng, kind, at):
     name = rng.choice(NAMES[kind])
     node = {"uuid": f"{kind}-{at}", "name": name, "entity_type": kind, "aliases": rng.sample(NAMES[kind], rng.randint(0, 2)),
             "source_doc_ids": rng.sample(range(1, 6), rng.randint(0, 2))}
+    if rng.random() < .3:
+        node["aliases"].append("Shared Alias")
     if rng.random() < .1:
         node["uuid"] = rng.choice([None, "", f"{kind}-0"])  # missing, blank and repeated UUIDs
     if rng.random() < .3:
@@ -88,7 +91,25 @@ def random_row(rng, nodes):
         if rng.random() < .3:
             image["names"] = []  # only the canonical name can match
         row[f"{side}_identity"] = rng.choice([image, image, image, json.dumps(image), None, {}, "not json"])
+    if rng.random() < .2:  # a shared alias on one side, and nobody on the other
+        side, other = rng.sample(["left", "right"], 2)
+        kind = rng.choice(list(NAMES))
+        row[f"{side}_identity"] = {"type": kind, "canonical_name": "Shared Alias", "names": ["shared alias"], "source_doc_ids": []}
+        row[f"{other}_uuid"] = "gone"
+        row[f"{other}_identity"] = {"type": kind, "canonical_name": "Nobody", "names": ["nobody"], "source_doc_ids": []}
     return row
+
+
+def malform(rng, row):
+    """Damage one saved identity in a way that `_matches` may or may not reach."""
+    side = rng.choice(["left", "right"])
+    image = dict(_snapshot(row[f"{side}_identity"])) or {"type": "Person", "names": ["jane doe"]}
+    field, value = rng.choice([("canonical_name", 7), ("canonical_name", ["Jane Doe"]), ("names", 5), ("names", [["jane doe"]]),
+                               ("names", "jane doe"), ("source_doc_ids", 3), ("source_doc_ids", [[1]]), ("type", ["Person"])])
+    image[field] = value
+    if field == "canonical_name" and rng.random() < .5:
+        image["names"] = []
+    row[f"{side}_identity"] = rng.choice([image, json.dumps(image)])
 
 
 class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -104,9 +125,55 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
             seen.update(row["reason"] for row in actual["skipped"])
             seen.update("repeated uuid" for row in actual["skipped"] if row["a"] == row["b"])
             seen.update(self.conditions(nodes, decisions))
+            seen.update("absent partner" for row in rows if "gone" in (row["left_uuid"], row["right_uuid"]))
         for condition in ("human no-merge decision", "human identity review required", "repeated uuid", "uuid", "name",
-                          "canonical key", "other side's source", "other type", "unresolved", "ignored pair", "revoked alias", "verified alias"):
+                          "canonical key", "other side's source", "other type", "unresolved", "ignored pair", "revoked alias", "verified alias",
+                          "absent partner"):
             self.assertGreater(seen[condition], 20, f"the generator no longer reaches: {condition}")
+
+    async def test_malformed_vetoes_raise_only_when_comparing_every_pair_raised(self):
+        async def outcome(report):
+            try:
+                return await report
+            except Exception as error:
+                return type(error)
+        seen = collections.Counter()
+        for seed in range(4000):
+            rng = random.Random(seed)
+            nodes = [random_node(rng, kind, at) for kind in NAMES for at in range(rng.randint(1, 5))]
+            if all(node["name"] == 7 for node in nodes):
+                continue
+            rows = [random_row(rng, nodes) for _ in range(rng.randint(1, 4))]
+            for row in rng.sample(rows, rng.randint(1, len(rows))):
+                malform(rng, row)
+            store = Store(nodes, rows)
+            with patch.object(module, "graph_store", store), patch.object(module, "embeddings_store", store):
+                decisions = await module.EntityResolver()._review_decisions()
+                actual = await outcome(module.EntityResolver().resolve_all_entities())
+            expected = await outcome(every_pair(store, decisions))
+            self.assertEqual(actual, expected, f"seed {seed}")
+            seen["raised" if isinstance(expected, type) else "vetoed" if "human no-merge decision" in str(expected) else "no veto"] += 1
+        for result in ("raised", "vetoed", "no veto"):
+            self.assertGreater(seen[result], 100, seen)
+
+    async def test_a_veto_that_matches_by_uuid_holds_when_its_saved_name_is_not_text(self):
+        nodes = [{"uuid": at, "name": f"Person {at}", "entity_type": "Person"} for at in ("left", "right")]
+        row = {"decision": "split", "identity_status": "active", "left_uuid": "left", "right_uuid": "right",
+               "left_identity": {**entity_identity(nodes[0]), "canonical_name": 7, "names": []},
+               "right_identity": entity_identity(nodes[1])}
+        report, _ = await grouped(Store(nodes, [row]))
+        self.assertEqual(report["skipped"], [{"a": "left", "b": "right", "reason": "human no-merge decision"}])
+
+    async def test_vetoes_without_a_partner_do_not_visit_every_node_that_shares_the_other_alias(self):
+        nodes = [{"uuid": f"p{at}", "name": f"Person {at}", "entity_type": "Person", "aliases": ["Shared Alias"]} for at in range(100)]
+        shared, absent = ({"type": "Person", "canonical_name": name, "names": [name.lower()], "source_doc_ids": []}
+                          for name in ("Shared Alias", "Nobody"))
+        rows = [{"decision": "split", "identity_status": "active", "left_uuid": f"a{at}", "right_uuid": f"b{at}",
+                 "left_identity": left, "right_identity": right}
+                for at in range(50) for left, right in ((shared, absent), (absent, shared))]
+        with patch.object(entity_decisions, "_matches", wraps=_matches) as matches:
+            report, _ = await grouped(Store(nodes, rows))
+        self.assertEqual((report["skipped"], matches.call_count), ([], 0))
 
     @staticmethod
     def conditions(nodes, decisions):

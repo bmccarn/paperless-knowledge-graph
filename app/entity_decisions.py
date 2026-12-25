@@ -125,27 +125,36 @@ def merge_is_prohibited(left: dict, right: dict, decisions: list[dict]) -> bool:
     return False
 
 
-def _matcher(identities: list[dict]):
-    """Look up the identities `_matches` accepts for one veto side, without testing every identity."""
-    from app.entity_policy import name_key
-    index, kinds = defaultdict(set), {item["type"] for item in identities}
-    for at, item in enumerate(identities):
-        kind = item["type"]
-        index["uuid", item["uuid"]].add(at)
-        index["key", kind, name_key(item["canonical_name"], kind)].add(at)
-        for name in item["names"]:
-            index["name", kind, name].add(at)
+def _readable(snapshot):
+    """Whether every field `_matches` reads has the shape entity_identity writes, so that it cannot raise."""
+    kind, canonical = snapshot.get("type"), snapshot.get("canonical_name")
+    return (isinstance(kind, (str, type(None))) and (not canonical or isinstance(canonical, str))
+            and all(isinstance(values, list) and all(isinstance(value, (str, int)) for value in values)
+                    for values in (snapshot.get("names"), snapshot.get("source_doc_ids")) if values))
 
-    def matching(node_uuid, snapshot, other_snapshot):
-        kind, canonical = snapshot.get("type"), snapshot.get("canonical_name")
-        keys = [("uuid", node_uuid)]
-        if kind in kinds:
-            keys += [("name", kind, name) for name in snapshot.get("names") or []]
-            if canonical:
-                keys.append(("key", kind, name_key(canonical, kind)))
-        found = set().union(*(index.get(key, ()) for key in keys))
-        return {at for at in found if _matches(identities[at], node_uuid, snapshot, other_snapshot)}
-    return matching
+
+def _match_unreadable(identities, vetoes, sides, unresolved):
+    """Match both sides of a row `_matches` may raise on, and raise exactly when comparing every pair would.
+
+    Only a pair with a raising node can raise, and an earlier veto can decide it first, so those pairs get the
+    original check. Each one either raises, which ends the scan, or is a pair the report lists.
+    """
+    matched, raising = (set(), set()), (set(), set())
+    for side, arguments in enumerate(sides):
+        for at, identity in enumerate(identities):
+            try:
+                if _matches(identity, *arguments):
+                    matched[side].add(at)
+            except Exception:
+                raising[side].add(at)
+    everyone = range(len(identities))
+    scans = [(raising[0] | raising[1] if unresolved else raising[0], everyone), (matched[0], raising[1])]
+    for firsts, seconds in scans:
+        for first in firsts:
+            for second in seconds:
+                if first != second:
+                    merge_is_prohibited(identities[min(first, second)], identities[max(first, second)], vetoes)
+    return matched
 
 
 def prohibited_partners(identities: list[dict], decisions: list[dict]):
@@ -153,14 +162,39 @@ def prohibited_partners(identities: list[dict], decisions: list[dict]):
 
     Every veto condition reads one identity and one row, so each side of a row is matched once, not once per pair.
     """
-    matching = _matcher(identities)
+    from app.entity_policy import name_key
+    vetoes = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
+    index = defaultdict(set)  # finds the identities `_matches` can accept; it still decides each one
+    for at, item in enumerate(identities):
+        kind = item["type"]
+        index["uuid", item["uuid"]].add(at)
+        index["key", kind, name_key(item["canonical_name"], kind)].add(at)
+        for name in item["names"]:
+            index["name", kind, name].add(at)
+
+    def candidates(node_uuid, snapshot, _other):
+        kind, canonical = snapshot.get("type"), snapshot.get("canonical_name")
+        keys = [("uuid", node_uuid), *(("name", kind, name) for name in snapshot.get("names") or [])]
+        if canonical:
+            keys.append(("key", kind, name_key(canonical, kind)))
+        return [index[key] for key in keys if key in index]
+
     unresolved, partners = set(), defaultdict(list)
-    for row in decisions:
-        if row.get("decision") not in NO_MERGE_DECISIONS:
-            continue
+    for row in vetoes:
         a, b = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
-        left, right = matching(row.get("left_uuid"), a, b), matching(row.get("right_uuid"), b, a)
-        if row.get("identity_status") == "unresolved_legacy" and not (a and b):
+        sides = (row.get("left_uuid"), a, b), (row.get("right_uuid"), b, a)
+        partial = row.get("identity_status") == "unresolved_legacy" and not (a and b)
+        if _readable(a) and _readable(b):
+            matched, found = [set(), set()], [candidates(*side) for side in sides]
+            # The side with fewer candidates first: when it matches nothing, the other side cannot form a pair.
+            for side in sorted((0, 1), key=lambda side: sum(map(len, found[side]))):
+                matched[side] = {at for at in set().union(*found[side]) if _matches(identities[at], *sides[side])}
+                if not matched[side] and not partial:
+                    break
+        else:
+            matched = _match_unreadable(identities, vetoes, sides, partial)
+        left, right = matched
+        if partial:
             unresolved |= (left if a else set()) | (right if b else set())
         for at in left:
             partners[at].append(right)

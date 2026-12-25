@@ -17,6 +17,7 @@ class AffectedSuiteTests(unittest.TestCase):
 
     def test_mixed_unknown_workflow_and_empty_changes_run_everything(self):
         for paths in (['app/graph.py', 'frontend/package.json'], ['new-folder/file'], [], ['scripts/ci_affected.py'],
+                      ['frontend/tests/accuracy_fixture.py'],
                       ['.github/workflows/container-images.yml'], ['"frontend/quoted\\303\\251.ts"']):
             self.check(paths, True, True)
 

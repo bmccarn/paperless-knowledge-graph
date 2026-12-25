@@ -8,7 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = 'frontend/tests/accuracy_fixture.py'
-EVERYTHING = ('.github/', 'scripts/ci_affected.py')
+# The fixture's imports decide this selection, and tests/test_ci_affected.py checks them.
+EVERYTHING = ('.github/', 'scripts/ci_affected.py', FIXTURE)
 FRONTEND_ONLY = ('frontend/', 'docs/design/')
 # No frontend check reads these, except the app modules that the browser fixture imports.
 BACKEND_ONLY = ('app/', 'tests/', 'scripts/', 'evals/', 'examples/', 'docs/', 'requirements.', 'Dockerfile',

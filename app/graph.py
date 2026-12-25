@@ -8,7 +8,7 @@ from datetime import date
 from typing import Any, Collection, Optional
 
 from neo4j import AsyncGraphDatabase, Query
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, process
 
 from app.config import settings
 from app.retry import retry_db
@@ -747,23 +747,23 @@ class GraphStore:
 
         candidates = []
         for label, group in by_label.items():
+            # fuzz.token_sort_ratio with each name's tokens sorted once. Like rapidfuzz, a name whose characters
+            # all fit in one byte splits on ASCII whitespace only, so a non-breaking space stays inside its token.
+            names = [" ".join(sorted(re.findall(r"[^\t-\r\x1c- ]+", e["name"]) if max(e["name"]) <= "\xff"
+                                     else e["name"].split())) for e in group]
             for i, left in enumerate(group):
-                left_name = left["name"]
-                for right in group[i + 1:]:
-                    pair = tuple(sorted([str(left["uuid"]), str(right["uuid"])]))
-                    if pair[0] == pair[1]:
+                matches = process.extract(names[i], names[i + 1:], scorer=fuzz.ratio, score_cutoff=82, limit=None)
+                for _, score, offset in sorted(matches, key=lambda m: m[2]):
+                    right = group[i + 1 + offset]
+                    pair = tuple(sorted([left["uuid"], right["uuid"]]))
+                    if pair[0] == pair[1] or pair in ignored_pairs:
                         continue
-                    if pair in ignored_pairs:
-                        continue
-                    right_name = right["name"]
-                    score = fuzz.token_sort_ratio(left_name, right_name)
-                    if score >= 82:
-                        candidates.append({
-                            "score": score,
-                            "label": label,
-                            "left": left,
-                            "right": right,
-                        })
+                    candidates.append({
+                        "score": score,
+                        "label": label,
+                        "left": left,
+                        "right": right,
+                    })
 
         candidates.sort(key=lambda c: c["score"], reverse=True)
         return candidates[:limit]

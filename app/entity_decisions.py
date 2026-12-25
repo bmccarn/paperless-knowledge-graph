@@ -1,6 +1,7 @@
 """Conservative human no-merge policy independent of graph UUID generations."""
 import json
 import re
+from collections import defaultdict
 
 NO_MERGE_DECISIONS = frozenset({"split", "never_merge"})
 
@@ -122,6 +123,52 @@ def merge_is_prohibited(left: dict, right: dict, decisions: list[dict]) -> bool:
             if _matches(first, row.get("left_uuid"), a, b) and _matches(second, row.get("right_uuid"), b, a):
                 return True
     return False
+
+
+def _matcher(identities: list[dict]):
+    """Look up the identities `_matches` accepts for one veto side, without testing every identity."""
+    from app.entity_policy import name_key
+    index, kinds = defaultdict(set), {item["type"] for item in identities}
+    for at, item in enumerate(identities):
+        kind = item["type"]
+        index["uuid", item["uuid"]].add(at)
+        index["key", kind, name_key(item["canonical_name"], kind)].add(at)
+        for name in item["names"]:
+            index["name", kind, name].add(at)
+
+    def matching(node_uuid, snapshot, other_snapshot):
+        kind, canonical = snapshot.get("type"), snapshot.get("canonical_name")
+        keys = [("uuid", node_uuid)]
+        if kind in kinds:
+            keys += [("name", kind, name) for name in snapshot.get("names") or []]
+            if canonical and isinstance(canonical, str):
+                keys.append(("key", kind, name_key(canonical, kind)))
+        found = set().union(*(index.get(key, ()) for key in keys))
+        return {at for at in found if _matches(identities[at], node_uuid, snapshot, other_snapshot)}
+    return matching
+
+
+def prohibited_partners(identities: list[dict], decisions: list[dict]):
+    """Yield, for each identity in order, the indexes `merge_is_prohibited` rejects it with (it may include its own).
+
+    Every veto condition reads one identity and one row, so each side of a row is matched once, not once per pair.
+    """
+    matching = _matcher(identities)
+    unresolved, partners = set(), defaultdict(list)
+    for row in decisions:
+        if row.get("decision") not in NO_MERGE_DECISIONS:
+            continue
+        a, b = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
+        left, right = matching(row.get("left_uuid"), a, b), matching(row.get("right_uuid"), b, a)
+        if row.get("identity_status") == "unresolved_legacy" and not (a and b):
+            unresolved |= (left if a else set()) | (right if b else set())
+        for at in left:
+            partners[at].append(right)
+        for at in right:
+            partners[at].append(left)
+    everyone = range(len(identities))
+    for at in everyone:
+        yield everyone if at in unresolved else unresolved.union(*partners.get(at, ()))
 
 
 def carried_vetoes(keep: dict, remove: dict, decisions: list[dict], *others: dict) -> list[dict]:

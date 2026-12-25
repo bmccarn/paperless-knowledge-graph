@@ -3,6 +3,7 @@ import asyncio
 import logging
 import re
 import uuid
+from collections import defaultdict
 
 from app.config import settings
 from app.embeddings import embeddings_store, entity_embedding_text
@@ -12,7 +13,7 @@ from app.identity_review import (alias_change, alias_details, alias_fields, alia
 from app.name_support import supported_names
 from app.entity_decisions import (EntityMergeProhibited, NO_MERGE_DECISIONS,
                                   carried_vetoes, entity_identity, merge_is_prohibited, identity_has_unresolved_veto,
-                                  alias_revocations, alias_replay_prohibited, reviewed_names)
+                                  prohibited_partners, alias_revocations, alias_replay_prohibited, reviewed_names)
 from app.entity_policy import (ENTITY_TYPES, RESOLUTION_POLICY, EXPLICIT_REVIEW_METHOD, display_name, name_key,
     AUTO_MERGE_REVIEW_METHOD, AUTO_MERGE_LABELS, TERMINAL_DECISIONS, auto_merge_blocker, auto_merge_key, auto_merge_survivor,
     context_bound_name, trusted_aliases, source_alias_record, alias_is_quarantined, initialism_expansions,
@@ -26,6 +27,24 @@ LEGAL_FORMS = frozenset({"inc", "corp", "ltd", "llc", "llp", "plc"})
 
 class AutoMergeBlocked(ValueError):
     """Fresh reads under the lock no longer pass the automatic merge gate."""
+
+
+def _review_pairs(nodes: list[dict], kind: str, decisions: list[dict]) -> list[dict]:
+    """Every pair of nodes that shares a name key or that a veto prohibits, in node order."""
+    # shortcut: the report lists every pair, so one name on 2,000 nodes is 2M rows; cap or page it if archives reach that
+    if len(nodes) < 2:
+        return []
+    identities = [entity_identity(node) for node in nodes]
+    keys = [name_key(node["name"], kind) for node in nodes]
+    same_key = defaultdict(list)
+    for index, key in enumerate(keys):
+        same_key[key].append(index)
+    pairs = []
+    for index, prohibited in enumerate(prohibited_partners(identities, decisions)):
+        for other in sorted(at for at in {*prohibited, *same_key[keys[index]]} if at > index):
+            pairs.append({"a": nodes[index]["uuid"], "b": nodes[other]["uuid"],
+                "reason": "human no-merge decision" if other in prohibited else "human identity review required"})
+    return pairs
 
 
 class EntityResolver:
@@ -679,12 +698,7 @@ class EntityResolver:
         for kind in ("Person", "Organization"):
             nodes = [node for node in await graph_store.get_entities_by_type(kind)
                      if isinstance(node.get("name"), str) and node["name"].strip() and node.get("uuid")]
-            for index, left in enumerate(nodes):
-                for right in nodes[index+1:]:
-                    prohibited = merge_is_prohibited(entity_identity(left), entity_identity(right), decisions)
-                    if prohibited or name_key(left.get("name", ""), kind) == name_key(right.get("name", ""), kind):
-                        report["skipped"].append({"a": left["uuid"], "b": right["uuid"],
-                            "reason": "human no-merge decision" if prohibited else "human identity review required"})
+            report["skipped"] += await asyncio.to_thread(_review_pairs, nodes, kind, decisions)
         report["total_skipped"] = len(report["skipped"])
         return report
 

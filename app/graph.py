@@ -581,19 +581,22 @@ class GraphStore:
         if not entity_uuids:
             return {"nodes": [], "relationships": []}
 
-        # One seed per record, so stopping at the caps leaves the remaining seeds unexpanded.
-        nodes, relationships = [], []
-        async with self.driver.session(fetch_size=1) as session:
+        # Neo4j does the deduplication: Python `==` merges values that DISTINCT keeps apart (true and 1).
+        # Each LIMIT stops its subquery early, so the remaining seeds are never expanded.
+        async with self.driver.session() as session:
             result = await session.run(
                 """
                 MATCH (n) WHERE n.uuid IN $uuids
-                CALL apoc.path.subgraphAll(n, {maxLevel: $depth})
-                YIELD nodes, relationships
+                WITH collect(n) AS seeds
                 RETURN COLLECT {
+                         UNWIND seeds AS n
+                         CALL apoc.path.subgraphAll(n, {maxLevel: $depth}) YIELD nodes
                          UNWIND nodes AS n2
                          RETURN DISTINCT {labels: labels(n2), props: properties(n2)} LIMIT 50
                        } AS nodes,
                        COLLECT {
+                         UNWIND seeds AS n
+                         CALL apoc.path.subgraphAll(n, {maxLevel: $depth}) YIELD relationships
                          UNWIND relationships AS r2
                          RETURN DISTINCT {type: type(r2), props: properties(r2),
                                start_uuid: coalesce(properties(startNode(r2)).uuid, toString(startNode(r2).paperless_id)),
@@ -603,14 +606,10 @@ class GraphStore:
                 """,
                 uuids=entity_uuids, depth=depth,
             )
-            async for record in result:
-                nodes.extend(n for n in record["nodes"] if n not in nodes)
-                relationships.extend(r for r in record["relationships"] if r not in relationships)
-                if len(nodes) >= 50 and len(relationships) >= 100:
-                    break
-        if not relationships:
-            return await self._get_subgraph_no_apoc(entity_uuids, depth)
-        return {"nodes": nodes[:50], "relationships": relationships[:100]}
+            record = await result.single()
+            if not record["relationships"]:
+                return await self._get_subgraph_no_apoc(entity_uuids, depth)
+            return {"nodes": record["nodes"], "relationships": record["relationships"]}
 
     async def _get_subgraph_no_apoc(self, entity_uuids: list[str], depth: int) -> dict:
         """Fallback subgraph query without APOC."""

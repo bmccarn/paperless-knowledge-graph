@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from neo4j import AsyncGraphDatabase
@@ -25,13 +26,32 @@ FULL_EXPANSION = '''
         end_uuid: coalesce(endNode(r).uuid, toString(endNode(r).paperless_id)), weight: r.weight}) AS relationships'''
 
 
-class FakeDriver:
-    """Serves one record per seed and counts how many the caller takes."""
-    def __init__(self, records):
-        self.records, self.taken, self.fetch_size = records, 0, None
+# Property values of two copies, in Cypher. Neo4j cannot store null or a nested list as a property.
+VALUE_PAIRS = [
+    ("true", "1"), ("true", "1.0"), ("false", "0"), ("1", "1.0"), ("0.0", "-0.0"), ("0", "-0.0"), ("0.0/0.0", "0.0/0.0"),
+    ("null", "null"), ("null", "1"), ("[]", "null"), ("'1'", "1"), ("[1]", "1"), ("['1']", "[1]"), ("[1, 2]", "[2, 1]"),
+    ("[true]", "[1]"), ("[false]", "[0]"), ("[1]", "[1.0]"), ("[0.0]", "[-0.0]"), ("[0]", "[-0.0]"),
+    ("[0.0/0.0]", "[0.0/0.0]"), ("[1.5, 0.0/0.0]", "[1.5, 0.0/0.0]"),
+    ("date('2026-01-01')", "date('2026-01-01')"), ("date('2026-01-01')", "'2026-01-01'"),
+    ("date('2026-01-01')", "localdatetime('2026-01-01T00:00')"),
+    ("datetime('2026-01-01T00:00Z')", "datetime('2026-01-01T01:00+01:00')"),
+    ("datetime('2026-01-01T00:00Z')", "datetime('2026-01-01T00:00+00:00')"),
+    ("datetime('2026-01-01T00:00Z')", "datetime('2026-01-01T00:00[UTC]')"),
+    ("datetime('2026-01-01T01:00[Europe/Berlin]')", "datetime('2026-01-01T01:00[Europe/Paris]')"),
+    ("datetime('2026-01-01T00:00Z')", "localdatetime('2026-01-01T00:00')"),
+    ("[datetime('2026-01-01T00:00Z')]", "[datetime('2026-01-01T01:00+01:00')]"),
+    ("time('00:00Z')", "time('01:00+01:00')"), ("duration('P1D')", "duration('PT24H')"),
+    ("9007199254740993", "9007199254740992.0"), ("9007199254740992", "9007199254740992.0"),
+    ("9223372036854775807", "9223372036854775808.0"), ("[9007199254740993]", "[9007199254740992.0]"),
+    ("point({x: 0.0, y: 1})", "point({x: -0.0, y: 1})")]
 
-    def session(self, fetch_size=None):
-        self.fetch_size = fetch_size
+
+class FakeDriver:
+    """Returns one prepared record."""
+    def __init__(self, record):
+        self.record = record
+
+    def session(self):
         return self
 
     async def __aenter__(self):
@@ -43,24 +63,47 @@ class FakeDriver:
     async def run(self, query, **parameters):
         return self
 
+    async def single(self):
+        return self.record
+
     async def __aiter__(self):
-        for record in self.records:
-            self.taken += 1
-            yield record
+        yield self.record
 
 
-class SubgraphStopTests(unittest.IsolatedAsyncioTestCase):
-    async def test_expansion_stops_once_both_caps_are_reached(self):
-        # The second seed repeats ten nodes and links, so only the third one fills both caps.
-        records = [{'nodes': [{'props': {'uuid': i}} for i in range(at, at + 50)],
-                    'relationships': [{'props': {'weight': i}} for i in range(at, at + 50)]}
-                   for at in (0, 40, 90, 140, 190)]
+class ProfilingDriver:
+    """Runs each query under PROFILE and keeps the number of entities the path procedure expanded."""
+    def __init__(self, driver):
+        self.driver, self.expanded = driver, 0
+
+    @asynccontextmanager
+    async def session(self, **config):
+        async with self.driver.session(**config) as session:
+            self.active = session
+            yield self
+
+    async def run(self, query, **parameters):
+        result = await self.active.run('PROFILE ' + query, **parameters)
+        self.records = [record async for record in result]
+        plans = [(await result.consume()).profile]
+        while plans:
+            plan = plans.pop()
+            plans.extend(plan.get('children', []))
+            if plan['operatorType'].startswith('ProcedureCall'):
+                self.expanded += plan['args']['Rows']
+        return self
+
+    async def single(self):
+        return self.records[0] if self.records else None
+
+
+class SubgraphResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_python_keeps_every_value_neo4j_returned_as_distinct(self):
+        values = [True, 1, False, 0, [True], [1], float('nan'), float('nan')]
+        record = {'nodes': [{'labels': ['Person'], 'props': {'uuid': 'a', 'value': v}} for v in values],
+                  'relationships': [{'type': 'RELATED_TO', 'props': {'inferred': v}} for v in values]}
         store = GraphStore()
-        store.driver = FakeDriver(records)
-        graph = await store.get_subgraph(['seed'] * 5, depth=3)
-        self.assertEqual([n['props']['uuid'] for n in graph['nodes']], list(range(50)))
-        self.assertEqual([r['props']['weight'] for r in graph['relationships']], list(range(100)))
-        self.assertEqual((store.driver.taken, store.driver.fetch_size), (3, 1))
+        store.driver = FakeDriver(record)
+        self.assertEqual(repr(await store.get_subgraph(['a'], depth=3)), repr(record))
 
 
 @unittest.skipUnless(TEST_URI, 'Set NEO4J_TEST_URI to a disposable localhost Bolt URI')
@@ -101,3 +144,35 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
     async def test_seeds_without_links_return_an_empty_graph(self):
         for uuids in (['ax-alone'], ['ax-unknown']):
             self.assertEqual(await self.store.get_subgraph(uuids, 3), {'nodes': [], 'relationships': []})
+
+    async def test_expansion_stops_at_the_seed_that_fills_the_caps(self):
+        profiling = ProfilingDriver(self.store.driver)
+        store = GraphStore()
+        store.driver = profiling
+        graph = await store.get_subgraph(['ax-hub'] + [f'ax-h{i}' for i in range(1, 15)], depth=3)
+        self.assertEqual((len(graph['nodes']), len(graph['relationships'])), (50, 100))
+        self.assertEqual(profiling.expanded, 2)  # the first seed, once for the nodes and once for the links
+
+    async def test_copies_are_merged_exactly_when_neo4j_calls_them_equal(self):
+        # `same`: one seed reaches both copies. `apart`: two components share the seed's uuid, so each copy has its own seed.
+        shapes = {
+            ('link', 'same'): "CREATE (a)-[:R {v: x}]->(b), (a)-[:R {v: y}]->(b)",
+            ('link', 'apart'): "CREATE (a)-[:R {v: x}]->(b), (c)-[:R {v: y}]->(d)",
+            ('node', 'same'): "SET b.v = x, d.v = y CREATE (a)-[:R {i: 1}]->(b), (a)-[:R {i: 2}]->(d)",
+            ('node', 'apart'): "SET b.v = x, d.v = y CREATE (a)-[:R {i: 1}]->(b), (c)-[:R {i: 2}]->(d)"}
+        pairs = [pair for first, second in VALUE_PAIRS for pair in ((first, second), (second, first))]
+        for (kind, seeds), shape in shapes.items():
+            prefix = f'ax-{kind}-{seeds}-'
+            await self.run_query(f"""
+                WITH [{', '.join(f'[{x}, {y}]' for x, y in pairs)}] AS pairs
+                UNWIND range(0, size(pairs) - 1) AS i
+                WITH $prefix + i AS seed, pairs[i][0] AS x, pairs[i][1] AS y
+                CREATE (a:AskExpansion {{uuid: seed}}), (b:AskExpansion {{uuid: seed + '-end'}}),
+                       (c:AskExpansion {{uuid: seed}}), (d:AskExpansion {{uuid: seed + '-end'}})
+                WITH a, b, c, d, x, y {shape}""", prefix=prefix)
+            for i, (x, y) in enumerate(pairs):
+                with self.subTest(kind=kind, seeds=seeds, first=x, second=y):
+                    full = (await self.run_query(FULL_EXPANSION, uuids=[f'{prefix}{i}'], depth=3))[0]
+                    graph = await self.store.get_subgraph([f'{prefix}{i}'], 3)
+                    self.assertEqual(repr(graph['nodes']), repr(full['nodes']))
+                    self.assertEqual(repr(graph['relationships']), repr(full['relationships']))

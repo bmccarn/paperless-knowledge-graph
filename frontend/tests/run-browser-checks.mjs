@@ -56,6 +56,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
 const only = process.argv.slice(2).filter(arg => !arg.startsWith("--"));
 const ran = [];
 const realApiOnly = process.argv.includes("--real-api-only");
+assert.ok(!(realApiOnly && only.length), "Use --real-api-only or suite names, not both");
 /** Starts the standalone frontend against a backend and waits for that backend's identity through the proxy. */
 async function frontendFor(backend, fixture) {
   const uiPort = await freePort();
@@ -70,7 +71,8 @@ async function frontendFor(backend, fixture) {
 }
 try {
   let failed = false;
-  if (process.env.STORAGE_TEST_DSN) {
+  if (process.env.STORAGE_TEST_DSN && (!only.length || only.includes("ask-restore-real-ui"))) {
+    ran.push("ask-restore-real-ui");
     const apiPort = await freePort();
     // The check replaces this process with another on the same port and schema.
     const schema = `ask_browser_${process.pid}_${apiPort}`;

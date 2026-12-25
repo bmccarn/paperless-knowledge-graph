@@ -100,6 +100,19 @@ def random_row(rng, nodes):
     return row
 
 
+def plain(at):
+    return {"uuid": f"p{at}", "name": f"Person {at}", "entity_type": "Person"}
+
+
+def saved(name, documents=()):
+    return {"type": "Person", "canonical_name": name, "names": [name.lower()], "source_doc_ids": list(documents)}
+
+
+def split(at, left, right):
+    return {"decision": "split", "identity_status": "active", "left_uuid": f"a{at}", "right_uuid": f"b{at}",
+            "left_identity": left, "right_identity": right}
+
+
 def malform(rng, row):
     """Damage one saved identity in a way that `_matches` may or may not reach."""
     side = rng.choice(["left", "right"])
@@ -136,7 +149,7 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
             try:
                 return await report
             except Exception as error:
-                return type(error)
+                return type(error), str(error)
         seen = collections.Counter()
         for seed in range(4000):
             rng = random.Random(seed)
@@ -144,15 +157,17 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
             if all(node["name"] == 7 for node in nodes):
                 continue
             rows = [random_row(rng, nodes) for _ in range(rng.randint(1, 4))]
-            for row in rng.sample(rows, rng.randint(1, len(rows))):
+            for row in rng.sample(rows, rng.randint(0, len(rows))):
                 malform(rng, row)
+            if rng.random() < .2:
+                nodes[0]["uuid"] = ["old"]
             store = Store(nodes, rows)
             with patch.object(module, "graph_store", store), patch.object(module, "embeddings_store", store):
                 decisions = await module.EntityResolver()._review_decisions()
                 actual = await outcome(module.EntityResolver().resolve_all_entities())
             expected = await outcome(every_pair(store, decisions))
             self.assertEqual(actual, expected, f"seed {seed}")
-            seen["raised" if isinstance(expected, type) else "vetoed" if "human no-merge decision" in str(expected) else "no veto"] += 1
+            seen["raised" if isinstance(expected, tuple) else "vetoed" if "human no-merge decision" in str(expected) else "no veto"] += 1
         for result in ("raised", "vetoed", "no veto"):
             self.assertGreater(seen[result], 100, seen)
 
@@ -164,16 +179,44 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
         report, _ = await grouped(Store(nodes, [row]))
         self.assertEqual(report["skipped"], [{"a": "left", "b": "right", "reason": "human no-merge decision"}])
 
-    async def test_vetoes_without_a_partner_do_not_visit_every_node_that_shares_the_other_alias(self):
-        nodes = [{"uuid": f"p{at}", "name": f"Person {at}", "entity_type": "Person", "aliases": ["Shared Alias"]} for at in range(100)]
-        shared, absent = ({"type": "Person", "canonical_name": name, "names": [name.lower()], "source_doc_ids": []}
-                          for name in ("Shared Alias", "Nobody"))
-        rows = [{"decision": "split", "identity_status": "active", "left_uuid": f"a{at}", "right_uuid": f"b{at}",
-                 "left_identity": left, "right_identity": right}
-                for at in range(50) for left, right in ((shared, absent), (absent, shared))]
-        with patch.object(entity_decisions, "_matches", wraps=_matches) as matches:
-            report, _ = await grouped(Store(nodes, rows))
-        self.assertEqual((report["skipped"], matches.call_count), ([], 0))
+    async def compare_work(self, nodes, rows):
+        """Both reports, and how often each path called `_matches`."""
+        store, counts = Store(nodes, rows), []
+        for report in (grouped(store), every_pair(store, rows)):
+            with patch.object(entity_decisions, "_matches", wraps=_matches) as matches:
+                counts.append((await report, matches.call_count))
+        ((actual, _), calls), (expected, expected_calls) = counts
+        self.assertEqual(actual, expected)
+        return actual["skipped"], calls, expected_calls
+
+    async def test_vetoes_on_a_shared_alias_cost_no_more_than_comparing_every_pair(self):
+        nodes = [{**plain(at), "aliases": ["Shared Alias"], "source_doc_ids": [2]} for at in range(24)]
+        absent, own, other = saved("Nobody"), saved("Shared Alias", [1]), saved("Shared Alias", [2])
+        for left, right in ((own, absent), (absent, own), (own, other), (other, own)):
+            pairs, calls, expected = await self.compare_work(nodes, [split(at, left, right) for at in range(24)])
+            self.assertEqual((pairs, calls), ([], 0))
+            self.assertGreater(expected, 0)
+
+    async def test_malformed_vetoes_do_exactly_the_work_of_comparing_every_pair(self):
+        nodes = [plain(at) for at in range(12)]
+        blanket = {**split("blanket", {**saved("Nobody"), "names": [f"person {at}" for at in range(12)]}, None),
+                   "identity_status": "unresolved_legacy"}
+        unreadable = [split(at, {**saved("Nobody"), "canonical_name": 7}, saved("Nobody")) for at in range(12)]
+        organization = {**saved("Nobody"), "type": "Organization", "names": 3}
+        for rows, listed in (([blanket, *unreadable], 66), ([split(at, organization, saved("Nobody")) for at in range(12)], 0)):
+            pairs, calls, expected = await self.compare_work(nodes, rows)
+            self.assertEqual((len(pairs), calls), (listed, expected))
+
+    async def test_only_malformed_data_compares_every_pair(self):
+        nodes = [plain(at) for at in range(3)]
+        legacy = {key: value for key, value in saved("Person 0").items() if key != "canonical_name"}  # as first written
+        good, bad = split(0, legacy, saved("Person 1")), split(0, saved("Person 0"), {**saved("Person 1"), "names": "person 1"})
+        odd = [{**nodes[0], "uuid": ["old"]}, *nodes[1:]]
+        for case, rows, slow in ((nodes, [], False), (nodes, [good], False), (nodes, [bad], True), (odd, [], True)):
+            with patch.object(module, "_every_pair", wraps=module._every_pair) as pairs:
+                actual, _ = await grouped(Store(case, rows))
+            self.assertEqual(pairs.called, slow)
+            self.assertEqual(actual, await every_pair(Store(case), rows))
 
     @staticmethod
     def conditions(nodes, decisions):

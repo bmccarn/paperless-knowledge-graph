@@ -89,7 +89,10 @@ jobs:
           STORAGE_TEST_DSN: postgresql://postgres@127.0.0.1:5432/kg_test
           FEEDBACK_TEST_DSN: postgresql://postgres@127.0.0.1:5432/kg_test
           REDIS_TEST_URL: redis://127.0.0.1:6379/15
-        run: python -m unittest discover -s tests -t . -v
+        # The offline step already ran every other module. Only these skip tests without a datastore.
+        run: |
+          modules=$(grep -lE 'unittest\.skip|skipTest|SkipTest' tests/test_*.py | sed 's|/|.|; s|\.py$||')
+          python -m unittest -v $modules
 
       # The Ask restore browser check needs the real API on this job's PostgreSQL.
       - name: Set up Node for the real-API browser check

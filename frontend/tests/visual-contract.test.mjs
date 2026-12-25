@@ -8,7 +8,7 @@ test("the existing runner owns both servers and always reaches the visual projec
   assert.equal(runner.match(/const fixture = start\(/g).length, 1);
   assert.equal(runner.match(/const ui = start\(/g).length, 1);
   assert.match(runner, /const all = \[\.\.\.suites, \.\.\.visuals\];/);
-  assert.match(runner, /const selected = \(names\.length \? names\.filter\(name => name !== realApiSuite\) : all\)\.filter\(\(_, index\) => index % parts === part - 1\);/);
+  assert.match(runner, /const selected = shardOf\(names\.length \? names\.filter\(name => name !== realApiSuite\) : all, part, parts\);/);
   assert.ok(runner.indexOf("assert.equal(failed") > runner.indexOf("await check.done !== 0) { console.error(`${suite} failed`)"));
   const config = readFileSync(new URL("./visual.config.mjs", import.meta.url), "utf8");
   for (const [, project] of config.matchAll(/name: "([a-z-]+)"/g)) assert.ok(runner.includes(`"${project}"`), project);

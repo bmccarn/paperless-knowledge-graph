@@ -746,13 +746,19 @@ class GraphStore:
             by_label[label].append(entity)
 
         candidates = []
+        cutoff = {"score_cutoff": 82, "limit": None}
         for label, group in by_label.items():
-            # fuzz.token_sort_ratio with each name's tokens sorted once. Like rapidfuzz, a name whose characters
-            # all fit in one byte splits on ASCII whitespace only, so a non-breaking space stays inside its token.
-            names = [" ".join(sorted(re.findall(r"[^\t-\r\x1c- ]+", e["name"]) if max(e["name"]) <= "\xff"
-                                     else e["name"].split())) for e in group]
+            # Sorting a name's tokens once gives token_sort_ratio only where every rapidfuzz backend splits the
+            # name alike. A name with other whitespace, such as a non-breaking space, is left to rapidfuzz.
+            names = [e["name"] for e in group]
+            other = [n if re.search(r"[^\S \t\n]", n) else None for n in names]
+            keys = [" ".join(sorted(n.split())) if o is None else None for n, o in zip(names, other)]
             for i, left in enumerate(group):
-                matches = process.extract(names[i], names[i + 1:], scorer=fuzz.ratio, score_cutoff=82, limit=None)
+                if keys[i] is None:
+                    matches = process.extract(names[i], names[i + 1:], scorer=fuzz.token_sort_ratio, **cutoff)
+                else:  # extract skips a None choice and keeps the positions of the others
+                    matches = process.extract(keys[i], keys[i + 1:], scorer=fuzz.ratio, **cutoff)
+                    matches += process.extract(names[i], other[i + 1:], scorer=fuzz.token_sort_ratio, **cutoff)
                 for _, score, offset in sorted(matches, key=lambda m: m[2]):
                     right = group[i + 1 + offset]
                     pair = tuple(sorted([left["uuid"], right["uuid"]]))

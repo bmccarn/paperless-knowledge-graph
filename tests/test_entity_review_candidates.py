@@ -1,6 +1,9 @@
 """Duplicate candidates: the batch comparison returns what comparing every pair with token_sort_ratio returned."""
 import copy
+import itertools
+import os
 import random
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -8,10 +11,11 @@ from unittest.mock import patch
 from tests.runtime import configure_test_environment
 configure_test_environment()
 
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, fuzz_py
 
 from app import graph as module
 
+PYTHON_BACKEND = os.environ.get("RAPIDFUZZ_IMPLEMENTATION") == "python"
 SPACES = [chr(c) for c in range(sys.maxunicode + 1) if chr(c).isspace()]
 
 
@@ -102,11 +106,49 @@ class ReviewCandidateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(c["left"]["uuid"], c["right"]["uuid"], round(c["score"], 9)) for c in found],
                          [("3", "4", 100), ("1", "2", 82)])
 
-    async def test_no_pair_is_compared_from_python(self):
+    async def test_every_space_and_odd_character_scores_as_rapidfuzz_does(self):
+        zero_width = ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u180e"]
+        combining = ["\u0301", "\u0308", "\u20dd"]
+        for char in [*SPACES, *zero_width, *combining, "\x00", "\xad"]:
+            names = [f"Jane{char}Doe", f"Doe{char}Jane", "Doe Jane", "Jane Doe", "JaneDoe", f"{char}Jane Doe{char}",
+                     f"Jane{char}Doe 中", f"中 Doe{char}Jane", "中 Jane Doe", f"Jané{char}Doe", "Doe Jané",
+                     char * 3, char * 4, "   ", "\t\n ", f" {char} ", "", char]
+            with self.subTest(char=ascii(char)):
+                # Both orders of every pair, because either name can be the one that is scanned.
+                rows = [row(str(i), name) for i, name in enumerate([*names, *names[::-1]])]
+                self.assertEqual(await self.scan(rows), every_pair(rows, set(), 10**9))
+
+    async def test_ties_at_exactly_82_survive_every_kind_of_space(self):
+        for space, wide in itertools.product(["", " ", "\xa0", "\u2003", "\x1c"], ["", "中"]):
+            # Two names of 50 characters that share 41: 2 * 41 / 100.
+            start = (wide + "a" * 20 + space + "a" * 41)[:41]
+            rows = [row(str(i), start + tail * 9) for i, tail in enumerate("bcde")]
+            with self.subTest(space=ascii(space), wide=wide):
+                found = await self.scan(rows)
+                self.assertEqual(found, every_pair(rows, set(), 10**9))
+                if space in ("", " "):
+                    self.assertEqual([(c["left"]["uuid"], c["right"]["uuid"]) for c in found],
+                                     list(itertools.combinations("0123", 2)))
+
+    async def test_a_non_breaking_space_follows_the_installed_backend(self):
+        found = await self.scan([row("1", "Jane\u00a0Doe"), row("2", "Doe Jane")])
+        score = fuzz.token_sort_ratio("Jane\u00a0Doe", "Doe Jane")
+        self.assertEqual([c["score"] for c in found], [score] if score >= 82 else [])
+        if PYTHON_BACKEND:
+            self.assertIs(fuzz.token_sort_ratio, fuzz_py.token_sort_ratio)
+            self.assertEqual(score, 100)
+
+    @unittest.skipIf(PYTHON_BACKEND, "this is the run with the Python backend")
+    def test_the_python_backend_passes_the_same_tests(self):
+        run = subprocess.run([sys.executable, "-m", "unittest", __name__], capture_output=True, text=True, timeout=300,
+                             env={**os.environ, "RAPIDFUZZ_IMPLEMENTATION": "python"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    async def test_each_name_starts_at_most_two_batches(self):
         rows = [row(str(i), f"Synthetic Company {i}") for i in range(50)]
-        with patch.object(module.fuzz, "token_sort_ratio", wraps=fuzz.token_sort_ratio) as pairwise:
+        with patch.object(module.process, "extract", wraps=module.process.extract) as batches:
             self.assertEqual(len(await self.scan(rows)), 50 * 49 // 2)
-        pairwise.assert_not_called()
+        self.assertLessEqual(batches.call_count, 100)
 
 
 if __name__ == "__main__":

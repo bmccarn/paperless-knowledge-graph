@@ -192,20 +192,14 @@ jobs:
           if-no-files-found: error
 
   build:
-    name: Build and push ${{ matrix.image }}
+    name: Build and push
     needs: [backend, frontend]
     if: github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.update_visual_baselines) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: backend
-            context: .
-            suffix: ""
-          - image: frontend
-            context: ./frontend
-            suffix: -frontend
+        image: [backend, frontend]
     permissions:
       contents: read
       packages: write
@@ -226,11 +220,11 @@ jobs:
       - name: Build and push ${{ matrix.image }}
         uses: docker/build-push-action@v7.4.0
         with:
-          context: ${{ matrix.context }}
+          context: ${{ matrix.image == 'frontend' && './frontend' || '.' }}
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}${{ matrix.suffix }}:${{ github.sha }}
-            ghcr.io/${{ github.repository }}${{ matrix.suffix }}:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+            ghcr.io/${{ github.repository }}${{ matrix.image == 'frontend' && '-frontend' || '' }}:${{ github.sha }}
+            ghcr.io/${{ github.repository }}${{ matrix.image == 'frontend' && '-frontend' || '' }}:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}

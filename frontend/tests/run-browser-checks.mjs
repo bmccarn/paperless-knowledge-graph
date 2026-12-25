@@ -53,6 +53,12 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
 });
 // The real-API Ask check needs PostgreSQL on localhost, which the backend CI job has; it runs only that check.
 const realApiOnly = process.argv.includes("--real-api-only");
+const suites = ["command-palette-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "design-reference-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "dashboard-status-ui", "completion-ui", "documents-ui", "accuracy-ui", "graph-support-ui", "graph-zoom-ui", "graph-neighborhood-ui", "graph-phone-ui", "graph-phone-tabs-ui", "graph-cross-links-ui", "graph-explore-ui", "graph-url-state-ui", "graph-inspector-ui", "record-names-ui", "graph-table-ui", "graph-filters-ui", "graph-path-ui", "graph-overview-ui", "graph-overview-follow-ui", "graph-overview-density-ui", "graph-overview-mentions-ui", "graph-responsive-ui", "graph-timeline-ui", "hubs-ui", "logs-ui", "entity-review-ui", "identity-review-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui"];
+// Suite names as arguments run only those suites; "visual" is the screenshot and accessibility stage.
+const names = process.argv.slice(2).filter(argument => argument !== "--real-api-only");
+const unknown = names.filter(name => name !== "visual" && !suites.includes(name));
+if (unknown.length) throw new Error(`Unknown browser suite: ${unknown.join(", ")}. Choose from: ${[...suites, "visual"].join(", ")}`);
+const selected = names.length ? names : [...suites, "visual"];
 /** Starts the standalone frontend against a backend and waits for that backend's identity through the proxy. */
 async function frontendFor(backend, fixture) {
   const uiPort = await freePort();
@@ -67,7 +73,7 @@ async function frontendFor(backend, fixture) {
 }
 try {
   let failed = false;
-  if (process.env.STORAGE_TEST_DSN) {
+  if (process.env.STORAGE_TEST_DSN && !names.length) {
     const apiPort = await freePort();
     // The check replaces this process with another on the same port and schema.
     const schema = `ask_browser_${process.pid}_${apiPort}`;
@@ -88,17 +94,19 @@ try {
     const backend = `http://127.0.0.1:${fixturePort}`;
     await ready(`${backend}/_fixture`, fixture);
     const base = await frontendFor(backend, "paperless-accuracy-ui-v1");
-    for (const suite of ["command-palette-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "design-reference-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "dashboard-status-ui", "completion-ui", "documents-ui", "accuracy-ui", "graph-support-ui", "graph-zoom-ui", "graph-neighborhood-ui", "graph-phone-ui", "graph-phone-tabs-ui", "graph-cross-links-ui", "graph-explore-ui", "graph-url-state-ui", "graph-inspector-ui", "record-names-ui", "graph-table-ui", "graph-filters-ui", "graph-path-ui", "graph-overview-ui", "graph-overview-follow-ui", "graph-overview-density-ui", "graph-overview-mentions-ui", "graph-responsive-ui", "graph-timeline-ui", "hubs-ui", "logs-ui", "entity-review-ui", "identity-review-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui"]) {
+    for (const suite of selected.filter(name => name !== "visual")) {
       const args = ["command-palette-ui", "logs-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "completion-ui", "documents-ui", "dashboard-status-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui", "graph-inspector-ui", "record-names-ui", "identity-review-ui"].includes(suite) ? ["--test", `tests/${suite}.mjs`] : [`tests/${suite}.mjs`];
       const check = start(process.execPath, args, {
         UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, suite),
       });
       if (await check.done !== 0) { console.error(`${suite} failed`); failed = true; }
     }
-    const visual = start(process.execPath, ["node_modules/playwright/cli.js", "test", "--config", "tests/visual.config.mjs"], {
-      UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, "visual"),
-    });
-    if (await visual.done !== 0) failed = true;
+    if (selected.includes("visual")) {
+      const visual = start(process.execPath, ["node_modules/playwright/cli.js", "test", "--config", "tests/visual.config.mjs"], {
+        UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, "visual"),
+      });
+      if (await visual.done !== 0) failed = true;
+    }
   }
   assert.equal(failed, false, "Browser checks failed; see artifacts");
 } finally {

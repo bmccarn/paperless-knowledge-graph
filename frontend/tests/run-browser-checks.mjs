@@ -52,6 +52,9 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
   void cleanup().finally(() => process.exit(1));
 });
 // The real-API Ask check needs PostgreSQL on localhost, which the backend CI job has; it runs only that check.
+// Suite names as arguments run only those suites; "visual" names the screenshot stage. No names runs everything.
+const only = process.argv.slice(2).filter(arg => !arg.startsWith("--"));
+const ran = [];
 const realApiOnly = process.argv.includes("--real-api-only");
 /** Starts the standalone frontend against a backend and waits for that backend's identity through the proxy. */
 async function frontendFor(backend, fixture) {
@@ -90,15 +93,21 @@ try {
     const base = await frontendFor(backend, "paperless-accuracy-ui-v1");
     for (const suite of ["command-palette-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "design-reference-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "dashboard-status-ui", "completion-ui", "documents-ui", "accuracy-ui", "graph-support-ui", "graph-zoom-ui", "graph-neighborhood-ui", "graph-phone-ui", "graph-phone-tabs-ui", "graph-cross-links-ui", "graph-explore-ui", "graph-url-state-ui", "graph-inspector-ui", "record-names-ui", "graph-table-ui", "graph-filters-ui", "graph-path-ui", "graph-overview-ui", "graph-overview-follow-ui", "graph-overview-density-ui", "graph-overview-mentions-ui", "graph-responsive-ui", "graph-timeline-ui", "hubs-ui", "logs-ui", "entity-review-ui", "identity-review-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui"]) {
       const args = ["command-palette-ui", "logs-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "completion-ui", "documents-ui", "dashboard-status-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui", "graph-inspector-ui", "record-names-ui", "identity-review-ui"].includes(suite) ? ["--test", `tests/${suite}.mjs`] : [`tests/${suite}.mjs`];
+      if (only.length && !only.includes(suite)) continue;
+      ran.push(suite);
       const check = start(process.execPath, args, {
         UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, suite),
       });
       if (await check.done !== 0) { console.error(`${suite} failed`); failed = true; }
     }
-    const visual = start(process.execPath, ["node_modules/playwright/cli.js", "test", "--config", "tests/visual.config.mjs"], {
-      UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, "visual"),
-    });
-    if (await visual.done !== 0) failed = true;
+    if (!only.length || only.includes("visual")) {
+      ran.push("visual");
+      const visual = start(process.execPath, ["node_modules/playwright/cli.js", "test", "--config", "tests/visual.config.mjs"], {
+        UI_TEST_BASE_URL: base, UI_TEST_ARTIFACTS: path.join(artifacts, "visual"),
+      });
+      if (await visual.done !== 0) failed = true;
+    }
+    assert.deepEqual(only.filter(name => !ran.includes(name)), [], "Unknown browser suites");
   }
   assert.equal(failed, false, "Browser checks failed; see artifacts");
 } finally {

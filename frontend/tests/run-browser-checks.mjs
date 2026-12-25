@@ -60,7 +60,7 @@ async function cleanup() {
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
   void cleanup().finally(() => process.exit(1));
 });
-// The real-API Ask check needs PostgreSQL on localhost, which the backend CI job has; it runs only that check.
+// The real-API Ask check needs PostgreSQL on localhost, which the real-API CI job has; it runs only that check.
 const realApiOnly = process.argv.includes("--real-api-only");
 const suites = ["command-palette-ui", "document-detail-ui", "shell-ui", "page-titles-ui", "design-reference-ui", "query-page-ui", "ask-restore-ui", "answer-states-ui", "dashboard-status-ui", "completion-ui", "documents-ui", "accuracy-ui", "graph-support-ui", "graph-zoom-ui", "graph-neighborhood-ui", "graph-phone-ui", "graph-phone-tabs-ui", "graph-cross-links-ui", "graph-explore-ui", "graph-url-state-ui", "graph-inspector-ui", "record-names-ui", "graph-table-ui", "graph-filters-ui", "graph-path-ui", "graph-overview-ui", "graph-overview-follow-ui", "graph-overview-density-ui", "graph-overview-mentions-ui", "graph-responsive-ui", "graph-timeline-ui", "hubs-ui", "logs-ui", "entity-review-ui", "identity-review-ui", "tokens-type-ui", "gallery-ui", "states-categories-ui", "claim-prose-ui", "paperless-links-ui"];
 // These suites use node:test.

@@ -84,7 +84,7 @@ To update baselines, dispatch **Container Images** on the ticket branch with
 review the `browser-comparison-0` artifact, and copy approved images into
 `frontend/tests/baselines/`. Commit the images in the ticket PR. Run ordinary CI
 again after the commit. The manual update never publishes application images.
-CI splits the browser checks over five runners, and each uploads a `browser-comparison-<n>` artifact.
+CI splits the browser checks over six runners of similar length, using the times in `frontend/tests/shards.mjs`. Each uploads a `browser-comparison-<n>` artifact.
 Together they include `visual-<project>/comparison/index.html`, captures,
 expected images and differences. CI uploads it even when a browser check fails.
 

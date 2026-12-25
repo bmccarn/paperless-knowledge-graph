@@ -14,7 +14,7 @@ import { answerView } from "@/lib/answer-state";
 import { StreamStatus, VerdictLine } from "@/components/answer-status";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
-import { useState, useRef, useEffect, useEffectEvent, useCallback, Suspense } from "react";
+import { useState, useRef, useEffect, useEffectEvent, useCallback, useLayoutEffect, useMemo, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { ConversationList } from "@/components/conversation-list";
@@ -717,6 +717,10 @@ function QueryContent() {
     }
   };
 
+  // The memoized answers call the latest render's submit handler: its mode, model, messages and composer text.
+  const latestSubmit = useRef(handleSubmit);
+  useLayoutEffect(() => { latestSubmit.current = handleSubmit; });
+
   const restored = useRef(false);
   const submitInitialQuery = useEffectEvent((question: string) => handleSubmit(question));
 
@@ -844,8 +848,8 @@ function QueryContent() {
   };
 
   // The sheet shows a source's date only from the answer's source_dates, like the source list.
-  const openSource = (source: Source, dates?: Record<string, string>) =>
-    setSelectedSource({ ...source, date: dates?.[String(source.document_id)] });
+  const openSource = useCallback((source: Source, dates?: Record<string, string>) =>
+    setSelectedSource({ ...source, date: dates?.[String(source.document_id)] }), []);
 
   const renderConversationList = () => <ConversationList conversations={conversations} unavailable={conversationsError} onRetry={loadConversations} activeId={activeConvId}
     onNew={handleNewConversation} onOpen={loadConversation} onRename={handleRename} onDelete={handleDeleteConversation} />;
@@ -958,7 +962,8 @@ function QueryContent() {
               </div>
             )}
 
-            {messages.map((msg, i) => {
+            {/* Memoized: a key press or a timer tick must not match every claim to its quotes again. */}
+            {useMemo(() => messages.map((msg, i) => {
               if (msg.role === "user") return <h2 key={i} className={`question ${i === 0 ? "pt-0" : "pt-6"}`}>{msg.content}</h2>;
               const view = answerView(msg);
               const question = messages[i - 1]?.role === "user" ? messages[i - 1].content : "";
@@ -986,7 +991,7 @@ function QueryContent() {
                       {/* A tracked attempt can be retried only while it is the latest: a later answer or tracked outcome means a newer attempt. */}
                       {question && (!msg.attempt || !messages.slice(i + 1).some(m => m.role === "assistant" && (!m.failed || m.attempt)))
                         && <Button size="sm" onClick={() => msg.attempt
-                        ? handleSubmit(question, msg.attempt.mode as QueryMode, msg.attempt) : handleSubmit(question)} disabled={loading}>Retry</Button>}
+                        ? latestSubmit.current(question, msg.attempt.mode as QueryMode, msg.attempt) : latestSubmit.current(question)} disabled={loading}>Retry</Button>}
                     </AlertDescription>
                   </Alert>
                 ) : verdict}
@@ -997,7 +1002,7 @@ function QueryContent() {
                 )}
                 {view.state === "withheld" && (
                   <div className="flex flex-wrap gap-2">
-                    {question && <Button onClick={() => { setQueryMode("deep"); handleSubmit(question, "deep"); }} disabled={loading}>Ask again in Deep mode</Button>}
+                    {question && <Button onClick={() => { setQueryMode("deep"); latestSubmit.current(question, "deep"); }} disabled={loading}>Ask again in Deep mode</Button>}
                     {sourceCount > 0 && (
                       <Button variant="outline" onClick={() => document.getElementById(`sources-${i}`)?.focus()}>
                         Review the {sourceCount} {sourceCount === 1 ? "document" : "documents"}
@@ -1034,7 +1039,7 @@ function QueryContent() {
                   <HowChecked msg={msg} showClaims={view.prose !== null} />
               </article>
               );
-            })}
+            }), [messages, activeClaims, loading, models, paperlessBaseUrl, openSource])}
 
             {loading && !failureShown && <StreamStatus step={statusMessage || "Starting"} seconds={elapsed}
               detail={submitted ? `${modeName(submitted.mode)} · ${models.find(m => m.id === submitted.model)?.name ?? submitted.model}` : undefined} />}

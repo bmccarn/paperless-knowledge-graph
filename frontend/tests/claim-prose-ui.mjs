@@ -345,3 +345,36 @@ for (const width of [1440, 390]) test(`a claim number stays on the line of the c
   assert.ok(result.checks > 100);
   assert.deepEqual(result.split, []);
 });
+
+test("typing and the running timer never match the claims to their quotes again", async t => {
+  const { page, answer } = await ask(t, 1440);
+  const input = page.getByPlaceholder("Ask a question...");
+  await page.waitForFunction(() => !document.getElementById("question").disabled);
+  // Counts plainQuote calls by its &nbsp; replacement, so the check does not depend on timing.
+  await page.evaluate(() => {
+    window.quoteMatches = 0;
+    const replace = String.prototype.replace;
+    String.prototype.replace = function (pattern, ...rest) {
+      if (pattern instanceof RegExp && pattern.source === "&nbsp;") window.quoteMatches++;
+      return replace.call(this, pattern, ...rest);
+    };
+  });
+  const matches = () => page.evaluate(() => window.quoteMatches);
+  await answer.getByRole("button", { name: "Claim 1", exact: true }).click();
+  await answer.locator('[data-claim="1"][aria-current="true"]').first().waitFor();
+  assert.ok(await matches() > 0, "the counter sees a claim selection");
+
+  const selected = await matches();
+  await input.pressSequentially("Next hold");
+  assert.equal(await input.inputValue(), "Next hold");
+  assert.equal(await matches(), selected, "typing matches no quotes");
+
+  await input.press("Enter");
+  const seconds = page.locator("[role=status] [aria-hidden].tabular-nums");
+  await seconds.getByText("1 s", { exact: true }).waitFor();
+  const running = await matches();
+  await seconds.getByText("3 s", { exact: true }).waitFor();
+  assert.equal(await matches(), running, "the timer matches no quotes");
+  await page.context().request.post(`${base}/api/_fixture/attempt`, { data: { finish: "succeed" } });
+  await page.getByRole("article", { name: "Answer" }).nth(1).waitFor();
+});

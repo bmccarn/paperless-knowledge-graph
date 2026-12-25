@@ -27,6 +27,7 @@ def rows(result):
     mock = MagicMock()
     mock.__aiter__.return_value = result
     mock.single = AsyncMock(return_value=result[0] if result else None)
+    mock.consume = AsyncMock()
     return mock
 
 
@@ -151,7 +152,8 @@ class RelationshipTests(unittest.IsolatedAsyncioTestCase):
         store.driver.session.return_value.__aenter__.return_value = session
         with patch.object(store, 'get_owner_matches', AsyncMock(return_value=('found', None, []))):
             await store.get_relationships()
-        self.assertIn('ORDER BY elementId(r)', session.run.call_args_list[0].args[0])
+        archive_read = next(call.args[0] for call in session.run.call_args_list if 'MATCH (a)-[r]->(b)' in call.args[0])
+        self.assertIn('ORDER BY elementId(r)', archive_read)
 
     async def test_summary_contract_unchanged_beside_paged_result(self):
         nodes = [[key, 'Organization', key.upper(), 1, 1] for key in ('a', 'b', 'owner')]

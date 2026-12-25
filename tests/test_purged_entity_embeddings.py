@@ -154,6 +154,33 @@ class PurgedEntityEmbeddingTests(unittest.IsolatedAsyncioTestCase):
         self.assert_no_trace(await self.retrieved(NAME), FIRST, "private fixture text from 991721")
         self.assertTrue([r for r in await self.retrieved(NAME) if r["entity_uuid"] == node])  # a row exists again
 
+    async def test_a_document_that_fails_before_its_entity_vectors_is_repaired_by_a_retry_or_the_next_document(self):
+        names = [(NAME, "shared"), (OTHER_NAME, "new")]
+        async def rows():
+            async with self.store.pool.acquire() as conn:
+                return {r["entity_name"] for r in await conn.fetch(
+                    "SELECT entity_name FROM entity_embeddings WHERE starts_with(entity_uuid, $1)", self.prefix)}
+        for repair in ("retry", "next document"):
+            with self.subTest(repair=repair):
+                await self.reset()
+                await self.ingest(FIRST, [(NAME, "shared")])
+                await self.ingest(SECOND, [(NAME, "shared")])
+                self.extractor.entities[f"Document {SECOND}"] = names
+                doc = document(SECOND, "\n".join(f"{name} signed." for name, _ in names))
+                self.store.generate_embedding.reset_mock()
+                with patch.object(self.store, "generate_embeddings",
+                                  AsyncMock(side_effect=[[VECTOR], RuntimeError("Embedding generation failed")])):
+                    self.assertEqual((await pipeline.process_document(doc, skip_tag_ids=set()))["status"], "error")
+                self.assertEqual(await rows(), set())  # the purge deleted the shared row; the new entity never had one
+                self.assertIsNotNone(await self.entity_uuid(OTHER_NAME))
+                self.assertIsNone(await self.store.get_doc_hash(SECOND))  # so the next sync selects it again
+                if repair == "retry":
+                    self.assertEqual((await pipeline.process_document(doc, skip_tag_ids=set()))["status"], "processed")
+                else:
+                    await self.ingest(OTHER, names)
+                self.assertEqual(await rows(), {NAME, OTHER_NAME})
+                self.store.generate_embedding.assert_not_awaited()  # batched requests only
+
     async def test_backfill_after_a_purge_does_not_restore_the_purged_documents_text(self):
         from scripts.backfill_entity_embeddings import backfill_entity_embeddings
         await self.ingest(FIRST, [(NAME, "private fixture text from 991721")])  # creates the node and its description

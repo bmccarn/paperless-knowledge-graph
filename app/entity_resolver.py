@@ -10,6 +10,7 @@ from app.graph import MergeDrift, graph_store, selection_flags
 from app.identity_review import (alias_change, alias_details, alias_fields, alias_version, fingerprint, latest_alias_event, preview,
                                  review_selection, subjects, suggestions)
 from app.name_support import supported_names
+from app.retry import retry_db
 from app.entity_decisions import (EntityMergeProhibited, NO_MERGE_DECISIONS,
                                   carried_vetoes, entity_identity, merge_is_prohibited, identity_has_unresolved_veto,
                                   alias_revocations, alias_replay_prohibited, reviewed_names)
@@ -437,8 +438,11 @@ class EntityResolver:
     async def resolve(self, name: str, entity_type: str, source_doc_id: int, *,
                       description: str = None, source: str = "", identity_hint: str = "",
                       role: str = None, org_type: str = None, identity_proofs: list | None = None,
-                      name_usage: str = "") -> str:
+                      name_usage: str = "", embed: bool = True) -> str:
         """Resolve once under the review lock; callers must bind the returned UUID.
+
+        embed=False sends no embedding request under the lock. Only a caller that
+        then writes the vector row of every returned UUID itself may pass it.
 
         Source-less paths preserve the supplied type. Hints must already have
         passed literal source validation; direct callers cannot invent them.
@@ -484,7 +488,7 @@ class EntityResolver:
                         and candidate.get("resolution_status") == "isolated"
                         and candidate.get("source_doc_ids") == [source_doc_id]]
             if len(isolated) == 1:
-                return await self._ensure_embedding({**isolated[0], "name": name})
+                return await self._ensure_embedding({**isolated[0], "name": name}) if embed else isolated[0]["uuid"]
             eligible = []
             # A quarantined candidate elsewhere in this type must not isolate
             # unrelated incoming identities. Preserve the incoming veto even
@@ -528,12 +532,15 @@ class EntityResolver:
                 eligible = scoped
             if len(eligible) == 1:
                 candidate, reason, span = eligible[0]
+                # Both writes add a value only when it is absent, so a repeat changes nothing.
                 if span:
-                    await graph_store.add_entity_alias_record(candidate["uuid"],
-                        source_alias_record(candidate["name"], name, label, source_doc_id, source, span))
-                await graph_store.record_entity_source(candidate["uuid"], source_doc_id,
-                                                       identity_hint=identity_hint)
-                return await self._ensure_embedding({**candidate, "name": name})
+                    record = source_alias_record(candidate["name"], name, label, source_doc_id, source, span)
+                    await retry_db(lambda: graph_store.add_entity_alias_record(candidate["uuid"], record),
+                                   operation="add_entity_alias_record")
+                await retry_db(lambda: graph_store.record_entity_source(candidate["uuid"], source_doc_id,
+                                                                        identity_hint=identity_hint),
+                               operation="record_entity_source")
+                return await self._ensure_embedding({**candidate, "name": name}) if embed else candidate["uuid"]
             # Ambiguous exact names/aliases are not first-row-wins. A source-local
             # node is reused next time, limiting duplicate growth without guessing.
             props = {"name": name, "entity_type": label, "aliases": [], "alias_records": [],
@@ -549,7 +556,7 @@ class EntityResolver:
             if label == "Organization" and org_type:
                 props["type"] = org_type
             node_uuid = await graph_store.create_node(label, props)
-            return await self._ensure_embedding({**props, "uuid": node_uuid})
+            return await self._ensure_embedding({**props, "uuid": node_uuid}) if embed else node_uuid
 
     @staticmethod
     def _reviewed_unqualified(name, uid, kind, decisions):

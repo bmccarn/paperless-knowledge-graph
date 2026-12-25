@@ -352,9 +352,73 @@ class EvidenceResolutionTests(unittest.IsolatedAsyncioTestCase):
         organization = bindings.lookup("NES", "Organization")
         self.assertTrue(all(edge[0] == organization and edge[1] == "Organization" for edge in relations if edge[4] == "SIGNED_FOR"))
         calls = self.decisions.store_entity_embedding.await_args_list
-        self.assertEqual(sum(call.kwargs.get("only_missing", False) for call in calls), 2)
+        self.assertEqual(sum(call.kwargs.get("only_missing", False) for call in calls), 0)  # no resolver-time request
         self.assertEqual(sum(not call.kwargs.get("only_missing", False) for call in calls), 2)
         self.assertIsNone(pipeline._document_bindings.get())
+
+    async def test_ingestion_requests_no_vector_while_resolving_and_then_writes_every_resolved_entity(self):
+        from app.entity_decisions import entity_identity
+        homonyms = [node(f"same-{i}", "Twin Labs") for i in range(2)]
+        vetoed = [node("left", "Restricted Labs"), node("right", "Restricted Laboratories")]
+        metadata = {
+            "medical_lab": {"patient_name": "Alice Example", "provider": "Twin Labs", "ordering_physician": "Dana Example", "diagnoses": ["Synthetic Fever"]},
+            "financial_invoice": {"vendor": "Restricted Labs"},
+            "legal_contract": {"parties": [{"name": "Twin Labs Inc"}, {"name": "Alice Example"}, {"name": "Dr. Alice Example"}]},
+            "insurance": {"provider": "Twin Labs", "policyholder": "Alice Example"},
+            "government_tax": {"filer_name": "Alice Example", "preparer": "Dana Example"},
+            "property_home": {"parties": [{"name": "Alice Example"}]},
+            "military": {"service_member": "Alice Example", "branch": "Synthetic Guard", "unit": "Unit Nine", "base": "Fort Example",
+                         "disability_ratings": [{"condition": "Synthetic Strain", "percentage": 10}], "conditions": ["Synthetic Fever"],
+                         "organizations": ["Twin Labs"], "locations": [{"name": "Example City"}]},
+            "general": {"people": ["Alice Example"], "organizations": ["Twin Labs", "Restricted Labs"]},
+        }
+        accepted = [{"name": name, "type": kind} for name, kind in [("Alice Example", "Person"), ("Twin Labs", "Organization"),
+            ("Restricted Labs", "Organization"), ("Example City", "Location"), ("Form Nine", "Document"), ("Example Day", "Event")]]
+        for doc_type, fields in metadata.items():
+            for extracted in (fields, {**fields, "all_entities": accepted}):
+                with self.subTest(doc_type=doc_type, authoritative="all_entities" in extracted):
+                    self.graph.nodes = {n["uuid"]: copy.deepcopy(n) for n in [*homonyms, *vetoed]}
+                    self.decisions.rows = [{"left_uuid": "left", "right_uuid": "right", "decision": "split",
+                        "left_identity": entity_identity(vetoed[0]), "right_identity": entity_identity(vetoed[1]),
+                        "identity_status": "active", "provenance": "human_review"}]
+                    self.graph.create_relationship = AsyncMock()
+                    store = self.decisions.store_entity_embedding = AsyncMock()
+                    returned, resolve = [], self.resolver.resolve
+                    async def record(*args, **kwargs):
+                        returned.append(await resolve(*args, **kwargs))
+                        return returned[-1]
+                    bindings = DocumentBindings(11, extracted, "", self.resolver)
+                    with patch.object(pipeline, "graph_store", self.graph), patch.object(pipeline, "entity_resolver", self.resolver), \
+                         patch.object(pipeline, "embeddings_store", self.decisions), patch.object(self.resolver, "resolve", record):
+                        await pipeline._process_extraction(11, "11", doc_type, extracted, bindings=bindings)
+                        store.assert_not_awaited()
+                        await pipeline._store_entity_embeddings(11, bindings)
+                    self.assertTrue(returned)
+                    self.assertLessEqual(set(returned), {call.args[0] for call in store.await_args_list})
+
+    async def test_resolving_outside_ingestion_still_fills_a_missing_vector(self):
+        self.graph.nodes = {"existing": node("existing", "Twin Labs")}
+        self.assertEqual(await self.resolver.resolve("Twin Labs", "Organization", 11), "existing")
+        created = await self.resolver.resolve("New Labs", "Organization", 11)
+        with patch.object(pipeline, "entity_resolver", self.resolver):  # no document bindings: nothing writes the row later
+            unbound = await pipeline._resolve_entity("Other Labs", "Organization", 11)
+        self.assertEqual(set(self.decisions.embeddings), {"existing", created, str(unbound)})
+
+    async def test_a_deadlock_while_binding_a_source_is_retried_not_fatal(self):
+        from neo4j.exceptions import Neo4jError
+        self.graph.nodes = {"existing": node("existing", "Twin Labs")}
+        deadlock = Neo4jError._hydrate_neo4j(code="Neo.TransientError.Transaction.DeadlockDetected",
+                                             message="ForsetiClient[1] can't acquire UpdateLock on NODE(1)")
+        write, attempts = self.graph.record_entity_source, []
+        async def victim(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise deadlock
+            await write(*args, **kwargs)
+        with patch.object(self.graph, "record_entity_source", victim), patch("app.retry.asyncio.sleep", AsyncMock()):
+            self.assertEqual(await self.resolver.resolve("Twin Labs", "Organization", 11), "existing")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.graph.nodes["existing"]["source_doc_ids"], [11])
 
     async def test_missing_relationship_binding_fails_closed_not_creates_endpoint(self):
         extracted = {"all_entities": [], "implied_relationships": [{"from_entity": "Unknown", "to_entity": "Unknown"}]}

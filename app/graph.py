@@ -218,6 +218,7 @@ class GraphStore:
         self.driver = None
         self.review_store = None
         self._kept = {}
+        self._loads = set()
 
     async def _preserve_alias_revocations(self, nodes):
         from app.entity_decisions import alias_revocations
@@ -281,6 +282,11 @@ class GraphStore:
         logger.info("Graph store initialized")
 
     async def close(self):
+        # A load outlives a reader that left; end each one before its driver closes.
+        while self._loads:
+            for task in self._loads:
+                task.cancel()
+            await asyncio.gather(*self._loads, return_exceptions=True)
         if self.driver:
             await self.driver.close()
 
@@ -1291,18 +1297,24 @@ class GraphStore:
             return await read()  # Without a bookmark a change would go unseen.
 
         async def load():
-            try:
-                # The named transaction can still be reaching the store; a session given its bookmark waits for it.
-                async with self.driver.session(bookmarks=bookmarks) as session:
-                    await (await session.run("RETURN 1")).consume()
-                return await read()
-            except BaseException:
-                self._kept.pop(name, None)
-                raise
+            # The named transaction can still be reaching the store; a session given its bookmark waits for it.
+            async with self.driver.session(bookmarks=bookmarks) as session:
+                await (await session.run("RETURN 1")).consume()
+            return await read()
+
+        def finished(task):
+            self._loads.discard(task)
+            # Reading the exception here also keeps asyncio from logging it when every reader has left.
+            failed = task.cancelled() or task.exception()
+            if failed and name in self._kept and self._kept[name][1] is task:
+                del self._kept[name]
 
         if name not in self._kept or self._kept[name][0] != state:
             # shortcut: any commit rereads the whole archive; keep one entry per result, revisit above ~100k relationships or mentions.
-            self._kept[name] = (state, asyncio.ensure_future(load()))
+            task = asyncio.create_task(load())
+            self._loads.add(task)
+            task.add_done_callback(finished)
+            self._kept[name] = (state, task)
         # A reader that goes away must not cancel the read that others wait for.
         return await asyncio.shield(self._kept[name][1])
 

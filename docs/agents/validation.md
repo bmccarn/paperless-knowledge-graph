@@ -14,7 +14,7 @@ The backend image uses Python 3.12 and the frontend uses Node 24 LTS. Package ma
 - Type check: `npm --prefix frontend run typecheck`.
 - Build: `npm --prefix frontend run build`. The layout downloads Google Fonts, so a build needs network access unless fonts have been made local.
 - Production browser contracts: after building, install Chromium with `cd frontend && npx --no-install playwright install chromium`, then run `npm --prefix frontend run test:browser` from the repo root. The runner owns a localhost-only synthetic backend and the standalone frontend, closes them on exit, and stores evidence under `frontend/.browser-artifacts/` (override with `UI_TEST_ARTIFACTS`). CI installs Chromium's Linux dependencies too. The suite covers conversation isolation, document refresh, graph loading, source inspection, feedback and domain browsing; it does not call production models.
-- While iterating, run only the suites the change affects: `npm --prefix frontend run test:browser -- graph-zoom-ui graph-table-ui`. `visual` names the screenshot stage. CI runs every suite when a pull request changes the frontend. Run one full browser suite per machine at a time: concurrent suites compete for the CPU and GPU, which lowers the frame rates that the graph overview suites measure.
+- While iterating, run only the suites the change affects: `npm --prefix frontend run test:browser -- graph-zoom-ui graph-table-ui`. `visual` names the screenshot stage. Outside CI the runner checks up to four suites at once, each job with its own backend and frontend; `UI_TEST_JOBS=1` runs them one at a time. CI runs every suite when a pull request changes the frontend. Run one full browser suite per machine at a time: concurrent suites compete for the CPU and GPU, which lowers the frame rates that the graph overview suites measure.
 - Check patch whitespace: `git diff --check`.
 
 Graph browsing has frontend regression tests and an opt-in real-Neo4j suite in `tests/test_graph_browser.py`; see [graph validation](../audits/graph-validation.md). Query delivery, extraction, ingestion, review decisions, feedback and cache behavior have offline regression tests. Those controlled fixtures validate acceptance rules and failure handling; measuring model accuracy requires a reviewed corpus. Record failing checks with their existing error counts; do not silently weaken rules to make them pass.
@@ -42,7 +42,7 @@ Prioritize data integrity and incorrect answers, then reliability, performance, 
 
 ## Screenshot and accessibility checks
 
-The browser runner's final stage uses `playwright/test` against the same synthetic
+The browser runner's visual projects use `playwright/test` against the same synthetic
 backend and frontend. `tests/visual.spec.mjs` captures one main state per existing
 page and the component gallery in desktop dark, desktop light, phone dark and phone
 light. Dialogs, expanded rows and final answers are additional captures without
@@ -84,7 +84,7 @@ To update baselines, dispatch **Container Images** on the ticket branch with
 review the `browser-comparison` artifact, and copy approved images into
 `frontend/tests/baselines/`. Commit the images in the ticket PR. Run ordinary CI
 again after the commit. The manual update never publishes application images.
-The `browser-comparison` artifact includes `visual/comparison/index.html`, captures,
+The `browser-comparison` artifact includes `visual-<project>/comparison/index.html`, captures,
 expected images and differences. CI uploads it even when a browser check fails.
 
 `frontend/tests/accessibility-exceptions.json` records existing violations by

@@ -1,6 +1,5 @@
 """One archive read serves every page until a commit reaches the graph, using synthetic graph data only."""
 import asyncio
-import gc
 import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,12 +14,36 @@ from tests.test_graph_mentions import MENTIONS, mention
 from tests.test_graph_relationships import ARCHIVE, row, rows
 
 
+class SimulatedLoop(asyncio.SelectorEventLoop):
+    """Sleeps take no real time: the clock jumps to the next timer."""
+    def __init__(self):
+        super().__init__()
+        self.now, select = 0, self._selector.select
+
+        def jump(timeout=None):
+            if timeout is None:
+                raise RuntimeError('Every task waits and no timer is left')
+            self.now += timeout
+            return select(0)
+        self._selector.select = jump
+
+    def time(self):
+        return self.now
+
+
+def simulate(scenario):
+    with asyncio.Runner(loop_factory=SimulatedLoop) as runner:
+        runner.run(scenario)
+
+
 class ArchiveReadTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = GraphStore()
         self.mentions, self.archive, self.bookmark, self.failure = MENTIONS, ARCHIVE, 'tx:1', None
         self.reads, self.waited = [], []
-        self.store.driver = MagicMock()
+        # How long the next bookmark replies and archive reads take; later ones take no time.
+        self.probe_times, self.read_times = [], []
+        self.store.driver = MagicMock(close=AsyncMock())
         self.store.driver.session.side_effect = self.session
         owner = patch.object(self.store, 'get_owner_matches', AsyncMock(return_value=('found', 'owner', [])))
         owner.start()
@@ -29,23 +52,28 @@ class ArchiveReadTests(unittest.IsolatedAsyncioTestCase):
     def session(self, bookmarks=None):
         session = AsyncMock()
         session.__aenter__.return_value = session
-        session.last_bookmarks.return_value = Bookmarks.from_raw_values([self.bookmark] if self.bookmark else [])
 
         async def run(query, **params):
             if query == 'RETURN 1':
-                if bookmarks:
+                session.last_bookmarks.return_value = Bookmarks.from_raw_values([self.bookmark] if self.bookmark else [])
+                if bookmarks is None:
+                    await asyncio.sleep(self.probe_times.pop(0) if self.probe_times else 0)
+                elif bookmarks.raw_values:
                     self.waited.append(set(bookmarks.raw_values))
                 return rows([])
             if 'MATCH (d:Document) WHERE' in query:
                 return rows([])
             self.reads.append(query)
             result = rows(self.mentions if ':MENTIONS' in query else self.archive)
-            await asyncio.sleep(0)
+            await asyncio.sleep(self.read_times.pop(0) if self.read_times else 0)
             if self.failure:
                 raise self.failure
             return result
         session.run.side_effect = run
         return session
+
+    def purge(self):
+        self.mentions, self.bookmark = [item for item in MENTIONS if item['doc_id'] != 2], 'tx:2'
 
     async def walk(self, read, key, **filters):
         pages, after = [], ''
@@ -85,16 +113,6 @@ class ArchiveReadTests(unittest.IsolatedAsyncioTestCase):
             await self.store.get_mentions()
         self.assertEqual(len(self.reads), 2)
 
-    async def test_readers_at_once_share_one_read_and_one_may_leave(self):
-        leaving = asyncio.create_task(self.store.get_mentions())
-        while not self.reads:
-            await asyncio.sleep(0)
-        others = [asyncio.create_task(self.store.get_mentions()) for _ in range(3)]
-        await asyncio.sleep(0)
-        leaving.cancel()
-        self.assertEqual({page['total'] for page in await asyncio.gather(*others)}, {5})
-        self.assertEqual(len(self.reads), 1)
-
     async def test_a_failed_read_or_a_missing_bookmark_is_not_kept(self):
         self.failure = ServiceUnavailable('down')
         with self.assertRaises(ServiceUnavailable):
@@ -106,89 +124,82 @@ class ArchiveReadTests(unittest.IsolatedAsyncioTestCase):
         self.mentions = MENTIONS
         self.assertEqual((await self.store.get_mentions())['total'], 5)
 
-    async def blocked_reader(self):
-        """A reader whose archive read started and waits; `finish(error)` ends that read with the data it started with."""
-        release, started, read = asyncio.Event(), asyncio.Event(), self.store._read_mentions
-        outcome = []
-
-        async def slow():
-            result = await read()
-            started.set()
-            await release.wait()
-            if outcome[0]:
-                raise outcome[0]
-            return result
-
-        def finish(error=None):
-            outcome.append(error)
-            release.set()
-        with patch.object(self.store, '_read_mentions', slow):
-            reader = asyncio.create_task(self.store.get_mentions())
-            await started.wait()
-        return reader, finish
-
-    async def leave(self, reader):
-        reader.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await reader
-
-    def purge(self):
-        self.mentions, self.bookmark = [item for item in MENTIONS if item['doc_id'] != 2], 'tx:2'
-
-    async def test_a_request_after_a_purge_never_joins_an_older_read(self):
-        before, finish = await self.blocked_reader()
-        self.purge()
-        after = await asyncio.wait_for(self.store.get_mentions(), 5)
-        self.assertNotIn(2, {item['doc_id'] for item in after['mentions']})
-        finish()
-        self.assertEqual((await before)['total'], 5)
-        self.assertEqual(await self.store.get_mentions(), after)
+    async def test_two_cold_readers_each_read_and_the_next_reuses(self):
+        pages = await asyncio.gather(self.store.get_mentions(), self.store.get_mentions())
+        self.assertEqual(len(self.reads), 2)
+        self.assertEqual([await self.store.get_mentions()] * 2, pages)
         self.assertEqual(len(self.reads), 2)
 
-    async def test_a_late_failure_leaves_the_newer_result(self):
-        before, finish = await self.blocked_reader()
-        self.purge()
-        after = await self.store.get_mentions()
-        finish(ServiceUnavailable('down'))
-        with self.assertRaises(ServiceUnavailable):
+    def test_a_reader_waits_only_for_its_own_read(self):
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            self.probe_times, self.read_times = [1, 1], [1000, 10]
+            slow = asyncio.create_task(self.store.get_mentions())
+            await asyncio.sleep(5)
+            started = loop.time()
+            second = asyncio.create_task(self.store.get_mentions())
+            await asyncio.sleep(5)
+            self.purge()
+            self.assertEqual((await second)['total'], 5)  # it began before the purge
+            self.assertLessEqual(loop.time() - started, 1 + 10)
+            await slow
+        simulate(scenario())
+
+    def test_a_request_after_a_purge_never_returns_purged_data(self):
+        async def scenario():
+            self.read_times = [100, 1]
+            before = asyncio.create_task(self.store.get_mentions())
+            await asyncio.sleep(5)
+            self.purge()
+            after = await self.store.get_mentions()
+            self.assertNotIn(2, {item['doc_id'] for item in after['mentions']})
+            self.assertEqual((await before)['total'], 5)
+            # The older reader finished last and left the newer result in place.
+            self.assertEqual(await self.store.get_mentions(), after)
+            self.assertEqual(len(self.reads), 2)
+        simulate(scenario())
+
+    def test_a_delayed_older_bookmark_leaves_the_newer_result(self):
+        async def scenario():
+            self.probe_times = [100]
+            before = asyncio.create_task(self.store.get_mentions())
+            await asyncio.sleep(5)
+            self.purge()
+            after = await self.store.get_mentions()
             await before
-        self.assertEqual(await self.store.get_mentions(), after)
-        self.assertEqual(len(self.reads), 2)
+            self.assertEqual(await self.store.get_mentions(), after)
+            self.assertEqual(len(self.reads), 2)
+        simulate(scenario())
 
-    async def test_close_ends_every_read_before_the_driver(self):
-        ended, read = [], self.store._read_mentions
-        started = asyncio.Event()
-
-        async def slow():
-            await read()
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                await asyncio.sleep(0)
-                ended.append('read')
-        self.store.driver.close = AsyncMock(side_effect=lambda: ended.append('driver'))
-        with patch.object(self.store, '_read_mentions', slow):
-            for bookmark in ('tx:1', 'tx:2'):  # the second read supersedes the first
-                self.bookmark = bookmark
-                started.clear()
+    def test_commits_during_reads_are_read_again(self):
+        async def scenario():
+            for commit in range(2, 7):
+                self.bookmark, self.read_times = f'tx:before {commit}', [10]
                 reader = asyncio.create_task(self.store.get_mentions())
-                await started.wait()
-                await self.leave(reader)
-            await self.store.close()
-        self.assertEqual(ended, ['read', 'read', 'driver'])
+                await asyncio.sleep(5)
+                self.mentions, self.bookmark = self.mentions + [mention(commit * 100, 'a')], f'tx:{commit}'
+                await reader
+                self.assertEqual((await self.store.get_mentions())['total'], 5 + commit - 1)
+            self.assertEqual(len(self.reads), 10)
+        simulate(scenario())
 
-    async def test_a_failure_after_every_reader_left_is_not_logged(self):
-        logged = []
-        asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context['message']))
-        reader, finish = await self.blocked_reader()
-        await self.leave(reader)
-        finish(ServiceUnavailable('down'))
-        for _ in range(5):
-            await asyncio.sleep(0)
-        gc.collect()
-        self.assertEqual(logged, [])
-        self.assertEqual((await self.store.get_mentions())['total'], 5)
+    def test_cancelled_readers_leave_no_task(self):
+        async def scenario():
+            for commit in range(40):
+                self.bookmark, self.read_times = f'tx:{commit}', [1000]
+                reader = asyncio.create_task(self.store.get_mentions())
+                await asyncio.sleep(1)
+                reader.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await reader
+            self.assertEqual(len(self.reads), 40)
+            self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+        simulate(scenario())
+
+    async def test_close_drops_the_kept_results(self):
+        await self.store.get_mentions()
+        await self.store.close()
+        self.assertEqual(self.store._kept, {})
 
 
 TEST_URI = os.environ.get('NEO4J_TEST_URI', '')

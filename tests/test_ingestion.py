@@ -326,6 +326,43 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.paperless.get_all_documents = real.get_all_documents
         return listings
 
+    async def test_a_sync_and_a_freshness_scan_list_the_archive_in_the_same_large_pages(self):
+        from app import main
+        self.paperless.documents = {i: document(i) for i in range(1, 1001)}
+        for doc_id, doc in self.paperless.documents.items():
+            self.existing(doc_id)
+            self.embeddings.fingerprints[doc_id] = PaperlessClient.ingestion_fingerprint(doc)
+        self.embeddings.last_sync = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.graph.get_counts = AsyncMock(return_value={'documents': 1000})
+        docs = list(self.paperless.documents.values())
+        for cap, requests in ((100000, 4), (100, 10)):  # Paperless-ngx's own limit, then a server that allows less
+            asked = []
+
+            def listing(request):
+                size, page = (int(request.url.params[key]) for key in ('page_size', 'page'))
+                asked.append(size)
+                size = min(size, cap)
+                return httpx.Response(200, json={'results': docs[(page - 1) * size:page * size],
+                                                 'next': 'more' if page * size < len(docs) else None})
+
+            real = PaperlessClient()
+            real._client = httpx.AsyncClient(transport=httpx.MockTransport(listing))
+            self.paperless.get_all_documents = real.get_all_documents
+            with self.subTest(cap=cap), patch.object(main, 'paperless_client', self.paperless), \
+                 patch.object(main, 'graph_store', self.graph), \
+                 patch.object(main, 'embeddings_store', self.embeddings), \
+                 patch.object(main, '_freshness_cache', None), patch.object(main, '_freshness_cache_at', 0):
+                self.assertEqual([doc['id'] for doc in await real.get_all_documents()], list(range(1, 1001)))
+                self.assertEqual(asked, [250] * requests)
+                asked.clear()
+                result = await pipeline.sync_documents()
+                self.assertEqual((result['total'], result['deleted'], result['errors']), (0, 0, 0))
+                self.assertEqual(asked, [250] * requests)
+                asked.clear()
+                snapshot = await main._freshness_snapshot(force=True)
+                self.assertEqual((snapshot['paperless_documents'], snapshot['stale']), (1000, False))
+                self.assertEqual(asked, [250] * requests)
+
     async def test_one_full_listing_selects_the_changed_documents(self):
         self.embeddings.last_sync = datetime(2026, 8, 1, tzinfo=timezone.utc)
         old, new = '2026-02-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00'
@@ -345,7 +382,7 @@ class IngestionTests(unittest.IsolatedAsyncioTestCase):
         self.embeddings.hashes[5] = 'old'
         listings = self.serve_listing()
         result = await pipeline.sync_documents()
-        self.assertEqual(listings, [{'ordering': '-modified', 'page': '1', 'page_size': '50'}])
+        self.assertEqual(listings, [{'ordering': '-modified', 'page': '1', 'page_size': '250'}])
         by_doc = {r['doc_id']: r['status'] for r in result['results']}
         self.assertEqual(by_doc, {2: 'processed', 4: 'skipped', 3: 'processed', 5: 'processed'})
         self.assertEqual((result['total'], result['held'], result['deleted']), (4, 1, 2))

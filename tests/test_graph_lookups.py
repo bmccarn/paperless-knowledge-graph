@@ -19,7 +19,7 @@ from app.record_names import RECORD_LABELS
 TEST_URI = os.environ.get('NEO4J_TEST_URI', '')
 P = 'graph-lookup-test-'
 DOC = 953000001
-FILLER = 1000  # Persons, and as many Organizations; a statement with fewer hits scanned neither label
+FILLER = 1000  # linked pairs of a Person and an Organization; a statement with fewer hits scanned nothing
 
 
 class LabelCoverageTests(unittest.TestCase):
@@ -68,7 +68,7 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
                    (old)-[:RELATED_TO {source_doc: $doc}]->(a),
                    (:Document {uuid: $p + 'both', paperless_id: $doc + 1})-[:SIGNED_BY {source_doc: $doc}]->(b)
             WITH a UNWIND range(1, $filler) AS i
-            CREATE (:Person {uuid: $p + 'person-' + toString(i)}), (:Organization {uuid: $p + 'org-' + toString(i)})''', filler=FILLER)
+            CREATE (:Person {uuid: $p + 'person-' + toString(i)})-[:WORKS_FOR]->(:Organization {uuid: $p + 'org-' + toString(i)})''', filler=FILLER)
 
     async def drop_new(self, constraints, indexes):
         for kind, before in (('CONSTRAINT', constraints), ('INDEX', indexes)):
@@ -108,7 +108,7 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
         a, b, doc, store = P + 'a', P + 'b', f'doc-{DOC}', self.store
         calls = {
             'node': store.get_node(a), 'document': store.get_node(doc), 'numeric': store.get_node(str(DOC)),
-            'fields': store.get_node_fields([a, b, doc]), 'name': store.get_entity_name(a),
+            'fields': store.get_node_fields([a, b, doc]), 'name': store.get_entity_name(a), 'missing name': store.get_entity_name(P + 'none'),
             'link': store.get_link(a, 'WORKS_FOR', b), 'document link': store.get_link(doc, 'MENTIONS', a),
             'among': store.get_links_among([a, b]), 'neighbors': store.get_neighbors(a, 1),
             'neighbors without APOC': store._get_neighbors_no_apoc(doc, 1),
@@ -123,10 +123,11 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=name):
                 self.assertNotIn(True, await self.scans(call))
 
-    async def test_purge_scans_nodes_only_for_support_without_an_edge(self):
+    async def test_purge_scans_only_for_support_away_from_the_document(self):
         await self.query("CREATE (:Event {uuid: $p + 'unlinked', source_doc_ids: [$doc]})")
         hits = await self.scans(self.store.delete_document_graph(DOC))
-        self.assertEqual(hits.count(True), 1)
+        # One relationship scan for support between two entities, one node scan for support without an edge.
+        self.assertEqual(hits.count(True), 2)
         self.assertEqual(await self.query("MATCH (n {uuid: $p + 'unlinked'}) RETURN n"), [])
 
     async def test_a_missing_id_still_scans_for_a_legacy_node(self):
@@ -173,7 +174,8 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.query('''MATCH (x)-[r]->(y) WHERE type(r) IN ['ISSUED_BY', 'OWNS'] AND x.uuid STARTS WITH $p
             OR type(r) = 'MENTIONS' AND y.uuid = $p + 'b' RETURN type(r) AS type, r.source_doc_ids AS docs ORDER BY type''')
         self.assertEqual(rows, [{'type': kind, 'docs': [DOC]} for kind in ('ISSUED_BY', 'MENTIONS', 'OWNS')])
-        for start, label in ((b, 'Document'), (str(DOC), 'Person'), (P + 'none', 'Person'), ('doc-953999999', 'Document')):
+        # A Document's uuid is not an endpoint id: the pipeline passes its paperless_id.
+        for start, label in ((P + 'old', 'Document'), (b, 'Document'), (str(DOC), 'Person'), (P + 'none', 'Person'), ('doc-953999999', 'Document')):
             with self.subTest(start=start, label=label), self.assertRaisesRegex(ValueError, 'endpoints do not exist'):
                 await create(start, label, b, 'Organization', 'KNOWS', {'source_doc': DOC})
 

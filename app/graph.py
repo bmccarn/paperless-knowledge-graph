@@ -75,6 +75,7 @@ def _find_nodes(name: str, where: str) -> str:
     An early version wrote Document nodes with a uuid, which no constraint covers. When the
     constraints give fewer nodes than ids, `where` therefore runs on every node.
     """
+    # shortcut: two nodes with one uuid hide another id's miss; match per id if a uuid ever repeats across labels.
     return f"""WITH COLLECT {{
                     MATCH ({name}:{_ENTITY}) WHERE {name}.uuid IN $uuids RETURN {name}
                     UNION

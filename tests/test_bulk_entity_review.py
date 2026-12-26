@@ -292,6 +292,15 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report, await every_pair(store, rows))
                 self.assertEqual((report["total_skipped"], key.call_count), (66, 1))  # only the covering veto's saved name
 
+    async def test_no_later_veto_is_matched_once_one_veto_covers_every_pair(self):
+        nodes = [{**plain(at), "entity_type": "Organization", "aliases": ["Shared Alias"]} for at in range(12)]
+        shared = {**saved("Shared Alias"), "type": "Organization"}
+        store = Store(nodes, [split(at, shared, shared) for at in range(50)])
+        with patch.object(entity_policy, "name_key", wraps=name_key) as key:
+            report, decisions = await grouped(store)
+        self.assertEqual(report, await every_pair(store, decisions))
+        self.assertEqual((report["total_skipped"], key.call_count), (66, 2))  # the saved name of each side of the first veto
+
     async def test_only_malformed_data_compares_every_pair(self):
         nodes = [plain(at) for at in range(3)]
         legacy = {key: value for key, value in saved("Person 0").items() if key != "canonical_name"}  # as first written
@@ -351,6 +360,11 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GroupSizeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_small_group_builds_identities_only_to_compare_pairs(self):
+        with patch.object(module, "entity_identity", wraps=entity_identity) as identity:
+            await grouped(Store([plain(at) for at in range(11)]))
+        self.assertEqual(identity.call_count, 11 * 10)  # two for each pair
+
     async def test_a_small_group_compares_every_pair_and_a_larger_one_uses_the_index(self):
         for size in (11, 12, 13):
             reasons = set()

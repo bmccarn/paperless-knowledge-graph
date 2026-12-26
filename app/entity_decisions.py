@@ -182,6 +182,9 @@ def prohibited_partners(identities: list[dict], keys: list[str], decisions: list
             break  # every pair is prohibited already
         a, b = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
         left, right = matching(row.get("left_uuid"), a, b), matching(row.get("right_uuid"), b, a)
+        if len(left) == len(right) == len(identities):
+            unresolved = left  # this veto alone prohibits every pair
+            break
         if _is_unresolved(row):
             unresolved |= (left if a else set()) | (right if b else set())
         if left and right:

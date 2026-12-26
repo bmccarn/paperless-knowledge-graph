@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # The legal forms name_key writes in short, and the one it only strips of punctuation: a key word that may not be in the raw name.
 LEGAL_FORMS = frozenset({"inc", "corp", "ltd", "llc", "llp", "plc"})
 
-# Checking every veto first costs more than the few pairs of a small group: with 10,000 vetoes, up to 120 ms more at 2 nodes, 60 ms at 12.
+# Checking every veto first costs more than the few pairs of a small group: with 10,000 vetoes, up to 120 ms more at 2 nodes, 72 ms at 12.
 INDEX_FROM_NODES = 12
 
 
@@ -47,11 +47,12 @@ def _every_pair(nodes: list[dict], kind: str, decisions: list[dict]) -> list[dic
 def _review_pairs(nodes: list[dict], kind: str, decisions: list[dict]) -> list[dict]:
     """Every pair of nodes that shares a name key or that a veto prohibits, in node order."""
     # shortcut: the report lists every pair, so one name on 2,000 nodes is 2M rows; cap or page it if archives reach that
+    if len(nodes) < INDEX_FROM_NODES:
+        return _every_pair(nodes, kind, decisions)
     try:
         identities = [entity_identity(node) for node in nodes]
         keys = [name_key(identity["canonical_name"], kind) for identity in identities]
-        use_index = (len(nodes) >= INDEX_FROM_NODES
-                     and all("properties" not in node and node.get("entity_type") == kind for node in nodes)
+        use_index = (all("properties" not in node and node.get("entity_type") == kind for node in nodes)
                      and indexable(identities, keys, decisions))
     except Exception:  # comparing every pair raises the same error, unless no comparison reaches it
         use_index = False

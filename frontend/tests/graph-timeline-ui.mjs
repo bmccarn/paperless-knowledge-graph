@@ -64,7 +64,13 @@ try {
   assert.equal(await page.getByRole('region', { name: /^Evidence ·/ }).locator('a[data-marked]').count(), 1, 'Clicked source stays highlighted after blur and mouse leave');
   await page.goto(`${base}/graph?focus=nb-rowan&view=timeline`);
   await page.getByRole('region', { name: 'Timeline of Rowan Vale', exact: true }).waitFor();
+  // Marks draw at a default width until the ResizeObserver applies the chart width.
+  const chartSettled = () => page.waitForFunction(() => {
+    const axis = document.querySelector('[data-timeline-desktop] svg[role="img"]');
+    return axis && Math.abs(axis.viewBox.baseVal.width - axis.getBoundingClientRect().width) < 1;
+  });
   const olderMark = page.locator('[data-document-ids="9030"]');
+  await chartSettled();
   const olderBox = await olderMark.boundingBox();
   await olderMark.click({ position: { x: olderBox.width / 2 + 2, y: olderBox.height / 2 } });
   const olderChip = page.getByRole('region', { name: /^Evidence ·/ }).locator('a[data-document-id="9030"][data-marked]');
@@ -104,6 +110,7 @@ try {
   await page.goto(`${base}/graph?focus=nb-timeline&view=timeline`);
   await timeline.waitFor();
   const upperMark = timeline.locator(`[data-timeline-link="${party.key}"] [data-document-ids="${party.records[0].doc_id}"]`);
+  await chartSettled();
   const upperBox = await upperMark.boundingBox();
   await upperMark.click({ position: { x: upperBox.width / 2, y: upperBox.height / 2 + 2 } });
   await page.waitForURL(url => url.searchParams.get('sel') === party.key);

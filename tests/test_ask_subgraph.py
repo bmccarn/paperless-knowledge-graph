@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlparse
 
 from neo4j import AsyncGraphDatabase
@@ -117,10 +118,14 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
         await self.run_query("MATCH (n:AskExpansion) DETACH DELETE n")
         self.addAsyncCleanup(self.run_query, "MATCH (n:AskExpansion) DETACH DELETE n")
         # `twin` has 300 identical parallel links in front of others; `hub` alone exceeds both caps.
+        # `dense` fills the link cap with two nodes; `star` fills the node cap with 60 links.
         await self.run_query('''
-            CREATE (hub:AskExpansion {uuid: 'ax-hub'}), (twin:AskExpansion {uuid: 'ax-twin'}),
+            CREATE (dense:AskExpansion {uuid: 'ax-dense'}), (other:AskExpansion {uuid: 'ax-other'}),
+                   (star:AskExpansion {uuid: 'ax-star'}), (hub:AskExpansion {uuid: 'ax-hub'}), (twin:AskExpansion {uuid: 'ax-twin'}),
                    (pair:AskExpansion {uuid: 'ax-pair'}), (:AskExpansion {uuid: 'ax-alone'}),
                    (loop:AskExpansion {uuid: 'ax-loop'}), (loop)-[:RELATED_TO]->(loop)
+            FOREACH (i IN range(1, 120) | CREATE (dense)-[:RELATED_TO {weight: i}]->(other))
+            FOREACH (i IN range(1, 60) | CREATE (star)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-s' + i}))
             FOREACH (i IN range(1, 20) | CREATE (twin)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-t' + i}))
             FOREACH (i IN range(1, 300) | CREATE (twin)-[:RELATED_TO {weight: 1}]->(pair))
             FOREACH (i IN range(1, 90) | CREATE (hub)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-h' + i})
@@ -133,13 +138,19 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
     async def test_capped_expansion_equals_the_start_of_a_full_one(self):
         cases = [(['ax-hub'], 3), (['ax-twin'], 3), (['ax-twin', 'ax-hub'], 3), (['ax-pair', 'ax-twin'], 2),
                  (['ax-t1', 'ax-t2', 'ax-h1', 'ax-h2'], 3), (['ax-h1', 'ax-h1', 'ax-unknown', 'ax-alone'], 1),
-                 (['ax-loop', 'ax-hub'], 1)]
+                 (['ax-loop', 'ax-hub'], 1), (['ax-dense', 'ax-star'], 3), (['ax-star', 'ax-hub'], 3)]
         for uuids, depth in cases:
             with self.subTest(uuids=uuids, depth=depth):
                 full = (await self.run_query(FULL_EXPANSION, uuids=uuids, depth=depth))[0]
                 expected = {'nodes': full['nodes'][:50], 'relationships': full['relationships'][:100]}
                 self.assertEqual(json.dumps(await self.store.get_subgraph(uuids, depth), sort_keys=True),
                                  json.dumps(expected, sort_keys=True))
+
+    async def test_seeds_without_links_use_the_fallback_result(self):
+        fallback = {'nodes': [{'props': {'uuid': 'fallback'}}], 'relationships': [{'type': 'FALLBACK'}]}
+        with patch.object(self.store, '_get_subgraph_no_apoc', AsyncMock(return_value=fallback)) as query:
+            self.assertEqual(await self.store.get_subgraph(['ax-alone'], 3), fallback)
+        query.assert_awaited_once_with(['ax-alone'], 3)
 
     async def test_seeds_without_links_return_an_empty_graph(self):
         for uuids in (['ax-alone'], ['ax-unknown']):

@@ -272,30 +272,14 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
             rows = await session.run("MATCH (:Document {paperless_id: $doc})-[:LOCATED_AT]->(a:Address) RETURN properties(a) AS props", doc=DOC)
             return result, [row["props"] for row in await rows.data()]
 
-    async def test_a_split_on_a_list_address_does_not_break_other_addresses(self):
-        result, (address,) = await self.ingest_property(["12 Wharf Rd, Calder Bay 01234"])
-        self.assertEqual(result["status"], "processed")
-        self.assertEqual((address["full_address"], address["display_name"]), ("12 Wharf Rd, Calder Bay 01234",) * 2)
-        resolver = resolver_module.EntityResolver()
-        other = await self.graph.create_node("Address", {"full_address": "9 Pier St, Calder Bay 01234"})
-        try:
-            row = await resolver.record_decision(address["uuid"], other, "split", review_method="entity_review_api")
-            self.assertEqual({row["left_identity"]["canonical_name"], row["right_identity"]["canonical_name"]},
-                             {"12 Wharf Rd, Calder Bay 01234", "9 Pier St, Calder Bay 01234"})
-            # Two unrelated copies of a third address: the gate compares them with the recorded split.
-            left = await self.graph.create_node("Address", {"full_address": "14 Larkspur Ct, Springfield, IL 62701"})
-            right = await self.graph.create_node("Address", {"full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
-            self.assertEqual((await resolver.auto_merge_check(left, right))["blocker"], "")
-        finally:
-            async with self.store.pool.acquire() as conn:
-                await conn.execute("DELETE FROM entity_review_decisions WHERE starts_with(left_uuid, $1)", self.prefix)
-
-    async def test_an_address_that_is_not_one_text_is_left_out_and_the_document_completes(self):
-        for value in ({"street": "12 Wharf Rd", "city": "Calder Bay"}, ["12 Wharf Rd", None], ["12 Wharf Rd", "Unit 4"], [["12 Wharf Rd"]], True):
+    async def test_an_address_that_is_not_text_is_left_out_and_the_document_completes(self):
+        for value in ({"street": "12 Wharf Rd", "city": "Calder Bay"}, ["12 Wharf Rd"], ["12 Wharf Rd", None], ["12 Wharf Rd", "Unit 4"], [["12 Wharf Rd"]], True):
             with self.subTest(value=value):
                 result, rows = await self.ingest_property(value)
                 self.assertEqual((result["status"], rows), ("processed", []), result)
                 self.assertIsNotNone(await self.store.get_doc_hash(DOC))
+        text = "  12  Wharf Rd,\n Calder Bay 01234 "
+        self.assertEqual([row["full_address"] for row in (await self.ingest_property(text))[1]], [text])
 
     async def vector_rows(self):
         async with self.store.pool.acquire() as conn:

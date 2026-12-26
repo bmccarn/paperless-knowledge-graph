@@ -423,6 +423,7 @@ class IngestedAddressAutoMergeTests(unittest.IsolatedAsyncioTestCase):
     async def ingest_and_run(self, values, mode):
         self.graph.nodes.clear()
         self.decisions.rows.clear()
+        self.agent.review_entity_candidate.reset_mock()
         for doc_id, value in enumerate(values, 1):
             await pipeline._process_property(doc_id, str(doc_id), {"property_address": value}, {"source_doc": doc_id})
         nodes = [copy.deepcopy(item) for item in self.graph.nodes.values()]
@@ -440,10 +441,18 @@ class IngestedAddressAutoMergeTests(unittest.IsolatedAsyncioTestCase):
             source = f"Property: {self.BUILDING}."
             return validate_metadata({"metadata": {"property_address": [self.BUILDING, unit]},
                                       "evidence": [{"path": "property_address.0", "quote": source}]}, source, 0, [])[0]["property_address"]
+
+        def windows(unit):  # window two reads the whole address as a string, but its quote omits the unit
+            source, results = f"Property: {self.BUILDING}.", []
+            for value, path in (([self.BUILDING], "property_address.0"), (f"{self.BUILDING} {unit}", "property_address")):
+                results.append(validate_metadata({"metadata": {"property_address": value},
+                                                  "evidence": [{"path": path, "quote": source}]}, source, 0, []))
+            return reconcile_metadata(results)[0]["property_address"]
+        self.assertEqual(windows("Unit 2"), [self.BUILDING])
         self.assertEqual(conflict("2"), {"street": self.BUILDING, "unit": None})
         self.assertEqual(unquoted("Unit 2"), [self.BUILDING, None])
         cases = {"parts": ([self.BUILDING, "Unit 2"], [self.BUILDING, "Unit 3"]), "conflict": (conflict("2"), conflict("3")),
-                 "unquoted": (unquoted("Unit 2"), unquoted("Unit 3")), "part and whole": ([self.BUILDING, "Unit 2"], self.BUILDING),
+                 "windows": (windows("Unit 2"), windows("Unit 3")), "unquoted": (unquoted("Unit 2"), unquoted("Unit 3")), "part and whole": ([self.BUILDING, "Unit 2"], self.BUILDING),
                  "boolean": (True, True), "number": (-1234, -1234)}
         for mode in ("shadow", "on"):
             for name, values in cases.items():
@@ -454,10 +463,10 @@ class IngestedAddressAutoMergeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((report["would_auto_merge"], report["auto_merged"], self.decisions.rows), (0, 0, []))
                     self.agent.review_entity_candidate.assert_not_awaited()
 
-    async def test_one_complete_text_still_matches(self):
+    async def test_text_addresses_still_match(self):
         for mode, counts, left in (("shadow", (1, 0), 2), ("on", (0, 1), 1)):
             with self.subTest(mode=mode):
-                keys, checks, report = await self.ingest_and_run((self.BUILDING, ["81 WREN ROAD WELLS ME 04090"]), mode)
+                keys, checks, report = await self.ingest_and_run((self.BUILDING, "81 WREN ROAD WELLS ME 04090"), mode)
                 self.assertEqual((keys, checks), (["81 wren rd wells me 04090"] * 2, [""]))
                 self.assertEqual((report["would_auto_merge"], report["auto_merged"]), counts)
                 self.assertEqual(len(self.graph.nodes), left)

@@ -289,17 +289,17 @@ class PipelineContractTests(unittest.IsolatedAsyncioTestCase):
                 await pipeline._process_extraction(106, "106", doc_type, dict(metadata))
                 self.assertIn(relation, [call[4] for call in self.graph.calls])
 
-    async def test_property_address_is_stored_only_from_one_text(self):
+    async def test_property_address_is_stored_only_from_text(self):
         address = "12 Wharf Rd, Calder Bay 01234"
         cases = [  # model value, stored full_address (None: no Address node), logs a warning
             *((text, text, False) for text in (address, "  12  Wharf Rd,\n Calder Bay 01234 ", "5 Rue de l\u2019E\u0301glise, Zürich")),
-            ([address], address, False), ([address, address], address, False), ([f" {address} "], f" {address} ", False),
             *((value, None, True) for value in (
+                [address], [address, address], ["N/A"], [None], [0], [[]], [{}], 0, False,
                 [address, None], [None, address], [address, ""], [address, "9 Pier St, Calder Bay 01234"], ["12 Wharf Rd", "Unit 4"],
                 ["N/A", address], [[address]], [["12 Wharf Rd", "Unit 4"], "Calder Bay 01234"], [address, 5],
                 {"street": "12 Wharf Rd", "city": "Calder Bay"}, {"street": address, "unit": None}, [{"street": address}],
                 True, [True], 1200, -1234, 12.5)),
-            *((value, None, False) for value in (False, None, "", "  ", "N/A", "Unknown", ["N/A"], [], [None], {})),
+            *((value, None, False) for value in (None, "", "  ", "N/A", "Unknown", [], {})),
         ]
         for value, expected, warned in cases:
             with self.subTest(value=value), patch.object(self.graph, "create_node", AsyncMock(return_value="a")) as create_node, \

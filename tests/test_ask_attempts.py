@@ -147,6 +147,16 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_after_acceptance_survives_disconnect_and_reports_success(self):
         conv_id, submission = await self.conversation(), uuid.uuid4()
         self.engine.hold_before_status = True
+        save_step, later_step_saved = conversations.set_attempt_step, asyncio.Event()
+
+        async def signal_when_saved(attempt_id, step):
+            await save_step(attempt_id, step)
+            if step == LATER_STEP:
+                later_step_saved.set()
+
+        saving = patch.object(conversations, "set_attempt_step", signal_when_saved)
+        saving.start()
+        self.addCleanup(saving.stop)
         request = asyncio.create_task(self.client.post("/query/stream", json=self.body(conv_id, submission, mode="quick")))
         await asyncio.wait_for(self.engine.before_first_status.wait(), 2)
         starting = (await self.status(conv_id)).json()
@@ -162,6 +172,8 @@ class AskAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.engine.release.set()
         await asyncio.wait_for(self.engine.started.wait(), 2)
         self.engine.release.clear()
+        # Step writes run in the background, so the query can start before its step is saved.
+        await asyncio.wait_for(later_step_saved.wait(), 2)
         running = (await self.status(conv_id, submission)).json()
         self.assertEqual(running["step"], LATER_STEP)
         self.assertEqual(running["started_at"], starting["started_at"])

@@ -180,6 +180,40 @@ class Neo4jLookupTests(unittest.IsolatedAsyncioTestCase):
                          {'source_doc_ids': [DOC], 'identity_hints': ['hint'], 'aliases': ['active', 'revoked'], 'review_anchor': True})
         self.assertIn('KNOWS', [link['rel_type'] for link in node['relationships']])
 
+    async def test_paths_ignore_an_entity_that_took_a_deleted_ends_element_id(self):
+        """An end is deleted after its lookup, and a stranger linked to the other end takes its element id.
+
+        Neo4j decides when to reuse an id, so the hook hands the stranger's id to the search instead.
+        """
+        a, b = P + 'a', P + 'b'
+        real, state = neo4j.AsyncSession.run, {}
+
+        def swap(value):
+            return [state['new'] if item == state['old'] else item for item in value] if isinstance(value, list) else value
+
+        async def run(session, query, parameters=None, **values):
+            if 'MATCH p =' in getattr(query, 'text', query):
+                if not state:
+                    row, = await self.query('''MATCH (a {uuid: $p + 'a'}), (b {uuid: $p + 'b'})
+                        CREATE (new:Person {uuid: $p + 'stranger', name: 'Stranger'})-[:WORKS_FOR {source_doc: $doc}]->(b)
+                        WITH a, elementId(a) AS old, elementId(new) AS new DETACH DELETE a RETURN old, new''')
+                    state.update(row)
+                values = {key: swap(value) for key, value in values.items()}
+            return await real(session, query, parameters, **values)
+
+        for ends in ((a, b), (b, a)):
+            with self.subTest(ends=ends):
+                state.clear()
+                await self.query("MATCH (n {uuid: $p + 'stranger'}) DETACH DELETE n")
+                await self.query('''MERGE (a:Person {uuid: $p + 'a'}) WITH a MATCH (b:Organization {uuid: $p + 'b'})
+                                    MERGE (a)-[:WORKS_FOR]->(b)''')
+                # The original query() goes through the hook too, but only the path statement triggers it.
+                with patch.object(neo4j.AsyncSession, 'run', run):
+                    result = await self.store.find_paths(*ends, max_len=2, k=5, exclude=[], allow_inferred=True, owner=None, timeout=20)
+                self.assertTrue(state, 'the hook did not run')
+                self.assertEqual(result['paths'], [])
+                self.assertNotIn(P + 'stranger', result['nodes'])
+
     async def test_entity_operations_still_refuse_a_document(self):
         old, a = P + 'old', P + 'a'
         self.assertIsNone(await self.store.get_entity_name(old))

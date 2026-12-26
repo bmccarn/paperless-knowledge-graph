@@ -1717,8 +1717,9 @@ class GraphStore:
                 allowed = " AND ".join(f"all(r IN {leg} WHERE {step})" for leg in legs)
                 # Send support once per distinct key, including parallel edges pruned by the filter.
                 result = await session.run(Query(f"""
-                    MATCH (a) WHERE elementId(a) IN $a
-                    MATCH (b) WHERE elementId(b) IN $b
+                    // Neo4j can reuse the element id of a node deleted since the lookup, so check the uuid too.
+                    MATCH (a) WHERE elementId(a) IN $a_ids AND a.uuid = $a
+                    MATCH (b) WHERE elementId(b) IN $b_ids AND b.uuid = $b
                     MATCH p = {pattern}
                     WHERE {allowed}
                       AND all(x IN nodes(p) WHERE NOT x:Document AND x.uuid IS NOT NULL AND NOT x.uuid IN $exclude)
@@ -1738,7 +1739,7 @@ class GraphStore:
                         RETURN {{source: source.uuid, type: kind, target: target.uuid,
                                 props: r {{ .support_records, .source_doc, .source_doc_ids, .inferred, .implied, .weight }}}} AS link
                     }} AS edges
-                    """, timeout=timeout), a=end_ids[a], b=end_ids[b], evidence=EVIDENCE_TYPES,
+                    """, timeout=timeout), a=a, b=b, a_ids=end_ids[a], b_ids=end_ids[b], evidence=EVIDENCE_TYPES,
                     exclude=list(exclude), remaining=PATH_CANDIDATES - checked)
                 row = await result.single()
                 checked += len(row["paths"])

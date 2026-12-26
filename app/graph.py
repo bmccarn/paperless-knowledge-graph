@@ -1325,14 +1325,14 @@ class GraphStore:
             # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
             merged = {}
             async for row in result:
-                key = f"{row['source']}~{row['type']}~{row['target']}"
-                _collect_link(merged, key, row, row["props"])
+                # One unpacking per row: looking up each field by name made a cold read slower.
+                source, target, rel_type, props, *ends = row.values()
+                _collect_link(merged, f"{source}~{rel_type}~{target}", (source, target, rel_type, *ends), props)
         relationships, names = [], {}
         fingerprint = hashlib.sha256(json.dumps(owner).encode())
         for key in sorted(merged):
             row, props = merged.pop(key)
-            # One unpacking per row: looking up each field by name made a cold read slower.
-            source, target, rel_type, _, source_label, source_name, target_label, target_name = row.values()
+            source, target, rel_type, source_label, source_name, target_label, target_name = row
             records = support_records(props)
             state = link_support(props, records=records)
             evidence = tuple((doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items()))

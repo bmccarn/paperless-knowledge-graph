@@ -155,8 +155,11 @@ try {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.goto(`${base}/graph?focus=nb-unnamed${width === 390 ? '&tab=graph' : ''}`);
     // On phone the Graph tab holds the view selector, and the Evidence tab lists the documents.
-    if (width === 390) await page.getByRole('button', { name: 'View: Focus', exact: true }).click();
-    else await page.getByRole('heading', { name: 'Evidence · 2 documents', exact: true }).waitFor();
+    if (width === 390) {
+      await page.getByRole('button', { name: 'View: Focus', exact: true }).click();
+      // The tabs render with the summary. The open sheet hides them from the accessibility tree.
+      await page.getByRole('tab', { name: 'Evidence 2', exact: true, includeHidden: true }).waitFor();
+    } else await page.getByRole('heading', { name: 'Evidence · 2 documents', exact: true }).waitFor();
     const choice = (width === 390 ? page.getByRole('dialog', { name: 'View', exact: true }) : page.getByRole('toolbar', { name: 'View', exact: true })).getByRole('button', { name: width === 390 ? /^Timeline/ : 'Timeline', exact: width !== 390 });
     assert.equal(await choice.getAttribute('aria-disabled'), null, 'An unnamed focus enables Timeline');
     await choice.click();

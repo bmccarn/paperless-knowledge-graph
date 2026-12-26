@@ -290,13 +290,12 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
             async with self.store.pool.acquire() as conn:
                 await conn.execute("DELETE FROM entity_review_decisions WHERE starts_with(left_uuid, $1)", self.prefix)
 
-    async def test_a_structured_or_partly_unquoted_address_does_not_fail_the_document(self):
-        for value, expected in (({"street": "12 Wharf Rd", "city": "Calder Bay"}, "12 Wharf Rd Calder Bay"),
-                                (["12 Wharf Rd", None], "12 Wharf Rd")):
+    async def test_an_address_that_is_not_one_text_is_left_out_and_the_document_completes(self):
+        for value in ({"street": "12 Wharf Rd", "city": "Calder Bay"}, ["12 Wharf Rd", None], ["12 Wharf Rd", "Unit 4"], [["12 Wharf Rd"]], True):
             with self.subTest(value=value):
                 result, rows = await self.ingest_property(value)
-                self.assertEqual(result["status"], "processed", result)
-                self.assertEqual([row["full_address"] for row in rows], [expected])
+                self.assertEqual((result["status"], rows), ("processed", []), result)
+                self.assertIsNotNone(await self.store.get_doc_hash(DOC))
 
     async def vector_rows(self):
         async with self.store.pool.acquire() as conn:

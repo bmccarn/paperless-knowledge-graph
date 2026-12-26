@@ -11,7 +11,9 @@ configure_test_environment()
 
 from app import entity_resolver as resolver_module
 from app import entity_steward as steward_module
+from app import pipeline
 from app.entity_policy import AUTO_MERGE_REVIEW_METHOD, address_key, auto_merge_blocker, auto_merge_key, auto_merge_survivor
+from app.extraction_evidence import reconcile_metadata, validate_metadata
 from tests.test_entity_decisions import MemoryDecisions, MemoryGraph
 
 
@@ -397,6 +399,68 @@ class ResolverAutoMergeTests(unittest.IsolatedAsyncioTestCase):
         statuses = {row["decision"]: row["identity_status"] for row in self.decisions.rows}
         self.assertEqual(statuses, {"auto_merged": "reverted", "split": "active"})
         self.assertEqual(set(self.graph.nodes), {"a", "b"})
+
+
+class IngestedAddressAutoMergeTests(unittest.IsolatedAsyncioTestCase):
+    """Ingestion, the real resolver and the steward together: an incomplete address must never match another unit."""
+    BUILDING = "81 Wren Rd, Wells ME 04090"
+
+    async def asyncSetUp(self):
+        self.graph, self.decisions = MemoryGraph(), MemoryDecisions()
+        self.graph.review_store = self.decisions
+        self.graph.get_entity_review_candidates = AsyncMock(return_value=[])
+        self.agent = SimpleNamespace(review_entity_candidate=AsyncMock(
+            return_value={"recommendation": "merge", "confidence": .95, "risk": "low"}))
+        self.resolver = resolver_module.EntityResolver()
+        for target, name, value in ((resolver_module, "graph_store", self.graph), (resolver_module, "embeddings_store", self.decisions),
+                                    (steward_module, "graph_store", self.graph), (steward_module, "embeddings_store", self.decisions),
+                                    (steward_module, "entity_resolver", self.resolver), (steward_module, "strands_orchestrator", self.agent),
+                                    (pipeline, "graph_store", self.graph), (pipeline, "_create_relationship", AsyncMock())):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def ingest_and_run(self, values, mode):
+        self.graph.nodes.clear()
+        self.decisions.rows.clear()
+        for doc_id, value in enumerate(values, 1):
+            await pipeline._process_property(doc_id, str(doc_id), {"property_address": value}, {"source_doc": doc_id})
+        nodes = [copy.deepcopy(item) for item in self.graph.nodes.values()]
+        checks = [await self.resolver.auto_merge_check(nodes[0]["uuid"], nodes[1]["uuid"])] if len(nodes) == 2 else []
+        with patch.object(steward_module.settings, "entity_steward_auto_merge", mode):
+            report = await steward_module.EntitySteward().run_once(reason="test")
+        return [address_key(item["full_address"]) for item in nodes], [check["blocker"] for check in checks], report
+
+    async def test_incomplete_or_malformed_addresses_never_match(self):
+        def conflict(unit):  # two windows disagree on the unit, so reconciliation drops it
+            windows = [({"property_address": {"street": self.BUILDING, "unit": value}}, {}) for value in (unit, unit + "A")]
+            return reconcile_metadata(windows)[0]["property_address"]
+
+        def unquoted(unit):  # the source quote covers the building only, so validation drops the unit
+            source = f"Property: {self.BUILDING}."
+            return validate_metadata({"metadata": {"property_address": [self.BUILDING, unit]},
+                                      "evidence": [{"path": "property_address.0", "quote": source}]}, source, 0, [])[0]["property_address"]
+        self.assertEqual(conflict("2"), {"street": self.BUILDING, "unit": None})
+        self.assertEqual(unquoted("Unit 2"), [self.BUILDING, None])
+        cases = {"parts": ([self.BUILDING, "Unit 2"], [self.BUILDING, "Unit 3"]), "conflict": (conflict("2"), conflict("3")),
+                 "unquoted": (unquoted("Unit 2"), unquoted("Unit 3")), "part and whole": ([self.BUILDING, "Unit 2"], self.BUILDING),
+                 "boolean": (True, True), "number": (-1234, -1234)}
+        for mode in ("shadow", "on"):
+            for name, values in cases.items():
+                with self.subTest(mode=mode, case=name):
+                    keys, checks, report = await self.ingest_and_run(values, mode)
+                    self.assertEqual(keys, [address_key(value) for value in values if isinstance(value, str)])
+                    self.assertEqual(checks, [])
+                    self.assertEqual((report["would_auto_merge"], report["auto_merged"], self.decisions.rows), (0, 0, []))
+                    self.agent.review_entity_candidate.assert_not_awaited()
+
+    async def test_one_complete_text_still_matches(self):
+        for mode, counts, left in (("shadow", (1, 0), 2), ("on", (0, 1), 1)):
+            with self.subTest(mode=mode):
+                keys, checks, report = await self.ingest_and_run((self.BUILDING, ["81 WREN ROAD WELLS ME 04090"]), mode)
+                self.assertEqual((keys, checks), (["81 wren rd wells me 04090"] * 2, [""]))
+                self.assertEqual((report["would_auto_merge"], report["auto_merged"]), counts)
+                self.assertEqual(len(self.graph.nodes), left)
 
 
 class ResolverAddressAutoMergeTests(ResolverAutoMergeTests):

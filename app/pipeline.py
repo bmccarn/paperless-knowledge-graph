@@ -757,7 +757,11 @@ async def _process_tax(doc_id, doc_node_id, data, source_props):
 
 async def _process_property(doc_id, doc_node_id, data, source_props):
     address = data.get("property_address")
-    if address and _is_valid_entity_name(address):
+    if not isinstance(address, str) and address not in (None, [], {}):
+        # A list or dict can be a partial address, and part of an address can match another unit.
+        logger.warning("Doc %s: property_address is not text (%s, %d values); no Address stored", doc_id,
+                       type(address).__name__, len(address) if isinstance(address, (list, dict)) else 1)
+    elif address and _is_valid_entity_name(address):
         await _attach(doc_node_id, "Address", {"full_address": address}, source_props, "LOCATED_AT")
     for party in (data.get("parties") or []):
         if not isinstance(party, dict):

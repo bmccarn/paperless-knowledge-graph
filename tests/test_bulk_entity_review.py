@@ -9,17 +9,21 @@ from unittest.mock import patch
 from tests.runtime import configure_test_environment
 configure_test_environment()
 
-from app import entity_decisions
+from app import entity_decisions, entity_policy
 from app import entity_resolver as module
 from app.entity_decisions import NO_MERGE_DECISIONS, _matches, _snapshot, entity_identity, merge_is_prohibited
 from app.entity_policy import RESOLUTION_POLICY, human_alias_record, name_key
 
 NAMES = {
     "Person": ["Jane Doe", "Doe, Jane", "Dr. Jane Doe", "JANE  DOE", "J. Doe", "J Doe", "José Núñez", "Jose\u0301 Nu\u0301n\u0303ez",
-               "李小龍", "Straße", "STRASSE", "O’Neil", "O'Neil", ",", "...", "", "   ", None, 7],
+               "李小龍", "Straße", "STRASSE", "O’Neil", "O'Neil", ",", "...", "", "   ", None],
     "Organization": ["Acme, Inc.", "Acme Incorporated", "ACME INC", "Acme LLC", "A B C Holdings", "ABC Holdings", "A.B.C. Holdings",
                      "Ünï GmbH", "Example", "Example.", "", None],
 }
+
+
+class Unhashable(str):
+    __hash__ = None
 
 
 async def every_pair(store, decisions):
@@ -81,7 +85,6 @@ def random_node(rng, kind, at):
 
 
 def random_row(rng, nodes):
-    nodes = [node for node in nodes if node["name"] != 7]  # the pair loop raised on a veto with a numeric name
     row = {"decision": rng.choice(["split", "never_merge", "split", "ignore", "merged", "alias_revoked"]),
            "identity_status": rng.choice(["active", "active", "unresolved_legacy", "pending"])}
     for side in ("left", "right"):
@@ -91,6 +94,11 @@ def random_row(rng, nodes):
         if rng.random() < .3:
             image["names"] = []  # only the canonical name can match
         row[f"{side}_identity"] = rng.choice([image, image, image, json.dumps(image), None, {}, "not json"])
+    if rng.random() < .1:  # an unresolved veto that covers every node of one type
+        kind = rng.choice(list(NAMES))
+        covered = sorted({name for node in nodes if node["entity_type"] == kind for name in entity_identity(node)["names"]})
+        return {"decision": "split", "identity_status": "unresolved_legacy", "left_uuid": "gone", "right_uuid": "gone",
+                "left_identity": {"type": kind, "canonical_name": "Everyone", "names": covered, "source_doc_ids": []}, "right_identity": None}
     if rng.random() < .2:  # a shared alias on one side, and nobody on the other
         side, other = rng.sample(["left", "right"], 2)
         kind = rng.choice(list(NAMES))
@@ -114,34 +122,59 @@ def split(at, left, right):
 
 
 def malform(rng, row):
-    """Damage one saved identity in a way that `_matches` may or may not reach."""
+    """Damage one side of a veto in a way that `_matches` may or may not reach."""
     side = rng.choice(["left", "right"])
     image = dict(_snapshot(row[f"{side}_identity"])) or {"type": "Person", "names": ["jane doe"]}
     field, value = rng.choice([("canonical_name", 7), ("canonical_name", ["Jane Doe"]), ("names", 5), ("names", [["jane doe"]]),
-                               ("names", "jane doe"), ("source_doc_ids", 3), ("source_doc_ids", [[1]]), ("type", ["Person"])])
+                               ("names", "jane doe"), ("source_doc_ids", 3), ("source_doc_ids", [[1]]), ("type", ["Person"]),
+                               ("type", Unhashable("Person")), ("names", [Unhashable("jane doe")]), ("canonical_name", Unhashable("Jane Doe"))])
     image[field] = value
     if field == "canonical_name" and rng.random() < .5:
         image["names"] = []
     row[f"{side}_identity"] = rng.choice([image, json.dumps(image)])
+    if rng.random() < .2:
+        row[f"{side}_uuid"] = Unhashable(row[f"{side}_uuid"])
+
+
+def malform_node(rng, node):
+    """Give a node a shape the graph store never returns."""
+    damage = rng.choice(["uuid list", "uuid subclass", "name subclass", "nested"])
+    if damage == "uuid list":
+        node["uuid"] = ["old"]
+    elif damage == "uuid subclass":
+        node["uuid"] = Unhashable(node["uuid"] or "")
+    elif damage == "name subclass":
+        node["name"] = Unhashable(node["name"] or "")
+    else:
+        inner = {key: value for key, value in node.items() if key not in rng.sample(["name", "uuid", "aliases"], rng.randint(0, 3))}
+        node["properties"] = {**inner, **rng.choice([{}, {"name": ""}, {"name": ","}, {"name": "Jane Roe"}])}
 
 
 class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
+    archives, malformed_archives = 1500, 2000
+
     async def test_random_archives_report_the_same_pairs_in_the_same_order(self):
         seen = collections.Counter()
-        for seed in range(1500):
+        for seed in range(self.archives):
             rng = random.Random(seed)
             nodes = [random_node(rng, kind, at) for kind in NAMES for at in range(rng.randint(0, 9))]
-            rows = [random_row(rng, nodes) for _ in range(rng.choice([0, 0, 1, 1, 2, 5]))] if any(node["name"] != 7 for node in nodes) else []
+            rows = [random_row(rng, nodes) for _ in range(rng.choice([0, 0, 1, 1, 2, 5]))] if nodes else []
             store = Store(nodes, rows)
-            actual, decisions = await grouped(store)
+            with patch.object(module, "_every_pair", wraps=module._every_pair) as pairs:
+                actual, decisions = await grouped(store)
             self.assertEqual(actual, await every_pair(store, decisions), f"seed {seed}")
+            if pairs.called:
+                seen["compared every pair"] += 1  # a name such as "," has no key
+                continue
+            seen["indexed"] += 1
+            seen.update("covering veto" for row in rows if row["left_uuid"] == row["right_uuid"] == "gone")
             seen.update(row["reason"] for row in actual["skipped"])
             seen.update("repeated uuid" for row in actual["skipped"] if row["a"] == row["b"])
             seen.update(self.conditions(nodes, decisions))
             seen.update("absent partner" for row in rows if "gone" in (row["left_uuid"], row["right_uuid"]))
         for condition in ("human no-merge decision", "human identity review required", "repeated uuid", "uuid", "name",
                           "canonical key", "other side's source", "other type", "unresolved", "ignored pair", "revoked alias", "verified alias",
-                          "absent partner"):
+                          "absent partner", "covering veto", "indexed", "compared every pair"):
             self.assertGreater(seen[condition], 20, f"the generator no longer reaches: {condition}")
 
     async def test_malformed_vetoes_raise_only_when_comparing_every_pair_raised(self):
@@ -151,16 +184,18 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
             except Exception as error:
                 return type(error), str(error)
         seen = collections.Counter()
-        for seed in range(4000):
+        for seed in range(self.malformed_archives):
             rng = random.Random(seed)
             nodes = [random_node(rng, kind, at) for kind in NAMES for at in range(rng.randint(1, 5))]
-            if all(node["name"] == 7 for node in nodes):
-                continue
+            if rng.random() < .1:
+                node = rng.choice(nodes)  # left out of the report, but a veto can save it
+                node["name"] = 7
+                node.pop("alias_records", None)
             rows = [random_row(rng, nodes) for _ in range(rng.randint(1, 4))]
             for row in rng.sample(rows, rng.randint(0, len(rows))):
                 malform(rng, row)
-            if rng.random() < .2:
-                nodes[0]["uuid"] = ["old"]
+            if rng.random() < .4:
+                malform_node(rng, rng.choice(nodes))
             store = Store(nodes, rows)
             with patch.object(module, "graph_store", store), patch.object(module, "embeddings_store", store):
                 decisions = await module.EntityResolver()._review_decisions()
@@ -206,6 +241,34 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
         for rows, listed in (([blanket, *unreadable], 66), ([split(at, organization, saved("Nobody")) for at in range(12)], 0)):
             pairs, calls, expected = await self.compare_work(nodes, rows)
             self.assertEqual((len(pairs), calls), (listed, expected))
+
+    async def test_a_nested_node_without_a_name_does_not_match_a_saved_name_without_a_key(self):
+        for missing in ("name", "uuid"):
+            nodes = [{**plain(at), "properties": {key: value for key, value in plain(at).items() if key != missing}} for at in range(2)]
+            pairs, calls, expected = await self.compare_work(nodes, [split(0, {**saved(","), "names": []}, {**saved(","), "names": []})])
+            self.assertEqual((pairs, calls), ([], expected))
+
+    async def test_text_that_cannot_be_hashed_raises_only_where_comparing_every_pair_raised(self):
+        nodes = [plain(at) for at in range(3)]
+        rows = [split(0, {**saved("Person 0"), "type": Unhashable("Person")}, saved("Person 1")),
+                {**split(1, saved("Nobody"), saved("Nobody")), "left_uuid": Unhashable("p0"), "right_uuid": Unhashable("p2")}]
+        pairs, calls, expected = await self.compare_work(nodes, rows)
+        self.assertEqual((len(pairs), calls), (2, expected))
+        pairs, calls, expected = await self.compare_work([{**nodes[0], "uuid": Unhashable("p0")}, *nodes[1:]], rows)
+        self.assertEqual((len(pairs), calls), (2, expected))
+
+    async def test_no_later_veto_is_matched_once_unresolved_vetoes_cover_every_pair(self):
+        nodes = [plain(at) for at in range(12)]
+        for covered in (12, 11):  # one uncovered node has no uncovered partner
+            blanket = {**split("blanket", {**saved("Nobody"), "names": [f"person {at}" for at in range(covered)]}, None),
+                       "identity_status": "unresolved_legacy"}
+            later = [split(at, saved("Person 0"), saved("Person 1")) for at in range(50)]
+            for rows in ([blanket, *later], [*later, blanket]):
+                store = Store(nodes, rows)
+                with patch.object(entity_policy, "name_key", wraps=name_key) as key:
+                    report, _ = await grouped(store)
+                self.assertEqual(report, await every_pair(store, rows))
+                self.assertEqual((report["total_skipped"], key.call_count), (66, 1))  # only the covering veto's saved name
 
     async def test_only_malformed_data_compares_every_pair(self):
         nodes = [plain(at) for at in range(3)]

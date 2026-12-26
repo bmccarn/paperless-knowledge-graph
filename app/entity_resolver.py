@@ -46,17 +46,18 @@ def _review_pairs(nodes: list[dict], kind: str, decisions: list[dict]) -> list[d
     # shortcut: the report lists every pair, so one name on 2,000 nodes is 2M rows; cap or page it if archives reach that
     try:
         identities = [entity_identity(node) for node in nodes]
-        well_formed = indexable(identities, decisions)
+        keys = [name_key(identity["canonical_name"], kind) for identity in identities]
+        well_formed = (all("properties" not in node and node.get("entity_type") == kind for node in nodes)
+                       and indexable(identities, keys, decisions))
     except Exception:  # comparing every pair raises the same error, unless no comparison reaches it
         well_formed = False
     if not well_formed:
         return _every_pair(nodes, kind, decisions)
-    keys = [name_key(node["name"], kind) for node in nodes]
     same_key = defaultdict(list)
     for index, key in enumerate(keys):
         same_key[key].append(index)
     pairs = []
-    for index, prohibited in enumerate(prohibited_partners(identities, decisions)):
+    for index, prohibited in enumerate(prohibited_partners(identities, keys, decisions)):
         for other in sorted(at for at in {*prohibited, *same_key[keys[index]]} if at > index):
             pairs.append({"a": nodes[index]["uuid"], "b": nodes[other]["uuid"],
                 "reason": "human no-merge decision" if other in prohibited else "human identity review required"})

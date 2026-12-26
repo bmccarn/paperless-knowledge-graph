@@ -125,29 +125,38 @@ def merge_is_prohibited(left: dict, right: dict, decisions: list[dict]) -> bool:
     return False
 
 
-def indexable(identities: list[dict], decisions: list[dict]) -> bool:
-    """Whether every value prohibited_partners reads has the type entity_identity writes (early rows have no canonical name)."""
+def _is_unresolved(row):
+    return row.get("identity_status") == "unresolved_legacy" and not (
+        _snapshot(row.get("left_identity")) and _snapshot(row.get("right_identity")))
+
+
+def indexable(identities: list[dict], keys: list[str], decisions: list[dict]) -> bool:
+    """Whether every value prohibited_partners reads is a plain built-in, as entity_identity writes and the stores return it."""
     def listed(values, kind):
-        return values is None or isinstance(values, list) and all(isinstance(value, kind) for value in values)
+        return values is None or type(values) is list and all(type(value) is kind for value in values)
+
+    def readable(item):  # early rows have no canonical name
+        return type(item) is dict and (not item or type(item.get("type")) is str
+            and type(item.get("canonical_name")) in (str, type(None))
+            and listed(item.get("names"), str) and listed(item.get("source_doc_ids"), int))
     rows = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
-    snapshots = [_snapshot(row.get(side)) for row in rows for side in ("left_identity", "right_identity")]
-    return (all(isinstance(value, str) for item in identities for value in (item["uuid"], item["type"], item["canonical_name"]))
-            and all(isinstance(value, str) for row in rows for value in (row.get("left_uuid"), row.get("right_uuid")))
-            and all(isinstance(item.get("type"), str) and isinstance(item.get("canonical_name"), (str, type(None)))
-                    and listed(item.get("names"), str) and listed(item.get("source_doc_ids"), int) for item in snapshots if item))
+    return (all(type(value) is str and value for item, key in zip(identities, keys)
+                for value in (item["uuid"], item["type"], item["canonical_name"], key))
+            and all(type(row.get("left_uuid")) is str and type(row.get("right_uuid")) is str
+                    and readable(_snapshot(row.get("left_identity"))) and readable(_snapshot(row.get("right_identity"))) for row in rows))
 
 
-def prohibited_partners(identities: list[dict], decisions: list[dict]):
+def prohibited_partners(identities: list[dict], keys: list[str], decisions: list[dict]):
     """Yield, for each identity in order, the indexes `merge_is_prohibited` rejects it with (it may include its own).
 
     Every veto condition reads one identity and one row, so each side of a row is matched once, not once per pair.
-    The caller checks `indexable` first.
+    `keys` are the name keys. The caller checks `indexable` first.
     """
     from app.entity_policy import name_key
     index = defaultdict(set)
     for at, item in enumerate(identities):
         kind = item["type"]
-        for key in (("uuid", item["uuid"]), ("key", kind, name_key(item["canonical_name"], kind)),
+        for key in (("uuid", item["uuid"]), ("key", kind, keys[at]),
                     *(("name", kind, name) for name in item["names"]), *(("doc", doc) for doc in item["source_doc_ids"])):
             index[key].add(at)
 
@@ -167,12 +176,13 @@ def prohibited_partners(identities: list[dict], decisions: list[dict]):
 
     # shortcut: distinct vetoes that each match most nodes cost nodes^2 x vetoes (1,024 of each: 5 s); use bit sets if that happens
     unresolved, partners, equal = set(), defaultdict(set), {}
-    for row in decisions:
-        if row.get("decision") not in NO_MERGE_DECISIONS:
-            continue
+    vetoes = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
+    for row in sorted(vetoes, key=_is_unresolved, reverse=True):
+        if len(unresolved) >= len(identities) - 1:
+            break  # every pair is prohibited already
         a, b = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
         left, right = matching(row.get("left_uuid"), a, b), matching(row.get("right_uuid"), b, a)
-        if row.get("identity_status") == "unresolved_legacy" and not (a and b):
+        if _is_unresolved(row):
             unresolved |= (left if a else set()) | (right if b else set())
         if left and right:
             left, right = equal.setdefault(left, left), equal.setdefault(right, right)

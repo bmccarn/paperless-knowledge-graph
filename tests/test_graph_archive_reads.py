@@ -201,6 +201,18 @@ class ArchiveReadTests(unittest.IsolatedAsyncioTestCase):
         await self.store.close()
         self.assertEqual(self.store._kept, {})
 
+    def test_a_read_that_ends_after_close_keeps_nothing(self):
+        async def scenario(route):
+            self.read_times = [10]
+            reader = asyncio.create_task(route())
+            await asyncio.sleep(5)
+            await self.store.close()
+            await reader
+            self.assertEqual(self.store._kept, {})
+        for route in (self.store.get_mentions, self.store.get_relationships):
+            with self.subTest(route=route.__name__):
+                simulate(scenario(route))
+
 
 TEST_URI = os.environ.get('NEO4J_TEST_URI', '')
 

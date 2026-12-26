@@ -281,7 +281,7 @@ class GraphStore:
         logger.info("Graph store initialized")
 
     async def close(self):
-        self._kept.clear()
+        self._kept = {}  # a read that ends later writes to the old one
         if self.driver:
             await self.driver.close()
 
@@ -1287,12 +1287,12 @@ class GraphStore:
         A read's bookmark names the last committed transaction, so an equal bookmark means an unchanged graph.
         """
         self._probes += 1
-        probe = self._probes
+        probe, results = self._probes, self._kept
         async with self.driver.session() as session:
             await (await session.run("RETURN 1")).consume()
             bookmarks = await session.last_bookmarks()
         state = (frozenset(bookmarks.raw_values), settings.owner_name, settings.owner_aliases)
-        kept = self._kept.get(name)
+        kept = results.get(name)
         if kept and kept[1] == state:
             return kept[2]
         # The named transaction can still be reaching the store; a session given its bookmark waits for it.
@@ -1300,10 +1300,10 @@ class GraphStore:
             await (await session.run("RETURN 1")).consume()
         # shortcut: any commit rereads the whole archive, and readers at once each read it; revisit above ~100k relationships or mentions.
         result = await read()
-        kept = self._kept.get(name)
+        kept = results.get(name)
         # Without a bookmark a change would go unseen. A slow older reader must not replace a newer result.
         if state[0] and (not kept or kept[0] < probe):
-            self._kept[name] = (probe, state, result)
+            results[name] = (probe, state, result)
         return result
 
     async def _read_relationships(self) -> tuple[str, Optional[str], list[tuple], dict[str, tuple]]:

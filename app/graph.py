@@ -1326,15 +1326,16 @@ class GraphStore:
         fingerprint = hashlib.sha256(json.dumps(owner).encode())
         for key in sorted(merged):
             row, props = merged.pop(key)
+            # One unpacking per row: looking up each field by name made a cold read slower.
+            source, target, rel_type, _, source_label, source_name, target_label, target_name = row.values()
             records = support_records(props)
             state = link_support(props, records=records)
-            evidence = [(doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items())]
-            fingerprint.update(json.dumps([key, state["support_state"], evidence]).encode())
-            source, target = (nodes.setdefault((row[end], row[f"{end}_label"], row[f"{end}_name"]),
-                                               {"label": row[f"{end}_label"], "name": row[f"{end}_name"]}) for end in ("source", "target"))
-            relationships.append(({"key": key, "source": row["source"], "target": row["target"], "type": row["type"],
-                                   "family": classify_relationship(row["type"])[0], **state, "records": _summary_records(records)},
-                                  source, target))
+            summary = _summary_records(records)
+            fingerprint.update(json.dumps([key, state["support_state"], [list(record.values()) for record in summary]]).encode())
+            relationships.append(({"key": key, "source": source, "target": target, "type": rel_type,
+                                   "family": classify_relationship(rel_type)[0], **state, "records": summary},
+                                  nodes.setdefault(source, {"label": source_label, "name": source_name}),
+                                  nodes.setdefault(target, {"label": target_label, "name": target_name})))
         return fingerprint.hexdigest(), owner, relationships
 
     async def get_mentions(self, *, owner_hidden: bool = False, after: str = "", limit: int = 1000) -> dict:

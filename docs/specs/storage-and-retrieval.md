@@ -30,7 +30,16 @@ The planner estimates the cost of reading trigrams far too low and can choose a 
 
 The first start after an upgrade builds the index inside the startup schema transaction. That transaction holds an exclusive lock on `document_embeddings` for the whole build, so reads and writes of the table wait. An interrupted build rolls back completely and the next start repeats it. If the platform stops a container that takes too long to start, a build longer than that limit restarts forever.
 
-On a development machine with PostgreSQL 16, 60,000 chunks of 4,000 characters took 11 seconds with parallel workers and 21 seconds without. Scaled linearly, a build passes 300 seconds at about 1.7 million chunks with parallel workers and 860,000 without. The slowest runs measured, on a busy machine, scale to 840,000 and 510,000. Slower processors lower these counts in proportion.
+Build times for 60,000 chunks of 4,000 characters on a development machine, and the chunk count at which the slowest run, scaled linearly, passes 300 seconds:
+
+| PostgreSQL | Parallel workers | Build time | 300 seconds at |
+| --- | --- | --- | --- |
+| 18 | yes | 12 to 14 s | 1.3 million chunks |
+| 18 | no | 35 s | 510,000 chunks |
+| 16 | yes | 11 to 22 s | 840,000 chunks |
+| 16 | no | 21 s | 860,000 chunks |
+
+Slower processors lower these counts in proportion. A synchronous streaming standby did not lengthen the build, but reads of the table on the standby wait as well.
 
 For a large archive, slow hardware or a short startup limit, build the index by hand before the upgrade, while the earlier version keeps running:
 

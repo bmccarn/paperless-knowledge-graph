@@ -581,30 +581,35 @@ class GraphStore:
         if not entity_uuids:
             return {"nodes": [], "relationships": []}
 
+        # Neo4j does the deduplication: Python `==` merges values that DISTINCT keeps apart (true and 1).
+        # Each LIMIT stops its subquery early, so the remaining seeds are never expanded.
         async with self.driver.session() as session:
             result = await session.run(
                 """
                 MATCH (n) WHERE n.uuid IN $uuids
-                CALL apoc.path.subgraphAll(n, {maxLevel: $depth})
-                YIELD nodes, relationships
-                WITH collect(nodes) AS all_nodes_lists, collect(relationships) AS all_rels_lists
-                WITH reduce(acc = [], nl IN all_nodes_lists | acc + nl) AS all_nodes,
-                     reduce(acc = [], rl IN all_rels_lists | acc + rl) AS all_rels
-                UNWIND all_nodes AS n2
-                WITH collect(DISTINCT {labels: labels(n2), props: properties(n2)}) AS nodes, all_rels
-                UNWIND all_rels AS r2
-                RETURN nodes,
-                       collect(DISTINCT {type: type(r2), props: properties(r2),
+                WITH collect(n) AS seeds
+                RETURN COLLECT {
+                         UNWIND seeds AS n
+                         CALL apoc.path.subgraphAll(n, {maxLevel: $depth}) YIELD nodes
+                         UNWIND nodes AS n2
+                         RETURN DISTINCT {labels: labels(n2), props: properties(n2)} LIMIT 50
+                       } AS nodes,
+                       COLLECT {
+                         UNWIND seeds AS n
+                         CALL apoc.path.subgraphAll(n, {maxLevel: $depth}) YIELD relationships
+                         UNWIND relationships AS r2
+                         RETURN DISTINCT {type: type(r2), props: properties(r2),
                                start_uuid: coalesce(properties(startNode(r2)).uuid, toString(startNode(r2).paperless_id)),
                                end_uuid: coalesce(properties(endNode(r2)).uuid, toString(endNode(r2).paperless_id)),
-                               weight: r2.weight}) AS relationships
+                               weight: r2.weight} LIMIT 100
+                       } AS relationships
                 """,
                 uuids=entity_uuids, depth=depth,
             )
             record = await result.single()
-            if not record:
+            if not record["relationships"]:
                 return await self._get_subgraph_no_apoc(entity_uuids, depth)
-            return {"nodes": record["nodes"][:50], "relationships": record["relationships"][:100]}
+            return {"nodes": record["nodes"], "relationships": record["relationships"]}
 
     async def _get_subgraph_no_apoc(self, entity_uuids: list[str], depth: int) -> dict:
         """Fallback subgraph query without APOC."""

@@ -1246,25 +1246,27 @@ class GraphStore:
         to each relationship; `total` counts every match, and `next` is the key to pass as `after` for the next page.
         The version covers the owner and every relationship's key and support records, regardless of filters.
         """
-        version, owner, relationships = await self._until_commit("relationships", self._read_relationships)
+        version, owner, relationships, names = await self._until_commit("relationships", self._read_relationships)
         page, nodes = [], {}
         total, more = 0, False
-        for item, source, target in relationships:
-            ends = (item["source"], item["target"])
+        for key, source, target, rel_type, family, state, stated, inferred, evidence in relationships:
+            ends = (source, target)
             if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
-                    or (families is not None and item["family"] not in families) \
-                    or (support == "supported" and item["support_state"] == "inferred") \
-                    or (support == "inferred" and item["support_state"] != "inferred") \
-                    or (min_docs > 1 and len(item["records"]) < min_docs):
+                    or (families is not None and family not in families) \
+                    or (support == "supported" and state == "inferred") \
+                    or (support == "inferred" and state != "inferred") \
+                    or (min_docs > 1 and len(evidence) < min_docs):
                 continue
             total += 1
-            if item["key"] <= after:
+            if key <= after:
                 continue
             if len(page) >= limit:
                 more = True
                 continue
-            nodes[item["source"]], nodes[item["target"]] = source, target
-            page.append(item)
+            nodes.update((end, dict(zip(("label", "name"), names[end]))) for end in ends)
+            page.append({"key": key, "source": source, "target": target, "type": rel_type, "family": family,
+                         "support_state": state, "stated_count": stated, "inferred_count": inferred,
+                         "records": [dict(zip(("doc_id", "inferred", "confidence"), record)) for record in evidence]})
         async with self.driver.session() as session:
             result = await session.run(f"""
                 MATCH (d:Document) WHERE d.paperless_id IN $ids
@@ -1304,8 +1306,11 @@ class GraphStore:
             self._kept[name] = (probe, state, result)
         return result
 
-    async def _read_relationships(self) -> tuple[str, Optional[str], list[tuple[dict, dict, dict]]]:
-        """(version, owner, every relationship with its two end nodes, in key order)."""
+    async def _read_relationships(self) -> tuple[str, Optional[str], list[tuple], dict[str, tuple]]:
+        """(version, owner, every relationship in key order, the label and name of each end).
+
+        Rows are tuples of plain values, which the garbage collector stops tracking: kept dicts slowed every cold read.
+        """
         _, owner, _ = await self.get_owner_matches()
         async with self.driver.session() as session:
             result = await session.run("""
@@ -1322,7 +1327,7 @@ class GraphStore:
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"
                 _collect_link(merged, key, row, row["props"])
-        relationships, nodes = [], {}
+        relationships, names = [], {}
         fingerprint = hashlib.sha256(json.dumps(owner).encode())
         for key in sorted(merged):
             row, props = merged.pop(key)
@@ -1330,13 +1335,11 @@ class GraphStore:
             source, target, rel_type, _, source_label, source_name, target_label, target_name = row.values()
             records = support_records(props)
             state = link_support(props, records=records)
-            summary = _summary_records(records)
-            fingerprint.update(json.dumps([key, state["support_state"], [list(record.values()) for record in summary]]).encode())
-            relationships.append(({"key": key, "source": source, "target": target, "type": rel_type,
-                                   "family": classify_relationship(rel_type)[0], **state, "records": summary},
-                                  nodes.setdefault(source, {"label": source_label, "name": source_name}),
-                                  nodes.setdefault(target, {"label": target_label, "name": target_name})))
-        return fingerprint.hexdigest(), owner, relationships
+            evidence = tuple((doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items()))
+            fingerprint.update(json.dumps([key, state["support_state"], evidence]).encode())
+            names[source], names[target] = (source_label, source_name), (target_label, target_name)
+            relationships.append((key, source, target, rel_type, classify_relationship(rel_type)[0], *state.values(), evidence))
+        return fingerprint.hexdigest(), owner, relationships, names
 
     async def get_mentions(self, *, owner_hidden: bool = False, after: str = "", limit: int = 1000) -> dict:
         """Every recorded document mention: one per Document and entity joined by MENTIONS, keyed `<doc_id>~<uuid>`.

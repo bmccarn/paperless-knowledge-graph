@@ -18,6 +18,16 @@ The configured embeddings have 3,072 dimensions. pgvector's ordinary vector HNSW
 
 Startup now refuses incompatible vector dimensions without dropping tables, hashes or source data. An operator must prepare an explicit migration; a regression preserves existing data when the mismatch is detected.
 
+## Keyword search
+
+`keyword_search()` returns chunks whose pg_trgm similarity to the question is at least `KEYWORD_SIMILARITY_THRESHOLD` (0.1), then adds exact substring matches. Similarity is the number of shared trigrams divided by the number in either text. It cannot exceed question trigrams divided by chunk trigrams, so a chunk with more than ten times the question's distinct trigrams cannot match. The index `idx_content_trgm_count` on `cardinality(show_trgm(content))` skips those chunks without reading their text. The similarity test itself is unchanged, so the filter affects speed only. Chunks with equal similarity are ordered by document ID and chunk index.
+
+The gain shrinks as the question grows. A question with more than about a tenth of a typical chunk's distinct trigrams (100 to 140, or roughly 130 to 180 characters) reads every chunk. An archive made only of very short chunks gains nothing from the filter and searches slightly slower than with the GIN index `idx_content_trgm`, which still serves the exact substring search.
+
+The planner estimates the cost of reading trigrams far too low and can choose a table scan, so the trigram query runs with `SET LOCAL enable_seqscan = off` in its own transaction. The exact substring query runs outside it.
+
+The first start after an upgrade builds the index inside the startup schema transaction. That transaction blocks reads and writes of `document_embeddings` until it commits: about 2 seconds for 6,000 chunks of 4,000 characters and 11 seconds for 60,000 on a development machine. An interrupted build rolls back completely and the next start repeats it. Without the index, results are the same and only slower. Earlier versions ignore the index. `CREATE INDEX IF NOT EXISTS` does not repair an `INVALID` index left by a manual `CREATE INDEX CONCURRENTLY`; drop it and restart.
+
 ## Recovery and query snapshots
 
 Document text, extraction coverage and document vectors are prepared before replacement. A completion hash is written last. Failed replacement leaves a missing marker for reconciliation, and active/failed replacement invalidates query caches. A query whose corpus generation changes or whose evidence documents lack completion markers returns an indexing/retry disposition instead of publishing an answer from that snapshot.

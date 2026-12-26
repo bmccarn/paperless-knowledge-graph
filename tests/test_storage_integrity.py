@@ -1,8 +1,9 @@
 """Real storage contracts against explicitly selected disposable local services."""
+import json
 import os
 import unittest
 from urllib.parse import urlparse
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import asyncpg
 from neo4j import AsyncGraphDatabase
@@ -51,6 +52,47 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(term=term, key=key):
                     matches = await search(term, strict=True)
                     self.assertEqual([int(row[key]) for row in matches if row['rank_score'] == 1.0], [expected])
+
+    async def test_keyword_search_returns_what_the_trigram_operator_matches(self):
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        # "zq" has 3 distinct trigrams, so the first three rows sit just inside, at and just outside a similarity of 0.1.
+        contents = [f"zq {letters[:25]}", f"zq {letters}", f"zq {letters}0", f"zq {letters[:25]}", "zq", "zq " + "z" * 5000,
+                    "Façade ÜNÏCÖDÉ 保険 İstanbul ǅ", "façade", "x" * 300, "保険", "?!", "", "zq " + " ".join(f"{i}w{i}" for i in range(500))]
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(len(contents) - i, content) for i, content in enumerate(contents)])
+            counts = await conn.fetch("SELECT content, cardinality(show_trgm(content)) AS n FROM document_embeddings ORDER BY document_id DESC LIMIT 3")
+            self.assertEqual([row["n"] for row in counts], [29, 30, 31])
+            for query in ("zq", "ZQ", letters, "façade 保険", "ünïcödé istanbul", "x" * 200, "ǆ", "", "??", "%", " ".join(contents)):
+                await conn.execute("SET pg_trgm.similarity_threshold = 0.1")
+                expected = await conn.fetch("""SELECT document_id, similarity(content, $1) AS rank_score FROM document_embeddings
+                    WHERE content % $1 ORDER BY rank_score DESC, document_id, chunk_index""", query)
+                with self.subTest(query=query[:40]), patch("app.embeddings._literal_substring", return_value="matches nothing"):
+                    rows = await self.store.keyword_search(query, 100, strict=True)
+                    self.assertEqual([(r["document_id"], r["rank_score"]) for r in rows], [tuple(r) for r in expected])
+        with patch("app.embeddings._literal_substring", return_value="matches nothing"):
+            self.assertEqual([r["document_id"] for r in await self.store.keyword_search("zq", 100, strict=True)], [9, 8, 10, 13, 12])  # ties by document; 11 is out
+
+    async def test_keyword_search_reads_only_chunks_that_can_match(self):
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(i, "premium " + " ".join(f"{i}w{n}" for n in range(200))) for i in range(1, 201)] + [(999, "premium due")])
+        fetch, read, settings = asyncpg.Connection.fetch, [], []
+        async def recorded(conn, query, *args, **kwargs):
+            settings.append(await conn.fetchval("SHOW enable_seqscan"))
+            if "similarity(" in query:
+                nodes = [json.loads(await conn.fetchval("EXPLAIN (ANALYZE, FORMAT JSON) " + query, *args))[0]["Plan"]]
+                while nodes:
+                    node = nodes.pop()
+                    nodes += node.get("Plans", [])
+                    if node.get("Relation Name"):
+                        read.append(node["Actual Rows"] + node.get("Rows Removed by Index Recheck", 0) + node.get("Rows Removed by Filter", 0))
+            return await fetch(conn, query, *args, **kwargs)
+        with patch.object(asyncpg.Connection, "fetch", recorded):
+            rows = await self.store.keyword_search("premium due", strict=True)
+        self.assertEqual([row["document_id"] for row in rows], [999])
+        self.assertEqual(read, [1])
+        self.assertEqual(settings, ["off", "on"])  # the exact-text query keeps the planner's own choice
 
     async def test_historical_index_query_uses_raw_completed_unflagged_sources(self):
         from app.history_coverage import subject_terms, choose_documents

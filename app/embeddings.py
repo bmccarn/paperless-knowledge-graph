@@ -45,6 +45,8 @@ EMBEDDING_DIMENSIONS = 3072  # text-embedding-3-large
 # OpenAI allows 2048 inputs, 8192 tokens per input and 300,000 tokens per embeddings request
 # (https://github.com/openai/openai-openapi). 32 inputs at the per-input cap stay under that total.
 EMBEDDING_BATCH_SIZE = 32
+# Lowest trigram similarity that keyword_search returns.
+KEYWORD_SIMILARITY_THRESHOLD = 0.1
 
 INIT_SQL = f"""
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -154,6 +156,9 @@ CREATE INDEX IF NOT EXISTS idx_doc_embeddings_doc_id ON document_embeddings(docu
 
 CREATE INDEX IF NOT EXISTS idx_content_trgm
 ON document_embeddings USING GIN (content gin_trgm_ops);
+
+CREATE INDEX IF NOT EXISTS idx_content_trgm_count
+ON document_embeddings (cardinality(show_trgm(content)));
 
 CREATE INDEX IF NOT EXISTS idx_entity_content_trgm
 ON entity_embeddings USING GIN (content gin_trgm_ops);
@@ -741,19 +746,26 @@ class EmbeddingsStore:
         trgm_rows = []
         try:
             async with self.pool.acquire() as conn:
-                await conn.execute("SET pg_trgm.similarity_threshold = 0.1")
-                # Trigram similarity (uses GIN index)
-                trgm_rows = await conn.fetch(
-                    """
-                    SELECT document_id, chunk_index, content, title, doc_type, source_kind, source_content,
-                           similarity(content, $1) AS rank_score
-                    FROM document_embeddings
-                    WHERE content % $1
-                    ORDER BY rank_score DESC
-                    LIMIT $2
-                    """,
-                    query, limit,
-                )
+                # similarity = shared / union <= query trigrams / chunk trigrams, so a chunk with more than
+                # query trigrams / threshold distinct trigrams cannot match and is never read.
+                async with conn.transaction():
+                    # The planner does not know that reading a chunk's trigrams is slow; without this it scans the table.
+                    await conn.execute("SET LOCAL enable_seqscan = off")
+                    trgm_rows = await conn.fetch(
+                        """
+                        SELECT document_id, chunk_index, content, title, doc_type, source_kind, source_content, rank_score
+                        FROM (
+                            SELECT *, similarity(content, $1) AS rank_score
+                            FROM document_embeddings
+                            WHERE cardinality(show_trgm(content)) <= ceil(cardinality(show_trgm($1)) / $3::float8)::int
+                            OFFSET 0  -- keeps the subquery whole, so similarity runs once per chunk
+                        ) candidates
+                        WHERE rank_score >= $3::float8
+                        ORDER BY rank_score DESC, document_id, chunk_index
+                        LIMIT $2
+                        """,
+                        query, limit, KEYWORD_SIMILARITY_THRESHOLD,
+                    )
                 # Exact substring match (for IDs, account numbers, etc.)
                 exact_rows = await conn.fetch(
                     """

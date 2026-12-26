@@ -13,7 +13,7 @@ from app.paperless import ListingCancelled, paperless_client, PaperlessClient
 from app.classifier import classifier
 from app.extractor import extractor, coerce_text
 from app.entity_resolver import entity_resolver
-from app.graph import graph_store, _sanitize_rel_type
+from app.graph import GraphStore, graph_store, _sanitize_rel_type
 from app.embeddings import embeddings_store, chunk_text, entity_embedding_text
 from app.record_names import record_description, record_display_name
 from app.cache import invalidate_on_sync
@@ -757,6 +757,12 @@ async def _process_tax(doc_id, doc_node_id, data, source_props):
 
 async def _process_property(doc_id, doc_node_id, data, source_props):
     address = data.get("property_address")
+    if address and not isinstance(address, str):
+        # Identity code reads the address as text. Items may be parts or alternatives, so never join them.
+        readings = GraphStore._coerce_text_list(address)
+        if len(readings) > 1:
+            logger.warning("Doc %s: property_address has %d values; only the first is used", doc_id, len(readings))
+        address = readings[0] if readings else ""
     if address and _is_valid_entity_name(address):
         await _attach(doc_node_id, "Address", {"full_address": address}, source_props, "LOCATED_AT")
     for party in (data.get("parties") or []):

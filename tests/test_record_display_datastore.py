@@ -257,6 +257,47 @@ class RecordDisplayNameDatastoreTests(unittest.IsolatedAsyncioTestCase):
             for item in reversed(patches):
                 item.stop()
 
+    async def ingest_property(self, value):
+        """process_document with the real processor and stores; returns its result and the Address nodes."""
+        extracted = {"property_address": value, "parties": [], "all_entities": [], "confidence": .9,
+                     "extraction_coverage": {"status": "complete"}}
+        with patch.object(self.store.openai, "embeddings", ProviderFixture()), \
+             patch.object(pipeline.paperless_client, "get_skip_tag_ids", AsyncMock(return_value=set())), \
+             patch.object(pipeline.classifier, "classify", AsyncMock(return_value={"doc_type": "property_home", "confidence": 1.0})), \
+             patch.object(pipeline.extractor, "extract", AsyncMock(return_value=extracted)), \
+             patch.object(pipeline, "_generate_document_summary", AsyncMock(return_value="Synthetic summary")), \
+             patch.object(pipeline, "invalidate_on_sync"):
+            result = await pipeline.process_document({"id": DOC, "title": "Synthetic", "content": "Short source text."}, force=True)
+        async with self.graph.driver.session() as session:
+            rows = await session.run("MATCH (:Document {paperless_id: $doc})-[:LOCATED_AT]->(a:Address) RETURN properties(a) AS props", doc=DOC)
+            return result, [row["props"] for row in await rows.data()]
+
+    async def test_a_split_on_a_list_address_does_not_break_other_addresses(self):
+        result, (address,) = await self.ingest_property(["12 Wharf Rd, Calder Bay 01234"])
+        self.assertEqual(result["status"], "processed")
+        self.assertEqual((address["full_address"], address["display_name"]), ("12 Wharf Rd, Calder Bay 01234",) * 2)
+        resolver = resolver_module.EntityResolver()
+        other = await self.graph.create_node("Address", {"full_address": "9 Pier St, Calder Bay 01234"})
+        try:
+            row = await resolver.record_decision(address["uuid"], other, "split", review_method="entity_review_api")
+            self.assertEqual({row["left_identity"]["canonical_name"], row["right_identity"]["canonical_name"]},
+                             {"12 Wharf Rd, Calder Bay 01234", "9 Pier St, Calder Bay 01234"})
+            # Two unrelated copies of a third address: the gate compares them with the recorded split.
+            left = await self.graph.create_node("Address", {"full_address": "14 Larkspur Ct, Springfield, IL 62701"})
+            right = await self.graph.create_node("Address", {"full_address": "14 LARKSPUR COURT SPRINGFIELD IL 62701"})
+            self.assertEqual((await resolver.auto_merge_check(left, right))["blocker"], "")
+        finally:
+            async with self.store.pool.acquire() as conn:
+                await conn.execute("DELETE FROM entity_review_decisions WHERE starts_with(left_uuid, $1)", self.prefix)
+
+    async def test_a_structured_or_partly_unquoted_address_does_not_fail_the_document(self):
+        for value, expected in (({"street": "12 Wharf Rd", "city": "Calder Bay"}, "12 Wharf Rd Calder Bay"),
+                                (["12 Wharf Rd", None], "12 Wharf Rd")):
+            with self.subTest(value=value):
+                result, rows = await self.ingest_property(value)
+                self.assertEqual(result["status"], "processed", result)
+                self.assertEqual([row["full_address"] for row in rows], [expected])
+
     async def vector_rows(self):
         async with self.store.pool.acquire() as conn:
             return await conn.fetch("SELECT entity_uuid, entity_name FROM entity_embeddings WHERE starts_with(entity_uuid, $1) "

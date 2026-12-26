@@ -26,7 +26,7 @@ The gain shrinks as the question grows. A question with more than about a tenth 
 
 The planner estimates the cost of reading trigrams far too low and can choose a table scan, so the trigram query runs with `SET LOCAL enable_seqscan = off` in its own transaction. The exact substring query runs outside it.
 
-The first start after an upgrade builds the index inside the startup schema transaction. That transaction blocks reads and writes of `document_embeddings` until it commits: about 2 seconds for 6,000 chunks of 4,000 characters and 11 seconds for 60,000 on a development machine. An interrupted build rolls back completely and the next start repeats it. Without the index, results are the same and only slower. Earlier versions ignore the index. `CREATE INDEX IF NOT EXISTS` does not repair an `INVALID` index left by a manual `CREATE INDEX CONCURRENTLY`; drop it and restart.
+The first start after an upgrade builds the index inside the startup schema transaction. That transaction blocks reads and writes of `document_embeddings` until it commits: on a development machine about 2 seconds for 6,000 chunks of 4,000 characters, and for 60,000 chunks 11 to 14 seconds, or 35 without parallel workers. An interrupted build rolls back completely and the next start repeats it. Without the index, results are the same and only slower. Earlier versions ignore the index. `CREATE INDEX IF NOT EXISTS` does not repair an `INVALID` index left by a manual `CREATE INDEX CONCURRENTLY`; drop it and restart.
 
 ## Recovery and query snapshots
 

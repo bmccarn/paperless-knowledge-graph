@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import unittest
+from contextlib import nullcontext
 from urllib.parse import urlparse
 from unittest.mock import AsyncMock, patch
 
@@ -119,32 +120,34 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyword_search_without_its_index_returns_the_same_rows(self):
         async with self.store.pool.acquire() as conn:
             await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
-                                   [(i, "premium due " + " ".join(f"{i}w{n}" for n in range(i))) for i in range(60)])
-        expected = await self.store.keyword_search("premium due", 40, strict=True)
+                                   [(i, "premium due " + " ".join(f"{i}w{n}" for n in range(i))) for i in range(1, 60)])
+        # No chunk holds the words in this order, so only trigram similarity can find one.
+        expected = await self.store.keyword_search("due premium", 40, strict=True)
         self.assertGreater(len(expected), 10)
+        self.assertLess(max(row["rank_score"] for row in expected), 1.0)
         await self.store.pool.execute("DROP INDEX idx_content_trgm_count")
-        self.assertEqual(await self.store.keyword_search("premium due", 40, strict=True), expected)
+        self.assertEqual(await self.store.keyword_search("due premium", 40, strict=True), expected)
 
     async def test_cancelled_keyword_search_leaves_no_setting_or_transaction(self):
-        async def keep(conn): pass  # the pool normally resets settings on release, which would hide a leak
-        pool = await asyncpg.create_pool(local_url("STORAGE_TEST_DSN"), min_size=1, max_size=1, reset=keep,
-                                         server_settings={"search_path": "storage_test,public"})
-        await self.store.pool.close()
-        self.store.pool = pool
-        state = "SELECT pg_backend_pid() AS pid, current_setting('enable_seqscan') AS seqscan, now() = statement_timestamp() AS idle"
-        before = await pool.fetchrow(state)
+        # A pool rolls back and resets a connection on release, which would hide a leak, so this one never goes back.
+        conn = await asyncpg.connect(local_url("STORAGE_TEST_DSN"), server_settings={"search_path": "storage_test,public"})
+        self.addAsyncCleanup(conn.close)
+        class Pool:
+            def acquire(self): return nullcontext(conn)
         started, fetch = asyncio.Event(), asyncpg.Connection.fetch
         async def slow(conn, query, *args, **kwargs):
+            self.assertTrue(conn.is_in_transaction())
             self.assertEqual(await conn.fetchval("SHOW enable_seqscan"), "off")
             started.set()
             return await fetch(conn, "SELECT pg_sleep(30)")
-        with patch.object(asyncpg.Connection, "fetch", slow):
+        with patch.object(self.store, "pool", Pool()), patch.object(asyncpg.Connection, "fetch", slow):
             search = asyncio.create_task(self.store.keyword_search("premium due", strict=True))
             await asyncio.wait_for(started.wait(), 5)
             search.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await search
-        self.assertEqual(await pool.fetchrow(state), before)  # same connection, default setting, no open transaction
+        self.assertFalse(conn.is_in_transaction())
+        self.assertEqual(await conn.fetchval("SHOW enable_seqscan"), "on")
 
     async def test_historical_index_query_uses_raw_completed_unflagged_sources(self):
         from app.history_coverage import subject_terms, choose_documents

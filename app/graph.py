@@ -1,3 +1,4 @@
+import bisect
 import logging
 import hashlib
 import json
@@ -215,6 +216,8 @@ class GraphStore:
     def __init__(self):
         self.driver = None
         self.review_store = None
+        self._kept = {}
+        self._probes = 0
 
     async def _preserve_alias_revocations(self, nodes):
         from app.entity_decisions import alias_revocations
@@ -278,6 +281,7 @@ class GraphStore:
         logger.info("Graph store initialized")
 
     async def close(self):
+        self._kept = {}  # a read that ends later writes to the old one
         if self.driver:
             await self.driver.close()
 
@@ -1242,7 +1246,71 @@ class GraphStore:
         to each relationship; `total` counts every match, and `next` is the key to pass as `after` for the next page.
         The version covers the owner and every relationship's key and support records, regardless of filters.
         """
-        # shortcut: reads and filters the whole archive per page; move filters and paging into Cypher above ~100k relationships.
+        version, owner, relationships, names = await self._until_commit("relationships", self._read_relationships)
+        page, nodes = [], {}
+        total, more = 0, False
+        for key, source, target, rel_type, family, state, stated, inferred, evidence in relationships:
+            ends = (source, target)
+            if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
+                    or (families is not None and family not in families) \
+                    or (support == "supported" and state == "inferred") \
+                    or (support == "inferred" and state != "inferred") \
+                    or (min_docs > 1 and len(evidence) < min_docs):
+                continue
+            total += 1
+            if key <= after:
+                continue
+            if len(page) >= limit:
+                more = True
+                continue
+            nodes.update((end, dict(zip(("label", "name"), names[end]))) for end in ends)
+            page.append({"key": key, "source": source, "target": target, "type": rel_type, "family": family,
+                         "support_state": state, "stated_count": stated, "inferred_count": inferred,
+                         "records": [dict(zip(("doc_id", "inferred", "confidence"), record)) for record in evidence]})
+        async with self.driver.session() as session:
+            result = await session.run(f"""
+                MATCH (d:Document) WHERE d.paperless_id IN $ids
+                RETURN d.paperless_id AS id, d.title AS title, d.date AS date, d.doc_type AS doc_type,
+                       {_DATE_SORT_KEY.replace("n.date", "d.date")} AS parsed_date
+                ORDER BY id
+            """, ids=sorted({record["doc_id"] for item in page for record in item["records"]}))
+            documents = {str(row["id"]): {**{key: row[key] for key in ("title", "date", "doc_type")},
+                                           "parsed_date": _parsed_graph_date(row["parsed_date"])}
+                         async for row in result}
+        return {"version": version, "total": total,
+                "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
+                "nodes": dict(sorted(nodes.items())), "documents": documents}
+
+    async def _until_commit(self, name: str, read):
+        """The result of `read()`, kept until the next commit to the graph or change of owner setting.
+
+        A read's bookmark names the last committed transaction, so an equal bookmark means an unchanged graph.
+        """
+        self._probes += 1
+        probe, results = self._probes, self._kept
+        async with self.driver.session() as session:
+            await (await session.run("RETURN 1")).consume()
+            bookmarks = await session.last_bookmarks()
+        state = (frozenset(bookmarks.raw_values), settings.owner_name, settings.owner_aliases)
+        kept = results.get(name)
+        if kept and kept[1] == state:
+            return kept[2]
+        # The named transaction can still be reaching the store; a session given its bookmark waits for it.
+        async with self.driver.session(bookmarks=bookmarks) as session:
+            await (await session.run("RETURN 1")).consume()
+        # shortcut: any commit rereads the whole archive, and readers at once each read it; revisit above ~100k relationships or mentions.
+        result = await read()
+        kept = results.get(name)
+        # Without a bookmark a change would go unseen. A slow older reader must not replace a newer result.
+        if state[0] and (not kept or kept[0] < probe):
+            results[name] = (probe, state, result)
+        return result
+
+    async def _read_relationships(self) -> tuple[str, Optional[str], list[tuple], dict[str, tuple]]:
+        """(version, owner, every relationship in key order, the label and name of each end).
+
+        Rows are tuples of plain values, which the garbage collector stops tracking: kept dicts slowed every cold read.
+        """
         _, owner, _ = await self.get_owner_matches()
         async with self.driver.session() as session:
             result = await session.run("""
@@ -1257,48 +1325,21 @@ class GraphStore:
             # The order fixes how parallel edges merge (the last scalar flag wins), so a stable archive keeps one version.
             merged = {}
             async for row in result:
-                key = f"{row['source']}~{row['type']}~{row['target']}"
-                _collect_link(merged, key, row, row["props"])
-            # Count and fingerprint the whole result, but materialize only the requested page.
-            page, nodes = [], {}
-            fingerprint = hashlib.sha256(json.dumps(owner).encode())
-            total, more = 0, False
-            for key in sorted(merged):
-                row, props = merged[key]
-                family = classify_relationship(row["type"])[0]
-                records = support_records(props)
-                state = link_support(props, records=records)
-                ends = (row["source"], row["target"])
-                evidence = [(doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items())]
-                fingerprint.update(json.dumps([key, state["support_state"], evidence]).encode())
-                if (owner_hidden and owner in ends) or (entity and entity not in ends) or (neighbor and neighbor not in ends) \
-                        or (families is not None and family not in families) \
-                        or (support == "supported" and state["support_state"] == "inferred") \
-                        or (support == "inferred" and state["support_state"] != "inferred") \
-                        or (min_docs > 1 and len(records) < min_docs):
-                    continue
-                total += 1
-                if key <= after:
-                    continue
-                if len(page) >= limit:
-                    more = True
-                    continue
-                nodes[row["source"]] = {"label": row["source_label"], "name": row["source_name"]}
-                nodes[row["target"]] = {"label": row["target_label"], "name": row["target_name"]}
-                page.append({"key": key, "source": row["source"], "target": row["target"], "type": row["type"],
-                             "family": family, **state, "records": _summary_records(records)})
-            result = await session.run(f"""
-                MATCH (d:Document) WHERE d.paperless_id IN $ids
-                RETURN d.paperless_id AS id, d.title AS title, d.date AS date, d.doc_type AS doc_type,
-                       {_DATE_SORT_KEY.replace("n.date", "d.date")} AS parsed_date
-                ORDER BY id
-            """, ids=sorted({record["doc_id"] for item in page for record in item["records"]}))
-            documents = {str(row["id"]): {**{key: row[key] for key in ("title", "date", "doc_type")},
-                                           "parsed_date": _parsed_graph_date(row["parsed_date"])}
-                         async for row in result}
-        return {"version": fingerprint.hexdigest(), "total": total,
-                "relationships": page, "next": page[-1]["key"] if more else None, "owner": owner,
-                "nodes": dict(sorted(nodes.items())), "documents": documents}
+                # One unpacking per row: looking up each field by name made a cold read slower.
+                source, target, rel_type, props, *ends = row.values()
+                _collect_link(merged, f"{source}~{rel_type}~{target}", (source, target, rel_type, *ends), props)
+        relationships, names = [], {}
+        fingerprint = hashlib.sha256(json.dumps(owner).encode())
+        for key in sorted(merged):
+            row, props = merged.pop(key)
+            source, target, rel_type, source_label, source_name, target_label, target_name = row
+            records = support_records(props)
+            state = link_support(props, records=records)
+            evidence = tuple((doc_id, record["inferred"], record.get("confidence")) for doc_id, record in sorted(records.items()))
+            fingerprint.update(json.dumps([key, state["support_state"], evidence]).encode())
+            names[source], names[target] = (source_label, source_name), (target_label, target_name)
+            relationships.append((key, source, target, rel_type, classify_relationship(rel_type)[0], *state.values(), evidence))
+        return fingerprint.hexdigest(), owner, relationships, names
 
     async def get_mentions(self, *, owner_hidden: bool = False, after: str = "", limit: int = 1000) -> dict:
         """Every recorded document mention: one per Document and entity joined by MENTIONS, keyed `<doc_id>~<uuid>`.
@@ -1307,7 +1348,17 @@ class GraphStore:
         identifies the whole mention set and the owner, whatever the filter. Only the owner filter applies. Rows carry
         document ids, never titles or dates, so a page shows nothing of a source the reader may not open.
         """
-        # shortcut: reads the whole archive per page, as get_relationships does; move paging into Cypher above ~100k mentions.
+        version, owner, keys, rows = await self._until_commit("mentions", self._read_mentions)
+        matches = [key for key in keys if rows[key]["entity"] != owner] if owner_hidden else keys
+        start = bisect.bisect_right(matches, after)
+        page = matches[start:start + limit]
+        return {"version": version, "total": len(matches),
+                "mentions": [{"key": key, "doc_id": rows[key]["doc_id"], "entity": rows[key]["entity"]} for key in page],
+                "next": page[-1] if start + limit < len(matches) else None, "owner": owner,
+                "nodes": {rows[key]["entity"]: {"label": rows[key]["label"], "name": rows[key]["name"]} for key in page}}
+
+    async def _read_mentions(self) -> tuple[str, Optional[str], list[str], dict[str, dict]]:
+        """(version, owner, every key in order, the row of each key)."""
         _, owner, _ = await self.get_owner_matches()
         async with self.driver.session() as session:
             result = await session.run("""
@@ -1318,13 +1369,7 @@ class GraphStore:
             """)
             rows = {f"{row['doc_id']}~{row['entity']}": dict(row) async for row in result}
         keys = sorted(rows)
-        matches = [key for key in keys if not (owner_hidden and rows[key]["entity"] == owner)]
-        page = [key for key in matches if key > after][:limit]
-        more = len(page) == limit and page and page[-1] < matches[-1]
-        return {"version": hashlib.sha256(json.dumps([owner, keys]).encode()).hexdigest(), "total": len(matches),
-                "mentions": [{"key": key, "doc_id": rows[key]["doc_id"], "entity": rows[key]["entity"]} for key in page],
-                "next": page[-1] if more else None, "owner": owner,
-                "nodes": {rows[key]["entity"]: {"label": rows[key]["label"], "name": rows[key]["name"]} for key in page}}
+        return hashlib.sha256(json.dumps([owner, keys]).encode()).hexdigest(), owner, keys, rows
 
     async def get_node_summary(self, node_uuid: str) -> Optional[dict]:
         # shortcut: return all links; revisit server paging above about 2,000 links per entity.

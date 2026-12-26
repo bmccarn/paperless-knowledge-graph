@@ -62,6 +62,36 @@ async def source_dates(store, document_ids: list[int]) -> dict[str, str]:
 MERGED_LIST_FIELDS = ("aliases", "alias_records", "identity_hints")
 
 
+# Every label except Document that ingestion gives a node with a uuid. init() constrains the uuid of each one.
+UUID_LABELS = ("Person", "Organization", "Address", "FinancialItem", "MedicalResult", "Contract", "InsurancePolicy",
+               "DateEvent", "DocumentRef", "Condition", "Location", "System", "Event", "Product")
+# Neo4j uses a uuid constraint only when the pattern names its label.
+_ENTITY = "|".join(UUID_LABELS)
+
+
+def _find_nodes(name: str, where: str) -> str:
+    """Bind `name` to the nodes that `where` selects, through the constraints. Needs `_id_params`.
+
+    No constraint covers a legacy Document with a uuid, or a label that only an undo restores.
+    When the constraints leave an id without a node, `where` therefore runs on every node.
+    """
+    return f"""WITH COLLECT {{
+                    MATCH ({name}:{_ENTITY}) WHERE {name}.uuid IN $uuids RETURN {name}
+                    UNION
+                    MATCH ({name}:Document) WHERE {name}.paperless_id IN $pids RETURN {name}
+                }} AS found
+                // Count ids, not nodes: a uuid is unique only within a label.
+                WITH found, COUNT {{ UNWIND found AS x WITH x WHERE x.uuid IN $uuids RETURN DISTINCT x.uuid }}
+                          + COUNT {{ UNWIND found AS x WITH x WHERE x.paperless_id IN $pids RETURN DISTINCT x.paperless_id }} AS matched
+                UNWIND CASE WHEN matched < size($ids) THEN COLLECT {{ MATCH ({name}) WHERE {where} RETURN {name} }}
+                            ELSE found END AS {name}"""
+
+
+def _find_entities(name: str) -> str:
+    """`_find_nodes` by uuid, for operations that never apply to a Document."""
+    return _find_nodes(name, f"{name}.uuid IN $ids") + f" WITH {name} WHERE NOT {name}:Document"
+
+
 class MergeDrift(Exception):
     """The graph changed after a merge, so an exact restore would lose data."""
 
@@ -233,7 +263,7 @@ class GraphStore:
     async def protect_review_anchor(self, node_uuid: str):
         """Partial legacy review anchors survive document orphan cleanup."""
         async with self.driver.session() as session:
-            await session.run("MATCH (n {uuid:$uuid}) SET n.review_anchor = true", uuid=node_uuid)
+            await session.run(_find_nodes("n", "n.uuid IN $ids") + " SET n.review_anchor = true", **_id_params([node_uuid], []))
 
     async def init(self):
         self.driver = AsyncGraphDatabase.driver(
@@ -244,20 +274,7 @@ class GraphStore:
         async with self.driver.session() as session:
             constraints = [
                 "CREATE CONSTRAINT IF NOT EXISTS FOR (d:Document) REQUIRE d.paperless_id IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (p:Person) REQUIRE p.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (o:Organization) REQUIRE o.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (a:Address) REQUIRE a.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (f:FinancialItem) REQUIRE f.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (m:MedicalResult) REQUIRE m.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (c:Contract) REQUIRE c.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (i:InsurancePolicy) REQUIRE i.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (e:DateEvent) REQUIRE e.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (dr:DocumentRef) REQUIRE dr.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (cond:Condition) REQUIRE cond.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (loc:Location) REQUIRE loc.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (sys:System) REQUIRE sys.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (ev:Event) REQUIRE ev.uuid IS UNIQUE",
-                "CREATE CONSTRAINT IF NOT EXISTS FOR (prod:Product) REQUIRE prod.uuid IS UNIQUE",
+                *(f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:{label}) REQUIRE n.uuid IS UNIQUE" for label in UUID_LABELS),
             ]
             for c in constraints:
                 try:
@@ -422,13 +439,12 @@ class GraphStore:
 
     async def record_entity_source(self, node_uuid: str, doc_id: int, *, identity_hint: str = ""):
         async with self.driver.session() as session:
-            result = await session.run("""
-                MATCH (n {uuid: $uuid}) WHERE NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 SET n.source_doc_ids = CASE WHEN $doc IN coalesce(n.source_doc_ids, [])
                     THEN n.source_doc_ids ELSE coalesce(n.source_doc_ids, []) + $doc END,
                     n.identity_hints = CASE WHEN $hint = '' OR $hint IN coalesce(n.identity_hints, [])
                     THEN coalesce(n.identity_hints, []) ELSE coalesce(n.identity_hints, []) + $hint END
-                RETURN n.uuid AS uuid""", uuid=node_uuid, doc=doc_id, hint=identity_hint)
+                RETURN n.uuid AS uuid""", **_id_params([node_uuid], []), doc=doc_id, hint=identity_hint)
             if await result.single() is None:
                 raise ValueError("Resolved identity disappeared before source binding")
 
@@ -443,13 +459,12 @@ class GraphStore:
             await self._preserve_alias_revocations([{**node, "properties": {**props, "alias_records": [record]}}])
         serialized = json.dumps(record, sort_keys=True)
         async with self.driver.session() as session:
-            result = await session.run("""
-                MATCH (n {uuid: $uuid}) WHERE NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 SET n.alias_records = CASE WHEN $record IN coalesce(n.alias_records, [])
                     THEN n.alias_records ELSE coalesce(n.alias_records, []) + $record END,
                     n.aliases = CASE WHEN $alias IN coalesce(n.aliases, [])
                     THEN n.aliases ELSE coalesce(n.aliases, []) + $alias END
-                RETURN n.uuid AS uuid""", uuid=node_uuid, record=serialized, alias=record["alias"])
+                RETURN n.uuid AS uuid""", **_id_params([node_uuid], []), record=serialized, alias=record["alias"])
             if await result.single() is None:
                 raise ValueError("Alias target disappeared")
 
@@ -475,10 +490,13 @@ class GraphStore:
             if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", label):
                 raise ValueError("Invalid relationship endpoint label")
         rel_type = _sanitize_rel_type(rel_type)
+        # A Document has a paperless_id and any other node a uuid. Testing both would scan the label.
+        start = "a.paperless_id = $from_pid" if from_label == "Document" else "a.uuid = $from_uuid"
+        end = "b.paperless_id = $to_pid" if to_label == "Document" else "b.uuid = $to_uuid"
         async def write(tx):
             result = await tx.run(f"""
-                MATCH (a:{from_label}) WHERE a.uuid = $from_uuid OR a.paperless_id = $from_pid
-                MATCH (b:{to_label}) WHERE b.uuid = $to_uuid OR b.paperless_id = $to_pid
+                MATCH (a:{from_label}) WHERE {start}
+                MATCH (b:{to_label}) WHERE {end}
                 MERGE (a)-[r:{rel_type}]->(b)
                 SET r._support_lock = true
                 RETURN elementId(r) AS id, properties(r) AS props
@@ -533,10 +551,9 @@ class GraphStore:
     async def get_entity_name(self, node_uuid: str) -> Optional[dict]:
         """Name an entity for a filter chip without loading its links."""
         async with self.driver.session() as session:
-            result = await session.run("""
-                MATCH (n {uuid: $uuid}) WHERE NOT n:Document
+            result = await session.run(_find_entities("n") + """
                 RETURN n.uuid AS uuid, coalesce(n.name, n.display_name) AS name, labels(n) AS labels LIMIT 1
-                """, uuid=node_uuid)
+                """, **_id_params([node_uuid], []))
             record = await result.single()
             return dict(record) if record else None
 
@@ -660,13 +677,16 @@ class GraphStore:
                    OR a.paperless_id = $pid OR b.paperless_id = $pid
                 SET r._support_lock = true
                 RETURN elementId(r) AS id, properties(r) AS props,
-                       a.uuid AS a_uuid, b.uuid AS b_uuid,
+                       a.uuid AS a_uuid, b.uuid AS b_uuid, elementId(a) AS a_id, elementId(b) AS b_id,
                        a.paperless_id = $pid OR b.paperless_id = $pid AS document_edge
                 """, pid=paperless_id)
-            affected = set()
+            # Follow-ups use the element ids, so cleanup covers every label.
+            affected, affected_ids = set(), set()
             rows = [dict(row) async for row in result]
             for row in rows:
-                affected.update(x for x in (row["a_uuid"], row["b_uuid"]) if x)
+                ends = [(row[f"{end}_uuid"], row[f"{end}_id"]) for end in ("a", "b") if row[f"{end}_uuid"]]
+                affected.update(node_uuid for node_uuid, _ in ends)
+                affected_ids.update(node_id for _, node_id in ends)
                 records = support_records(row["props"])
                 records.pop(paperless_id, None)
                 if records and not row["document_edge"]:
@@ -677,20 +697,23 @@ class GraphStore:
             # Entities this document supported without finishing an edge are cleanup candidates too.
             result = await tx.run("""MATCH (n) WHERE $pid IN coalesce(n.source_doc_ids, []) AND NOT n:Document
                              SET n.source_doc_ids = [id IN n.source_doc_ids WHERE id <> $pid]
-                             RETURN n.uuid AS uuid""", pid=paperless_id)
-            affected.update([row["uuid"] async for row in result if row["uuid"]])
+                             RETURN n.uuid AS uuid, elementId(n) AS id""", pid=paperless_id)
+            async for row in result:
+                if row["uuid"]:
+                    affected.add(row["uuid"])
+                    affected_ids.add(row["id"])
             await tx.run("MATCH (d:Document {paperless_id: $pid}) DETACH DELETE d", pid=paperless_id)
             # Promote legacy node-local negatives before UUID deletion. PG is
             # committed first; a failed graph transaction merely leaves a safe,
             # idempotent revocation. A failed PG write rolls graph cleanup back.
-            result = await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
-                                  RETURN properties(n) AS props, labels(n) AS labels""", affected=list(affected))
+            result = await tx.run("""MATCH (n) WHERE elementId(n) IN $affected_ids AND NOT n:Document
+                                  RETURN properties(n) AS props, labels(n) AS labels""", affected_ids=list(affected_ids))
             await self._preserve_alias_revocations([{"properties": row["props"], "labels": row["labels"]} async for row in result])
-            await tx.run("""MATCH (n) WHERE n.uuid IN $affected AND NOT n:Document
+            await tx.run("""MATCH (n) WHERE elementId(n) IN $affected_ids AND NOT n:Document
                              AND NOT coalesce(n.review_anchor, false)
                              AND size(coalesce(n.source_doc_ids, [])) = 0
                              AND NOT EXISTS { (n)--() }
-                             DELETE n""", affected=list(affected))
+                             DELETE n""", affected_ids=list(affected_ids))
             # A surviving entity's vector row can hold text this document wrote, so every affected
             # entity loses its row; the next document that binds the entity writes it again.
             await self._delete_entity_embeddings(list(affected))
@@ -1073,12 +1096,11 @@ class GraphStore:
             return empty if include_page else []
         label = f":{node_type}" if node_type else ""
         # Only an entity filter adds this scope, so the default query stays unchanged.
-        scope = """
-            OPTIONAL MATCH (e {uuid: $entity}) WHERE NOT e:Document
+        scope = f"""
+            {_find_entities("e")}
             WITH e, coalesce(e.source_doc_ids, []) AS entity_docs
         """ if entity else ""
-        where = """WHERE e IS NOT NULL AND (n.paperless_id IN entity_docs
-                                         OR EXISTS { (n)-[:MENTIONS]-(e) })""" if entity else ""
+        where = "WHERE (n.paperless_id IN entity_docs OR EXISTS { (n)-[:MENTIONS]-(e) })" if entity else ""
         if exclude_documents:
             # A node with a Paperless id is a document too, whatever its labels.
             clause = "NOT n:Document AND n.paperless_id IS NULL"
@@ -1099,7 +1121,7 @@ class GraphStore:
             WHERE size($terms) = 0 OR score > 0
         """
         parameters = {"terms": terms, "doc_type": doc_type or "", "limit": limit, "offset": offset,
-                      "entity": entity}
+                      **(_id_params([entity], []) if entity else {})}
         async with self.driver.session() as session:
             total = None
             facets = {}
@@ -1151,8 +1173,7 @@ class GraphStore:
     async def get_node(self, node_uuid: str) -> Optional[dict]:
         async with self.driver.session() as session:
             result = await session.run(
-                """
-                MATCH (n) WHERE n.uuid = $uuid OR n.paperless_id = $pid
+                _find_nodes("n", "n.uuid IN $ids OR n.paperless_id IN $pids") + """
                 OPTIONAL MATCH (n)-[r]-(m)
                 WITH n, r, m ORDER BY elementId(r)
                 RETURN labels(n) AS labels, properties(n) AS props,
@@ -1160,7 +1181,7 @@ class GraphStore:
                                rel_props: properties(r), neighbor_labels: labels(m),
                                neighbor_props: properties(m)}) AS relationships
                 """,
-                uuid=node_uuid, pid=_try_int(node_uuid),
+                **_id_params([node_uuid], [_try_int(node_uuid)]),
             )
             record = await result.single()
             if not record:
@@ -1383,14 +1404,13 @@ class GraphStore:
 
     async def get_links_among(self, entity_ids: list[str]) -> dict:
         async with self.driver.session() as session:
-            result = await session.run("""
+            result = await session.run(_find_entities("a") + """
                 MATCH (a)-[r]->(b)
-                WHERE a.uuid IN $ids AND b.uuid IN $ids
-                  AND NOT a:Document AND NOT b:Document
+                WHERE b.uuid IN $ids AND NOT b:Document
                   AND NOT type(r) IN $evidence_types
                 RETURN a.uuid AS source, b.uuid AS target, type(r) AS type, properties(r) AS props
                 ORDER BY elementId(r)
-            """, ids=entity_ids, evidence_types=EVIDENCE_TYPES)
+            """, **_id_params(entity_ids, []), evidence_types=EVIDENCE_TYPES)
             merged = {}
             async for row in result:
                 key = f"{row['source']}~{row['type']}~{row['target']}"
@@ -1420,11 +1440,10 @@ class GraphStore:
     async def get_link(self, source: str, rel_type: str, target: str) -> Optional[dict]:
         """The per-document records of one link, with quotes and rationale; None when no such link exists."""
         async with self.driver.session() as session:
-            result = await session.run("""
-                MATCH (a) WHERE a.uuid = $source OR 'doc-' + toString(a.paperless_id) = $source
+            result = await session.run(_find_nodes("a", "a.uuid IN $ids OR 'doc-' + toString(a.paperless_id) IN $ids") + """
                 MATCH (a)-[r]->(b) WHERE type(r) = $type AND (b.uuid = $target OR 'doc-' + toString(b.paperless_id) = $target)
                 RETURN properties(r) AS props ORDER BY elementId(r)
-            """, source=source, type=rel_type, target=target)
+            """, **_id_params([source], _document_ids([source])), type=rel_type, target=target)
             props = [row["props"] async for row in result]
         if not props:
             return None
@@ -1445,8 +1464,7 @@ class GraphStore:
         try:
             async with self.driver.session() as session:
                 result = await session.run(
-                    """
-                    MATCH (start) WHERE start.uuid = $uuid OR start.paperless_id = $pid
+                    _find_nodes("start", "start.uuid IN $ids OR start.paperless_id IN $pids") + """
                     CALL apoc.path.subgraphAll(start, {maxLevel: $depth})
                     YIELD nodes, relationships
                     RETURN [n IN nodes | {labels: labels(n), props: properties(n)}] AS nodes,
@@ -1454,7 +1472,7 @@ class GraphStore:
                             start: coalesce(startNode(r).uuid, 'doc-' + toString(startNode(r).paperless_id)),
                             end: coalesce(endNode(r).uuid, 'doc-' + toString(endNode(r).paperless_id))}] AS rels
                     """,
-                    uuid=node_uuid, pid=_try_int(node_uuid), depth=depth,
+                    **_id_params([node_uuid], [_try_int(node_uuid)]), depth=depth,
                 )
                 record = await result.single()
                 return {"nodes": record["nodes"], "relationships": record["rels"]} if record else {"nodes": [], "relationships": []}
@@ -1470,7 +1488,7 @@ class GraphStore:
         async with self.driver.session() as session:
             result = await session.run(
                 f"""
-                MATCH (start) WHERE start.uuid = $uuid OR start.paperless_id = $pid
+                {_find_nodes("start", "start.uuid IN $ids OR start.paperless_id IN $pids")}
                 MATCH path = (start)-[*0..{depth}]-(end)
                 WITH collect(DISTINCT end) AS nodes
                 UNWIND nodes AS a
@@ -1482,7 +1500,7 @@ class GraphStore:
                         start: coalesce(startNode(r).uuid, 'doc-' + toString(startNode(r).paperless_id)),
                         end: coalesce(endNode(r).uuid, 'doc-' + toString(endNode(r).paperless_id))}}] AS rels
                 """,
-                uuid=node_uuid, pid=_try_int(node_uuid),
+                **_id_params([node_uuid], [_try_int(node_uuid)]),
             )
             record = await result.single()
             if not record:
@@ -1651,13 +1669,14 @@ class GraphStore:
 
     async def get_node_fields(self, uuids: list[str], owner: Optional[str] = None) -> dict[str, dict]:
         """Derived fields by graph id (uuid or doc-N). Evidence links do not count as links."""
+        ids = list({uuid for uuid in uuids if uuid is not None})
         async with self.driver.session() as session:
             result = await session.run(f"""
-                MATCH (n) WHERE n.uuid IN $uuids OR 'doc-' + toString(n.paperless_id) IN $uuids
+                {_find_nodes("n", "n.uuid IN $ids OR 'doc-' + toString(n.paperless_id) IN $ids")}
                 RETURN coalesce(n.uuid, 'doc-' + toString(n.paperless_id)) AS uuid,
                        {_EVIDENCE_DOC_COUNT} AS evidence_doc_count,
                        {_LINK_COUNT} AS link_count
-                """, uuids=uuids, evidence=EVIDENCE_TYPES)
+                """, **_id_params(ids, _document_ids(ids)), evidence=EVIDENCE_TYPES)
             return {row["uuid"]: {"evidence_doc_count": row["evidence_doc_count"],
                                   "link_count": row["link_count"],
                                   "is_hub": row["link_count"] > HUB_LINKS,
@@ -1672,7 +1691,16 @@ class GraphStore:
         `exhausted` is false when that cap stopped the search. No node in `exclude` is on a path.
         """
         candidates, links, checked = {}, {}, 0
+        ends, end_ids = [], {a: [], b: []}
         async with self.driver.session() as session:
+            # Find both ends once, so a missing one costs one scan and not one per length.
+            async for row in await session.run(Query(_find_entities("n") + """
+                RETURN elementId(n) AS element_id, n.uuid AS id, head(labels(n)) AS label,
+                       coalesce(n.name, n.title, n.display_name, '') AS name
+                """, timeout=timeout), **_id_params(list(end_ids), [])):
+                end = row.data()
+                end_ids[end["id"]].append(end.pop("element_id"))
+                ends.append(end)
             for length in range(1, max_len + 1):
                 # Meet in the middle so a four-step search only expands two hops per end.
                 # Keep a predicate on each half to prune evidence links during traversal.
@@ -1689,8 +1717,9 @@ class GraphStore:
                 allowed = " AND ".join(f"all(r IN {leg} WHERE {step})" for leg in legs)
                 # Send support once per distinct key, including parallel edges pruned by the filter.
                 result = await session.run(Query(f"""
-                    MATCH (a {{uuid: $a}}) WHERE NOT a:Document
-                    MATCH (b {{uuid: $b}}) WHERE NOT b:Document
+                    // Neo4j can reuse the element id of a node deleted since the lookup, so check the uuid too.
+                    MATCH (a) WHERE elementId(a) IN $a_ids AND a.uuid = $a
+                    MATCH (b) WHERE elementId(b) IN $b_ids AND b.uuid = $b
                     MATCH p = {pattern}
                     WHERE {allowed}
                       AND all(x IN nodes(p) WHERE NOT x:Document AND x.uuid IS NOT NULL AND NOT x.uuid IN $exclude)
@@ -1710,7 +1739,7 @@ class GraphStore:
                         RETURN {{source: source.uuid, type: kind, target: target.uuid,
                                 props: r {{ .support_records, .source_doc, .source_doc_ids, .inferred, .implied, .weight }}}} AS link
                     }} AS edges
-                    """, timeout=timeout), a=a, b=b, evidence=EVIDENCE_TYPES,
+                    """, timeout=timeout), a=a, b=b, a_ids=end_ids[a], b_ids=end_ids[b], evidence=EVIDENCE_TYPES,
                     exclude=list(exclude), remaining=PATH_CANDIDATES - checked)
                 row = await result.single()
                 checked += len(row["paths"])
@@ -1739,11 +1768,7 @@ class GraphStore:
                               "weakest_weight": weakest, "inferred": inferred})
             found.sort(key=lambda p: (-p["weakest_weight"], p["length"], p["inferred"], p["links"]))
             found = found[:k]
-            # With no path, the response still names both ends, so the path view can show them.
-            ends = [] if found else [row.data() async for row in await session.run("""
-                MATCH (n) WHERE n.uuid IN $ids AND NOT n:Document
-                RETURN n.uuid AS id, head(labels(n)) AS label, coalesce(n.name, n.title, n.display_name, '') AS name
-                """, ids=[a, b])]
+        # With no path, the response still names both ends, so the path view can show them.
         nodes = {n["id"]: n for path in found for n in path["nodes"]} or {n["id"]: n for n in ends}
         fields = await self.get_node_fields(list(nodes), owner)
         return {
@@ -1805,6 +1830,16 @@ def _graph_node_id(props: dict) -> Optional[str]:
     if str(pid).isdigit() and int(pid) > 0:
         return f"doc-{int(pid)}"
     return None
+
+
+def _id_params(ids: list[str], pids: list[int]) -> dict:
+    """The parameters of `_find_nodes`. A hub has thousands of doc-N neighbors, so those skip the uuid seeks."""
+    return {"ids": ids, "uuids": [value for value in ids if not str(value).startswith("doc-")], "pids": pids}
+
+
+def _document_ids(ids: list[str]) -> list[int]:
+    """The N of each exact doc-N id. Neo4j cannot take an integer above 64 bits."""
+    return [pid for value in ids if value == f"doc-{(pid := _try_int(value))}" and abs(pid) < 2 ** 63]
 
 
 def _try_int(val: str) -> int:

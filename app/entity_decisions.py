@@ -142,7 +142,7 @@ def indexable(identities: list[dict], keys: list[str], decisions: list[dict]) ->
     rows = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
     return (all(type(value) is str and value for item, key in zip(identities, keys)
                 for value in (item["uuid"], item["type"], item["canonical_name"], key))
-            and all(type(row.get("left_uuid")) is str and type(row.get("right_uuid")) is str
+            and all(all(type(row.get(field)) is str for field in ("left_uuid", "right_uuid", "identity_status"))
                     and readable(_snapshot(row.get("left_identity"))) and readable(_snapshot(row.get("right_identity"))) for row in rows))
 
 

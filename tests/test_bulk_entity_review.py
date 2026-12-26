@@ -26,6 +26,13 @@ class Unhashable(str):
     __hash__ = None
 
 
+class AnyCase(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+
 async def every_pair(store, decisions):
     """Reference copy of the loop that compared every pair."""
     report = {"merged_persons": [], "merged_orgs": [], "skipped": [], "errors": [],
@@ -134,6 +141,8 @@ def malform(rng, row):
     row[f"{side}_identity"] = rng.choice([image, json.dumps(image)])
     if rng.random() < .2:
         row[f"{side}_uuid"] = Unhashable(row[f"{side}_uuid"])
+    if rng.random() < .1:
+        row["identity_status"] = rng.choice([None, AnyCase("UNRESOLVED_LEGACY"), AnyCase("active")])
 
 
 def malform_node(rng, node):
@@ -256,6 +265,14 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(pairs), calls), (2, expected))
         pairs, calls, expected = await self.compare_work([{**nodes[0], "uuid": Unhashable("p0")}, *nodes[1:]], rows)
         self.assertEqual((len(pairs), calls), (2, expected))
+
+    async def test_a_status_that_is_not_plain_text_takes_the_pair_comparison(self):
+        nodes = [plain(at) for at in range(3)]
+        for status in (AnyCase("UNRESOLVED_LEGACY"), None):
+            rows = [{**split(0, saved("Person 0"), None), "identity_status": status}]
+            with patch.object(module, "_every_pair", wraps=module._every_pair) as pairs:
+                self.assertEqual(module._review_pairs(nodes, "Person", rows), (await every_pair(Store(nodes), rows))["skipped"])
+            self.assertTrue(pairs.called)
 
     async def test_no_later_veto_is_matched_once_unresolved_vetoes_cover_every_pair(self):
         nodes = [plain(at) for at in range(12)]

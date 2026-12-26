@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 # The legal forms name_key writes in short, and the one it only strips of punctuation: a key word that may not be in the raw name.
 LEGAL_FORMS = frozenset({"inc", "corp", "ltd", "llc", "llp", "plc"})
 
-# Checking every veto first costs more than the few pairs of a small group: with 10,000 vetoes, 120 ms more at 2 nodes, under 15 ms at 64.
-INDEX_FROM_NODES = 64
+# Checking every veto first costs more than the few pairs of a small group: with 10,000 vetoes, up to 120 ms more at 2 nodes, 60 ms at 12.
+INDEX_FROM_NODES = 12
 
 
 class AutoMergeBlocked(ValueError):

@@ -352,7 +352,7 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
 
 class GroupSizeTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_small_group_compares_every_pair_and_a_larger_one_uses_the_index(self):
-        for size in (63, 64, 65):
+        for size in (11, 12, 13):
             reasons = set()
             for seed in range(3):
                 rng = random.Random(seed)
@@ -367,7 +367,7 @@ class GroupSizeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(actual, await every_pair(store, decisions))
                 reasons |= {row["reason"] for row in actual["skipped"]}
                 # The empty Organization group is always small.
-                self.assertEqual("Person" in [call.args[1] for call in pairs.call_args_list], size < 64)
+                self.assertEqual("Person" in [call.args[1] for call in pairs.call_args_list], size < 12)
             self.assertEqual(reasons, {"human no-merge decision", "human identity review required"})
 
 

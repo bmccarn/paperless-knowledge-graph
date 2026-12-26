@@ -104,7 +104,8 @@ class SubgraphResultTests(unittest.IsolatedAsyncioTestCase):
                   'relationships': [{'type': 'RELATED_TO', 'props': {'inferred': v}} for v in values]}
         store = GraphStore()
         store.driver = FakeDriver(record)
-        self.assertEqual(repr(await store.get_subgraph(['a'], depth=3)), repr(record))
+        expected = repr(record)  # a copy: the result may share the record's lists
+        self.assertEqual(repr(await store.get_subgraph(['a'], depth=3)), expected)
 
 
 @unittest.skipUnless(TEST_URI, 'Set NEO4J_TEST_URI to a disposable localhost Bolt URI')
@@ -118,18 +119,20 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
         await self.run_query("MATCH (n:AskExpansion) DETACH DELETE n")
         self.addAsyncCleanup(self.run_query, "MATCH (n:AskExpansion) DETACH DELETE n")
         # `twin` has 300 identical parallel links in front of others; `hub` alone exceeds both caps.
-        # `dense` fills the link cap with two nodes; `star` fills the node cap with 60 links.
+        # Each `dense` seed fills the link cap with two nodes; each `star` seed fills the node cap with 60 links.
         await self.run_query('''
-            CREATE (dense:AskExpansion {uuid: 'ax-dense'}), (other:AskExpansion {uuid: 'ax-other'}),
-                   (star:AskExpansion {uuid: 'ax-star'}), (hub:AskExpansion {uuid: 'ax-hub'}), (twin:AskExpansion {uuid: 'ax-twin'}),
+            CREATE (hub:AskExpansion {uuid: 'ax-hub'}), (twin:AskExpansion {uuid: 'ax-twin'}),
                    (pair:AskExpansion {uuid: 'ax-pair'}), (:AskExpansion {uuid: 'ax-alone'}),
                    (loop:AskExpansion {uuid: 'ax-loop'}), (loop)-[:RELATED_TO]->(loop)
-            FOREACH (i IN range(1, 120) | CREATE (dense)-[:RELATED_TO {weight: i}]->(other))
-            FOREACH (i IN range(1, 60) | CREATE (star)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-s' + i}))
             FOREACH (i IN range(1, 20) | CREATE (twin)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-t' + i}))
             FOREACH (i IN range(1, 300) | CREATE (twin)-[:RELATED_TO {weight: 1}]->(pair))
             FOREACH (i IN range(1, 90) | CREATE (hub)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-h' + i})
-                                                -[:MENTIONS]->(:AskExpansion {paperless_id: 990000000 + i}))''')
+                                                -[:MENTIONS]->(:AskExpansion {paperless_id: 990000000 + i}))
+            WITH 1 AS one UNWIND ['', '-2'] AS copy
+            CREATE (dense:AskExpansion {uuid: 'ax-dense' + copy}), (other:AskExpansion {uuid: 'ax-other' + copy}),
+                   (star:AskExpansion {uuid: 'ax-star' + copy})
+            FOREACH (i IN range(1, 120) | CREATE (dense)-[:RELATED_TO {weight: i}]->(other))
+            FOREACH (i IN range(1, 60) | CREATE (star)-[:RELATED_TO {weight: i}]->(:AskExpansion {uuid: 'ax-s' + i + copy}))''')
 
     async def run_query(self, query, **parameters):
         async with self.store.driver.session() as session:
@@ -138,7 +141,8 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
     async def test_capped_expansion_equals_the_start_of_a_full_one(self):
         cases = [(['ax-hub'], 3), (['ax-twin'], 3), (['ax-twin', 'ax-hub'], 3), (['ax-pair', 'ax-twin'], 2),
                  (['ax-t1', 'ax-t2', 'ax-h1', 'ax-h2'], 3), (['ax-h1', 'ax-h1', 'ax-unknown', 'ax-alone'], 1),
-                 (['ax-loop', 'ax-hub'], 1), (['ax-dense', 'ax-star'], 3), (['ax-star', 'ax-hub'], 3)]
+                 (['ax-loop', 'ax-hub'], 1), (['ax-dense', 'ax-dense-2'], 3),
+                 (['ax-star', 'ax-star-2'], 3)]
         for uuids, depth in cases:
             with self.subTest(uuids=uuids, depth=depth):
                 full = (await self.run_query(FULL_EXPANSION, uuids=uuids, depth=depth))[0]
@@ -146,10 +150,19 @@ class Neo4jSubgraphExpansionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.dumps(await self.store.get_subgraph(uuids, depth), sort_keys=True),
                                  json.dumps(expected, sort_keys=True))
 
+    async def test_one_full_cap_does_not_stop_the_other_list(self):
+        # Both seeds of a pair have the same shape, so the counts hold whichever one Neo4j expands first.
+        for uuids, nodes, links in ((['ax-dense'], 2, 100), (['ax-star'], 50, 60),
+                                    (['ax-dense', 'ax-dense-2'], 4, 100), (['ax-star', 'ax-star-2'], 50, 100)):
+            with self.subTest(uuids=uuids):
+                graph = await self.store.get_subgraph(uuids, 3)
+                self.assertEqual((len(graph['nodes']), len(graph['relationships'])), (nodes, links))
+
     async def test_seeds_without_links_use_the_fallback_result(self):
         fallback = {'nodes': [{'props': {'uuid': 'fallback'}}], 'relationships': [{'type': 'FALLBACK'}]}
+        expected = repr(fallback)
         with patch.object(self.store, '_get_subgraph_no_apoc', AsyncMock(return_value=fallback)) as query:
-            self.assertEqual(await self.store.get_subgraph(['ax-alone'], 3), fallback)
+            self.assertEqual(repr(await self.store.get_subgraph(['ax-alone'], 3)), expected)
         query.assert_awaited_once_with(['ax-alone'], 3)
 
     async def test_seeds_without_links_return_an_empty_graph(self):

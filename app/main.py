@@ -1915,3 +1915,5 @@ async def stream_logs():
                 _log_listeners.remove(listener)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+# trial

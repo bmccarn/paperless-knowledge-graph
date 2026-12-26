@@ -27,3 +27,5 @@ export async function rejectionDetail(res: Response) {
   }
   return "";
 }
+
+// trial

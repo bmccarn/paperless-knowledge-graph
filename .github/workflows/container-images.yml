@@ -1,6 +1,7 @@
 name: Container Images
 
 on:
+  pull_request:
   push:
     branches:
       - main
@@ -22,18 +23,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build and push ${{ matrix.image }}
+    name: Build and push
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: backend
-            context: .
-            suffix: ""
-          - image: frontend
-            context: ./frontend
-            suffix: -frontend
     permissions:
       contents: read
       packages: write
@@ -51,14 +42,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.image }}
+      - name: Build backend
         uses: docker/build-push-action@v7.4.0
         with:
-          context: ${{ matrix.context }}
+          context: .
           platforms: linux/amd64
           push: false
           tags: |
-            ghcr.io/${{ github.repository }}${{ matrix.suffix }}:${{ github.sha }}
-            ghcr.io/${{ github.repository }}${{ matrix.suffix }}:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ghcr.io/${{ github.repository }}:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ./frontend
+          platforms: linux/amd64
+          push: false
+          tags: |
+            ghcr.io/${{ github.repository }}-frontend:${{ github.sha }}
+            ghcr.io/${{ github.repository }}-frontend:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend

@@ -63,6 +63,11 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
                                    [(len(contents) - i, content) for i, content in enumerate(contents)])
             counts = await conn.fetch("SELECT content, cardinality(show_trgm(content)) AS n FROM document_embeddings ORDER BY document_id DESC LIMIT 3")
             self.assertEqual([row["n"] for row in counts], [29, 30, 31])
+            # The same boundary for a question with 27 trigrams: 270 match, 271 do not.
+            for doc_id, size in ((270, 242), (271, 243)):
+                content = letters + " " + "".join(chr(0x4E00 + i) for i in range(size))
+                await conn.execute("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", doc_id, content)
+                self.assertEqual(await conn.fetchval("SELECT cardinality(show_trgm($1))", content), doc_id)
             for query in ("zq", "ZQ", letters, "façade 保険", "ünïcödé istanbul", "x" * 200, "ǆ", "", "??", "%", " ".join(contents)):
                 await conn.execute("SET pg_trgm.similarity_threshold = 0.1")
                 expected = await conn.fetch("""SELECT document_id, similarity(content, $1) AS rank_score FROM document_embeddings

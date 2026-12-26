@@ -162,6 +162,11 @@ def malform_node(rng, node):
 class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
     archives, malformed_archives = 1500, 2000
 
+    def setUp(self):
+        small = patch.object(module, "INDEX_FROM_NODES", 0)  # these archives are small, and must reach the index
+        small.start()
+        self.addCleanup(small.stop)
+
     async def test_random_archives_report_the_same_pairs_in_the_same_order(self):
         seen = collections.Counter()
         for seed in range(self.archives):
@@ -343,6 +348,27 @@ class BulkReviewTests(unittest.IsolatedAsyncioTestCase):
              patch.object(module, "name_key", wraps=name_key) as key:
             report, _ = await grouped(Store(nodes))
         self.assertEqual((report["skipped"], identity.call_count, key.call_count), ([], 100, 100))
+
+
+class GroupSizeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_small_group_compares_every_pair_and_a_larger_one_uses_the_index(self):
+        for size in (63, 64, 65):
+            reasons = set()
+            for seed in range(3):
+                rng = random.Random(seed)
+                nodes = [{**plain(at), "name": rng.choice(["Jane Doe", "Doe, Jane", f"Person {at}"]), "source_doc_ids": [at % 3],
+                          "aliases": rng.sample(["Shared Alias", "Jane Roe"], rng.randint(0, 2))} for at in range(size)]
+                rows = [split(0, saved("Shared Alias", [1]), saved("Jane Roe", [2])),
+                        split(1, entity_identity(rng.choice(nodes)), entity_identity(rng.choice(nodes))),
+                        {**split(2, entity_identity(rng.choice(nodes)), None), "identity_status": "unresolved_legacy"}]
+                store = Store(nodes, rows)
+                with patch.object(module, "_every_pair", wraps=module._every_pair) as pairs:
+                    actual, decisions = await grouped(store)
+                self.assertEqual(actual, await every_pair(store, decisions))
+                reasons |= {row["reason"] for row in actual["skipped"]}
+                # The empty Organization group is always small.
+                self.assertEqual("Person" in [call.args[1] for call in pairs.call_args_list], size < 64)
+            self.assertEqual(reasons, {"human no-merge decision", "human identity review required"})
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Real storage contracts against explicitly selected disposable local services."""
+import asyncio
 import json
 import os
 import unittest
@@ -63,9 +64,9 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
                                    [(len(contents) - i, content) for i, content in enumerate(contents)])
             counts = await conn.fetch("SELECT content, cardinality(show_trgm(content)) AS n FROM document_embeddings ORDER BY document_id DESC LIMIT 3")
             self.assertEqual([row["n"] for row in counts], [29, 30, 31])
-            # The same boundary for a question with 27 trigrams: 270 match, 271 do not.
-            for doc_id, size in ((270, 242), (271, 243)):
-                content = letters + " " + "".join(chr(0x4E00 + i) for i in range(size))
+            # The same boundary for a question with 27 trigrams: 270 match, 271 do not. Each step spells 27 more distinct trigrams.
+            words = " ".join([letters] + ["".join(letters[(step + step * i) % 26] for i in range(26)) for step in (3, 5, 7, 9, 11, 15, 17, 19, 21)])
+            for doc_id, content in ((270, words), (271, words + "0")):
                 await conn.execute("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", doc_id, content)
                 self.assertEqual(await conn.fetchval("SELECT cardinality(show_trgm($1))", content), doc_id)
             for query in ("zq", "ZQ", letters, "façade 保険", "ünïcödé istanbul", "x" * 200, "ǆ", "", "??", "%", " ".join(contents)):
@@ -98,6 +99,52 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["document_id"] for row in rows], [999])
         self.assertEqual(read, [1])
         self.assertEqual(settings, ["off", "on"])  # the exact-text query keeps the planner's own choice
+
+    async def test_ties_at_the_keyword_limit_keep_the_lowest_documents(self):
+        # Five chunks share one similarity. Two of them also hold the exact text, so they are listed first and only once.
+        contents = {7: "due premium gg", 3: "premium due hh", 9: "due premium kk", 5: "due premium xx", 8: "premium due zz"}
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", [*contents.items(), (50, "unrelated text")])
+            self.assertEqual(await conn.fetchval("SELECT count(DISTINCT similarity(content, 'premium due')) FROM document_embeddings WHERE document_id < 50"), 1)
+        async def found():
+            rows = await self.store.keyword_search("premium due", 3, strict=True)
+            return {r["document_id"] for r in rows if r["rank_score"] == 1.0}, [r["document_id"] for r in rows if r["rank_score"] < 1.0]
+        # The limit keeps documents 3, 5 and 7 of the tie; document 3 is already an exact match.
+        self.assertEqual(await found(), ({3, 8}, [5, 7]))
+        for changed in (50, 5, 3):
+            await self.store.pool.execute("UPDATE document_embeddings SET title = 'changed' WHERE document_id = $1", changed)
+            with self.subTest(changed=changed):
+                self.assertEqual(await found(), ({3, 8}, [5, 7]))
+
+    async def test_keyword_search_without_its_index_returns_the_same_rows(self):
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(i, "premium due " + " ".join(f"{i}w{n}" for n in range(i))) for i in range(60)])
+        expected = await self.store.keyword_search("premium due", 40, strict=True)
+        self.assertGreater(len(expected), 10)
+        await self.store.pool.execute("DROP INDEX idx_content_trgm_count")
+        self.assertEqual(await self.store.keyword_search("premium due", 40, strict=True), expected)
+
+    async def test_cancelled_keyword_search_leaves_no_setting_or_transaction(self):
+        async def keep(conn): pass  # the pool normally resets settings on release, which would hide a leak
+        pool = await asyncpg.create_pool(local_url("STORAGE_TEST_DSN"), min_size=1, max_size=1, reset=keep,
+                                         server_settings={"search_path": "storage_test,public"})
+        await self.store.pool.close()
+        self.store.pool = pool
+        state = "SELECT pg_backend_pid() AS pid, current_setting('enable_seqscan') AS seqscan, now() = statement_timestamp() AS idle"
+        before = await pool.fetchrow(state)
+        started, fetch = asyncio.Event(), asyncpg.Connection.fetch
+        async def slow(conn, query, *args, **kwargs):
+            self.assertEqual(await conn.fetchval("SHOW enable_seqscan"), "off")
+            started.set()
+            return await fetch(conn, "SELECT pg_sleep(30)")
+        with patch.object(asyncpg.Connection, "fetch", slow):
+            search = asyncio.create_task(self.store.keyword_search("premium due", strict=True))
+            await asyncio.wait_for(started.wait(), 5)
+            search.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await search
+        self.assertEqual(await pool.fetchrow(state), before)  # same connection, default setting, no open transaction
 
     async def test_historical_index_query_uses_raw_completed_unflagged_sources(self):
         from app.history_coverage import subject_terms, choose_documents

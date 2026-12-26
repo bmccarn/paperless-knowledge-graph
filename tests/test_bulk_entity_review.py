@@ -356,11 +356,11 @@ class GroupSizeTests(unittest.IsolatedAsyncioTestCase):
             reasons = set()
             for seed in range(3):
                 rng = random.Random(seed)
-                nodes = [{**plain(at), "name": rng.choice(["Jane Doe", "Doe, Jane", f"Person {at}"]), "source_doc_ids": [at % 3],
+                nodes = [{**plain(at), "name": f"Person {at}" if at < 3 else rng.choice(["Jane Doe", "Doe, Jane"]), "source_doc_ids": [at % 3],
                           "aliases": rng.sample(["Shared Alias", "Jane Roe"], rng.randint(0, 2))} for at in range(size)]
                 rows = [split(0, saved("Shared Alias", [1]), saved("Jane Roe", [2])),
-                        split(1, entity_identity(rng.choice(nodes)), entity_identity(rng.choice(nodes))),
-                        {**split(2, entity_identity(rng.choice(nodes)), None), "identity_status": "unresolved_legacy"}]
+                        split(1, entity_identity(nodes[0]), entity_identity(nodes[1])),
+                        {**split(2, saved("Person 2"), None), "identity_status": "unresolved_legacy"}]
                 store = Store(nodes, rows)
                 with patch.object(module, "_every_pair", wraps=module._every_pair) as pairs:
                     actual, decisions = await grouped(store)

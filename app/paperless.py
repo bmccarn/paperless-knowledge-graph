@@ -236,8 +236,10 @@ class PaperlessClient:
                 indexable.append(doc)
         return indexable, held
 
+    # shortcut: a server slower than 120 ms per document sends no byte of a 250-document page within the 30 s read
+    # timeout, so the listing fails; use smaller pages if one appears.
     async def get_all_documents(
-        self, modified_after: datetime | None = None, page_size: int = 50,
+        self, modified_after: datetime | None = None, page_size: int = 250,
         cancel_event: asyncio.Event | None = None,
     ) -> list[dict]:
         """Fetch all documents, paginating automatically."""

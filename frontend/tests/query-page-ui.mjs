@@ -422,7 +422,10 @@ test("a rejected Send keeps its draft and an accepted Send clears only that draf
   assert.equal(await composer.inputValue(), question, "A rejected Send keeps the text");
   await page.getByRole("list", { name: "Saved conversations" }).getByRole("listitem").first().waitFor();
   reject = false;
+  await page.getByRole("group", { name: "Query mode" }).getByRole("button", { name: "Deep", exact: true }).click();
+  const retried = page.waitForRequest("**/api/query/stream");
   await page.getByRole("button", { name: "Retry", exact: true }).last().click();
+  assert.equal((await retried).postDataJSON().mode, "deep", "Retry uses the mode chosen after the failure");
   await page.getByText("Synthetic accepted answer").waitFor();
   await ready();
   assert.equal(await composer.inputValue(), "", "An accepted Retry of the draft clears it");

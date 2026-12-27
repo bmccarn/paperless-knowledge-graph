@@ -289,6 +289,28 @@ class PipelineContractTests(unittest.IsolatedAsyncioTestCase):
                 await pipeline._process_extraction(106, "106", doc_type, dict(metadata))
                 self.assertIn(relation, [call[4] for call in self.graph.calls])
 
+    async def test_property_address_is_stored_only_from_text(self):
+        address = "12 Wharf Rd, Calder Bay 01234"
+        cases = [  # model value, stored full_address (None: no Address node), logs a warning
+            *((text, text, False) for text in (address, "  12  Wharf Rd,\n Calder Bay 01234 ", "5 Rue de l\u2019E\u0301glise, Zürich")),
+            *((value, None, True) for value in (
+                [address], [address, address], ["N/A"], [None], [0], [[]], [{}], 0, False,
+                [address, None], [None, address], [address, ""], [address, "9 Pier St, Calder Bay 01234"], ["12 Wharf Rd", "Unit 4"],
+                ["N/A", address], [[address]], [["12 Wharf Rd", "Unit 4"], "Calder Bay 01234"], [address, 5],
+                {"street": "12 Wharf Rd", "city": "Calder Bay"}, {"street": address, "unit": None}, [{"street": address}],
+                True, [True], 1200, -1234, 12.5)),
+            *((value, None, False) for value in (None, "", "  ", "N/A", "Unknown", [], {})),
+        ]
+        for value, expected, warned in cases:
+            with self.subTest(value=value), patch.object(self.graph, "create_node", AsyncMock(return_value="a")) as create_node, \
+                    patch.object(pipeline.logger, "warning") as warning:
+                await pipeline._process_extraction(109, "109", "property_home", {"property_address": value})
+                stored = [call.args[1]["full_address"] for call in create_node.await_args_list]
+                self.assertEqual(stored, [] if expected is None else [expected])
+                self.assertEqual(warning.call_count, int(warned))
+                for text in ("Wharf", "1234", "1200"):  # the log names the document, not its text
+                    self.assertNotIn(text, str(warning.call_args))
+
     async def test_medical_test_invalid_confidence_uses_default(self):
         for value in (None, "high", float("nan"), False, [0.9], {"value": 0.9}):
             with self.subTest(confidence=value):

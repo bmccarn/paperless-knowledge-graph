@@ -123,16 +123,13 @@ class Neo4jOverviewTests(unittest.IsolatedAsyncioTestCase):
         self.store.driver = AsyncGraphDatabase.driver(TEST_URI, auth=None)
         async with self.store.driver.session() as session:
             await (await session.run('''
-                UNWIND range(0, 6249) AS i
-                CREATE (:Organization {uuid: $prefix + right('00000' + toString(i), 5),
-                        name: $name, source_doc_ids: [i + 1]})
-            ''', prefix=PREFIX, name='Synthetic entity ' + 'x' * 80)).consume()
-            await (await session.run('''
                 UNWIND range(0, 3124) AS i
-                MATCH (a {uuid: $prefix + right('00000' + toString(2*i), 5)}),
-                      (b {uuid: $prefix + right('00000' + toString(2*i+1), 5)})
-                CREATE (a)-[:EMPLOYED_BY {source_doc: i + 1}]->(b)
-            ''', prefix=PREFIX)).consume()
+                CREATE (:Organization {uuid: $prefix + right('00000' + toString(2*i), 5),
+                        name: $name, source_doc_ids: [2*i + 1]})
+                       -[:EMPLOYED_BY {source_doc: i + 1}]->
+                       (:Organization {uuid: $prefix + right('00000' + toString(2*i+1), 5),
+                        name: $name, source_doc_ids: [2*i + 2]})
+            ''', prefix=PREFIX, name='Synthetic entity ' + 'x' * 80)).consume()
             await (await session.run('''
                 MATCH (a {uuid: $prefix + '00000'}), (b {uuid: $prefix + '00001'}),
                       (c {uuid: $prefix + '00002'})

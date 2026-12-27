@@ -3,12 +3,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { playwrightImage } from "./visual-policy.mjs";
 
-test("the existing runner owns both servers and always reaches the final visual stage", () => {
+test("the existing runner owns both servers and always reaches the visual projects", () => {
   const runner = readFileSync(new URL("./run-browser-checks.mjs", import.meta.url), "utf8");
   assert.equal(runner.match(/const fixture = start\(/g).length, 1);
   assert.equal(runner.match(/const ui = start\(/g).length, 1);
-  assert.ok(runner.indexOf('"tests/visual.config.mjs"') > runner.indexOf('"entity-review-ui"'));
-  assert.ok(runner.indexOf("assert.equal(failed") > runner.indexOf("await visual.done"));
+  assert.match(runner, /const all = \[\.\.\.suites, \.\.\.visuals\];/);
+  assert.match(runner, /const selected = names\.length \? names\.filter\(name => name !== realApiSuite\) : all;/);
+  assert.ok(runner.indexOf("assert.equal(failed") > runner.indexOf("await check.done !== 0) { console.error(`${suite} failed`)"));
+  const config = readFileSync(new URL("./visual.config.mjs", import.meta.url), "utf8");
+  for (const [, project] of config.matchAll(/name: "([a-z-]+)"/g)) assert.ok(runner.includes(`"${project}"`), project);
 });
 
 test("CI uploads the comparison on failure and isolates the manual baseline update", () => {

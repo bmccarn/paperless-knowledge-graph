@@ -79,7 +79,8 @@ approved CI-generated images in the repository. Comparison uses zero differing p
 and zero per-pixel threshold. Missing baselines fail without writing files.
 
 To update baselines, dispatch **Container Images** on the ticket branch with
-`update_visual_baselines` selected. Download the `visual-baselines` artifact,
+`update_visual_baselines` selected. This run captures screenshots only: it skips the
+backend job and the behavior suites, which the pull request run covers. Download the `visual-baselines` artifact,
 review the `browser-comparison` artifact, and copy approved images into
 `frontend/tests/baselines/`. Commit the images in the ticket PR. Run ordinary CI
 again after the commit. The manual update never publishes application images.

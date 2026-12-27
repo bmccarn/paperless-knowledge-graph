@@ -2,6 +2,7 @@ import logging
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from itertools import accumulate
 
 from app.async_ownership import owned_call
 import json
@@ -169,6 +170,7 @@ def _find_table_regions(content: str) -> list:
     A table region spans from the header row through all contiguous data rows.
     The header_text includes the header row + separator row for prepending."""
     lines = content.split('\n')
+    offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
     regions = []
     i = 0
     while i < len(lines):
@@ -178,7 +180,7 @@ def _find_table_regions(content: str) -> list:
             if i > 0 and lines[i - 1].strip().startswith('|'):
                 header = lines[i - 1].rstrip() + '\n' + lines[i].rstrip() + '\n'
                 # Table starts at the header row
-                table_start = sum(len(lines[j]) + 1 for j in range(i - 1))
+                table_start = offsets[i - 1]
                 # Scan forward to find end of table
                 j = i + 1
                 while j < len(lines):
@@ -193,7 +195,7 @@ def _find_table_regions(content: str) -> list:
                             continue
                         break
                     break  # Non-table, non-empty line
-                table_end = sum(len(lines[k]) + 1 for k in range(j))
+                table_end = offsets[j]
                 regions.append((table_start, table_end, header))
                 i = j
                 continue

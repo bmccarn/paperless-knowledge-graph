@@ -51,7 +51,7 @@ async function cleanup() {
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
   void cleanup().finally(() => process.exit(1));
 });
-// The real-API Ask check needs PostgreSQL on localhost, which the backend CI job has; it runs only that check.
+// The real-API Ask check needs PostgreSQL on localhost, which the real-API CI job has; it runs only that check.
 const realApiOnly = process.argv.includes("--real-api-only");
 /** Starts the standalone frontend against a backend and waits for that backend's identity through the proxy. */
 async function frontendFor(backend, fixture) {

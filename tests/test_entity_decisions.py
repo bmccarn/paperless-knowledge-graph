@@ -697,6 +697,32 @@ class GraphEntityMergeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Second", props["aliases"])
         self.assertIsNone(await self.store.get_node(self.remove))
 
+    async def test_unlisted_label_merges_undoes_and_revokes_after_drift(self):
+        """Undo restores the journaled labels, so the later writes must find a node that ingestion cannot create."""
+        from app.entity_policy import alias_is_quarantined
+        async with self.driver.session() as session:
+            await session.run("MATCH (n) WHERE n.uuid IN $ids REMOVE n:Person SET n:Asset, n.entity_type = 'Asset'",
+                              ids=[self.keep, self.remove])
+        before = await self.snapshot()
+        resolver = resolver_module.EntityResolver()
+        with patch.object(resolver_module, "graph_store", self.store), patch.object(resolver_module, "embeddings_store", self.journal):
+            for drifted in (False, True):
+                if drifted:
+                    self.journal.rows.clear()  # the first undo records a veto against this pair
+                merge_id = (await resolver.merge_entities(self.keep, self.remove, review_method="entity_review_api"))["merge_id"]
+                if drifted:
+                    await self.store.record_entity_source(self.keep, 33)
+                result = await resolver.unmerge_entities(merge_id, review_method="entity_review_api")
+                if drifted:
+                    self.assertEqual((result["status"], self.journal.journal[merge_id]["status"]), ("conflict", "conflict"))
+                    props = (await self.store.get_node(self.keep))["properties"]
+                    self.assertTrue(alias_is_quarantined(props, "John Smyth", "Asset"))
+                    self.assertIsNone(await self.store.get_node(self.remove))
+                else:
+                    self.assertEqual(result["status"], "reverted")
+                    self.assertEqual(await self.snapshot(), before)
+                    self.assertEqual((await self.store.get_entity_name(self.remove))["labels"], ["Asset"])
+
     async def test_same_name_drift_fallback_does_not_quarantine_the_surviving_name(self):
         from app.entity_policy import alias_is_quarantined
         async with self.driver.session() as session:

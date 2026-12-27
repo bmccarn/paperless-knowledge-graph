@@ -1,6 +1,7 @@
 """Conservative human no-merge policy independent of graph UUID generations."""
 import json
 import re
+from collections import defaultdict
 
 NO_MERGE_DECISIONS = frozenset({"split", "never_merge"})
 
@@ -122,6 +123,79 @@ def merge_is_prohibited(left: dict, right: dict, decisions: list[dict]) -> bool:
             if _matches(first, row.get("left_uuid"), a, b) and _matches(second, row.get("right_uuid"), b, a):
                 return True
     return False
+
+
+def _is_unresolved(row):
+    return row.get("identity_status") == "unresolved_legacy" and not (
+        _snapshot(row.get("left_identity")) and _snapshot(row.get("right_identity")))
+
+
+def indexable(identities: list[dict], keys: list[str], decisions: list[dict]) -> bool:
+    """Whether every value prohibited_partners reads is a plain built-in, as entity_identity writes and the stores return it."""
+    def listed(values, kind):
+        return values is None or type(values) is list and all(type(value) is kind for value in values)
+
+    def readable(item):  # early rows have no canonical name
+        return type(item) is dict and (not item or type(item.get("type")) is str
+            and type(item.get("canonical_name")) in (str, type(None))
+            and listed(item.get("names"), str) and listed(item.get("source_doc_ids"), int))
+    rows = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
+    return (all(type(value) is str and value for item, key in zip(identities, keys)
+                for value in (item["uuid"], item["type"], item["canonical_name"], key))
+            and all(all(type(row.get(field)) is str for field in ("left_uuid", "right_uuid", "identity_status"))
+                    and readable(_snapshot(row.get("left_identity"))) and readable(_snapshot(row.get("right_identity"))) for row in rows))
+
+
+def prohibited_partners(identities: list[dict], keys: list[str], decisions: list[dict]):
+    """Yield, for each identity in order, the indexes `merge_is_prohibited` rejects it with (it may include its own).
+
+    Every veto condition reads one identity and one row, so each side of a row is matched once, not once per pair.
+    `keys` are the name keys. The caller checks `indexable` first.
+    """
+    from app.entity_policy import name_key
+    index = defaultdict(set)
+    for at, item in enumerate(identities):
+        kind = item["type"]
+        for key in (("uuid", item["uuid"]), ("key", kind, keys[at]),
+                    *(("name", kind, name) for name in item["names"]), *(("doc", doc) for doc in item["source_doc_ids"])):
+            index[key].add(at)
+
+    def found(*keys):
+        return frozenset().union(*(index[key] for key in keys if key in index))
+
+    def documents(snapshot):
+        return found(*(("doc", doc) for doc in snapshot.get("source_doc_ids") or []))
+
+    def matching(node_uuid, snapshot, other):
+        """`_matches` for every identity at once. Change both together."""
+        kind, canonical, names = snapshot.get("type"), snapshot.get("canonical_name"), snapshot.get("names") or []
+        named = found(*(("name", kind, name) for name in names), *([("key", kind, name_key(canonical, kind))] if canonical else []))
+        if set(names) & set(other.get("names") or []):
+            named -= documents(other) - documents(snapshot)
+        return named | found(("uuid", node_uuid))
+
+    # shortcut: distinct vetoes that each match most nodes cost nodes^2 x vetoes (1,024 of each: 5 s); use bit sets if that happens
+    unresolved, partners, equal = set(), defaultdict(set), {}
+    vetoes = [row for row in decisions if row.get("decision") in NO_MERGE_DECISIONS]
+    for row in sorted(vetoes, key=_is_unresolved, reverse=True):
+        if len(unresolved) >= len(identities) - 1:
+            break  # every pair is prohibited already
+        a, b = _snapshot(row.get("left_identity")), _snapshot(row.get("right_identity"))
+        left, right = matching(row.get("left_uuid"), a, b), matching(row.get("right_uuid"), b, a)
+        if len(left) == len(right) == len(identities):
+            unresolved = left  # this veto alone prohibits every pair
+            break
+        if _is_unresolved(row):
+            unresolved |= (left if a else set()) | (right if b else set())
+        if left and right:
+            left, right = equal.setdefault(left, left), equal.setdefault(right, right)
+            for at in left:
+                partners[at].add(right)
+            for at in right:
+                partners[at].add(left)
+    everyone = range(len(identities))
+    for at in everyone:
+        yield everyone if at in unresolved else unresolved.union(*partners.get(at, ()))
 
 
 def carried_vetoes(keep: dict, remove: dict, decisions: list[dict], *others: dict) -> list[dict]:

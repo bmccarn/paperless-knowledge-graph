@@ -35,6 +35,12 @@ try {
   assert.notEqual(positions[0], positions[1], 'Two documents in one month sit side by side');
   const before = await page.evaluate(() => history.length);
   const axis = timeline.getByRole('img', { name: 'Drag across the axis to set the document date range' });
+  // The chart draws at a default width until the ResizeObserver applies the chart width.
+  const chartSettled = () => page.waitForFunction(() => {
+    const axis = document.querySelector('[data-timeline-desktop] svg[role="img"]');
+    return axis && Math.abs(axis.viewBox.baseVal.width - axis.getBoundingClientRect().width) < 1;
+  });
+  await chartSettled();
   const box = await axis.boundingBox();
   await page.mouse.move(box.x + box.width * .40, box.y + 30);
   await page.mouse.down();
@@ -42,6 +48,7 @@ try {
   await page.mouse.up();
   await page.waitForURL(url => url.searchParams.has('from') && url.searchParams.has('to'));
   const range = new URL(page.url()).searchParams;
+  assert.deepEqual([range.get('from'), range.get('to')], ['2025-04', '2026-10'], 'The drag selects the months under the pointer');
   assert.equal(await page.evaluate(() => history.length), before, 'Dragging replaces history');
   await page.keyboard.press('1');
   await page.getByText(/1 of 3 links matches,/).waitFor();
@@ -65,6 +72,7 @@ try {
   await page.goto(`${base}/graph?focus=nb-rowan&view=timeline`);
   await page.getByRole('region', { name: 'Timeline of Rowan Vale', exact: true }).waitFor();
   const olderMark = page.locator('[data-document-ids="9030"]');
+  await chartSettled();
   const olderBox = await olderMark.boundingBox();
   await olderMark.click({ position: { x: olderBox.width / 2 + 2, y: olderBox.height / 2 } });
   const olderChip = page.getByRole('region', { name: /^Evidence ·/ }).locator('a[data-document-id="9030"][data-marked]');
@@ -104,6 +112,7 @@ try {
   await page.goto(`${base}/graph?focus=nb-timeline&view=timeline`);
   await timeline.waitFor();
   const upperMark = timeline.locator(`[data-timeline-link="${party.key}"] [data-document-ids="${party.records[0].doc_id}"]`);
+  await chartSettled();
   const upperBox = await upperMark.boundingBox();
   await upperMark.click({ position: { x: upperBox.width / 2, y: upperBox.height / 2 + 2 } });
   await page.waitForURL(url => url.searchParams.get('sel') === party.key);
@@ -153,10 +162,18 @@ try {
   }
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const summary = Promise.withResolvers();
+    if (width === 390) await page.route('**/api/graph/node/nb-unnamed?summary=1', async route => { await summary.promise; await route.continue(); });
     await page.goto(`${base}/graph?focus=nb-unnamed${width === 390 ? '&tab=graph' : ''}`);
     // On phone the Graph tab holds the view selector, and the Evidence tab lists the documents.
-    if (width === 390) await page.getByRole('button', { name: 'View: Focus', exact: true }).click();
-    else await page.getByRole('heading', { name: 'Evidence · 2 documents', exact: true }).waitFor();
+    if (width === 390) {
+      await page.getByRole('button', { name: 'View: Focus', exact: true }).click();
+      // The sheet opens before the summary arrives and must update. The open sheet hides the tabs from the accessibility tree.
+      await page.getByRole('dialog', { name: 'View', exact: true }).waitFor();
+      summary.resolve();
+      await page.getByRole('tab', { name: 'Evidence 2', exact: true, includeHidden: true }).waitFor();
+      await page.unroute('**/api/graph/node/nb-unnamed?summary=1');
+    } else await page.getByRole('heading', { name: 'Evidence · 2 documents', exact: true }).waitFor();
     const choice = (width === 390 ? page.getByRole('dialog', { name: 'View', exact: true }) : page.getByRole('toolbar', { name: 'View', exact: true })).getByRole('button', { name: width === 390 ? /^Timeline/ : 'Timeline', exact: width !== 390 });
     assert.equal(await choice.getAttribute('aria-disabled'), null, 'An unnamed focus enables Timeline');
     await choice.click();

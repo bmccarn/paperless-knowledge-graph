@@ -1,5 +1,6 @@
 """Real production search failures cannot become completed empty discovery."""
 import unittest
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, patch
 from tests.runtime import configure_test_environment
 configure_test_environment()
@@ -27,7 +28,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_keyword_results_survive_second_query_failure(self):
         store = EmbeddingsStore()
-        conn = type('Connection', (), {'execute': AsyncMock(), 'fetch': AsyncMock(
+        conn = type('Connection', (), {'execute': AsyncMock(), 'transaction': lambda self: nullcontext(), 'fetch': AsyncMock(
             side_effect=[[{'document_id': 42}], OSError('second query failed')])})()
         class Pool:
             def acquire(self): return self
@@ -72,7 +73,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 key = 'entity_uuid' if entity else 'document_id'
                 left = [{key: str(i) if entity else i, 'chunk_index': 0} for i in range(1, 16)]
                 right = [{key: str(i) if entity else i, 'chunk_index': 0} for i in range(16, 31)]
-                conn = type('Connection', (), {'execute': AsyncMock(), 'fetch': AsyncMock(side_effect=[left, right])})()
+                conn = type('Connection', (), {'execute': AsyncMock(), 'transaction': lambda self: nullcontext(), 'fetch': AsyncMock(side_effect=[left, right])})()
                 class Pool:
                     def acquire(self): return self
                     async def __aenter__(self): return conn

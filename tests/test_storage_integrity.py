@@ -1,8 +1,11 @@
 """Real storage contracts against explicitly selected disposable local services."""
+import asyncio
+import json
 import os
 import unittest
+from contextlib import nullcontext
 from urllib.parse import urlparse
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import asyncpg
 from neo4j import AsyncGraphDatabase
@@ -51,6 +54,100 @@ class PostgresIntegrityTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(term=term, key=key):
                     matches = await search(term, strict=True)
                     self.assertEqual([int(row[key]) for row in matches if row['rank_score'] == 1.0], [expected])
+
+    async def test_keyword_search_returns_what_the_trigram_operator_matches(self):
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        # "zq" has 3 distinct trigrams, so the first three rows sit just inside, at and just outside a similarity of 0.1.
+        contents = [f"zq {letters[:25]}", f"zq {letters}", f"zq {letters}0", f"zq {letters[:25]}", "zq", "zq " + "z" * 5000,
+                    "Façade ÜNÏCÖDÉ 保険 İstanbul ǅ", "façade", "x" * 300, "保険", "?!", "", "zq " + " ".join(f"{i}w{i}" for i in range(500))]
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(len(contents) - i, content) for i, content in enumerate(contents)])
+            counts = await conn.fetch("SELECT content, cardinality(show_trgm(content)) AS n FROM document_embeddings ORDER BY document_id DESC LIMIT 3")
+            self.assertEqual([row["n"] for row in counts], [29, 30, 31])
+            # The same boundary for a question with 27 trigrams: 270 match, 271 do not. Each step spells 27 more distinct trigrams.
+            words = " ".join([letters] + ["".join(letters[(step + step * i) % 26] for i in range(26)) for step in (3, 5, 7, 9, 11, 15, 17, 19, 21)])
+            for doc_id, content in ((270, words), (271, words + "0")):
+                await conn.execute("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", doc_id, content)
+                self.assertEqual(await conn.fetchval("SELECT cardinality(show_trgm($1))", content), doc_id)
+            for query in ("zq", "ZQ", letters, "façade 保険", "ünïcödé istanbul", "x" * 200, "ǆ", "", "??", "%", " ".join(contents)):
+                await conn.execute("SET pg_trgm.similarity_threshold = 0.1")
+                expected = await conn.fetch("""SELECT document_id, similarity(content, $1) AS rank_score FROM document_embeddings
+                    WHERE content % $1 ORDER BY rank_score DESC, document_id, chunk_index""", query)
+                with self.subTest(query=query[:40]), patch("app.embeddings._literal_substring", return_value="matches nothing"):
+                    rows = await self.store.keyword_search(query, 100, strict=True)
+                    self.assertEqual([(r["document_id"], r["rank_score"]) for r in rows], [tuple(r) for r in expected])
+        with patch("app.embeddings._literal_substring", return_value="matches nothing"):
+            self.assertEqual([r["document_id"] for r in await self.store.keyword_search("zq", 100, strict=True)], [9, 8, 10, 13, 12])  # ties by document; 11 is out
+
+    async def test_keyword_search_reads_only_chunks_that_can_match(self):
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(i, "premium " + " ".join(f"{i}w{n}" for n in range(200))) for i in range(1, 201)] + [(999, "premium due")])
+        fetch, read, settings = asyncpg.Connection.fetch, [], []
+        async def recorded(conn, query, *args, **kwargs):
+            settings.append(await conn.fetchval("SHOW enable_seqscan"))
+            if "similarity(" in query:
+                nodes = [json.loads(await conn.fetchval("EXPLAIN (ANALYZE, FORMAT JSON) " + query, *args))[0]["Plan"]]
+                while nodes:
+                    node = nodes.pop()
+                    nodes += node.get("Plans", [])
+                    if node.get("Relation Name"):
+                        read.append(node["Actual Rows"] + node.get("Rows Removed by Index Recheck", 0) + node.get("Rows Removed by Filter", 0))
+            return await fetch(conn, query, *args, **kwargs)
+        with patch.object(asyncpg.Connection, "fetch", recorded):
+            rows = await self.store.keyword_search("premium due", strict=True)
+        self.assertEqual([row["document_id"] for row in rows], [999])
+        self.assertEqual(read, [1])
+        self.assertEqual(settings, ["off", "on"])  # the exact-text query keeps the planner's own choice
+
+    async def test_ties_at_the_keyword_limit_keep_the_lowest_documents(self):
+        # Five chunks share one similarity. Two of them also hold the exact text, so they are listed first and only once.
+        contents = {7: "due premium gg", 3: "premium due hh", 9: "due premium kk", 5: "due premium xx", 8: "premium due zz"}
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)", [*contents.items(), (50, "unrelated text")])
+            self.assertEqual(await conn.fetchval("SELECT count(DISTINCT similarity(content, 'premium due')) FROM document_embeddings WHERE document_id < 50"), 1)
+        async def found():
+            rows = await self.store.keyword_search("premium due", 3, strict=True)
+            return {r["document_id"] for r in rows if r["rank_score"] == 1.0}, [r["document_id"] for r in rows if r["rank_score"] < 1.0]
+        # The limit keeps documents 3, 5 and 7 of the tie; document 3 is already an exact match.
+        self.assertEqual(await found(), ({3, 8}, [5, 7]))
+        for changed in (50, 5, 3):
+            await self.store.pool.execute("UPDATE document_embeddings SET title = 'changed' WHERE document_id = $1", changed)
+            with self.subTest(changed=changed):
+                self.assertEqual(await found(), ({3, 8}, [5, 7]))
+
+    async def test_keyword_search_without_its_index_returns_the_same_rows(self):
+        async with self.store.pool.acquire() as conn:
+            await conn.executemany("INSERT INTO document_embeddings (document_id, content) VALUES ($1, $2)",
+                                   [(i, "premium due " + " ".join(f"{i}w{n}" for n in range(i))) for i in range(1, 60)])
+        # No chunk holds the words in this order, so only trigram similarity can find one.
+        expected = await self.store.keyword_search("due premium", 40, strict=True)
+        self.assertGreater(len(expected), 10)
+        self.assertLess(max(row["rank_score"] for row in expected), 1.0)
+        await self.store.pool.execute("DROP INDEX idx_content_trgm_count")
+        self.assertEqual(await self.store.keyword_search("due premium", 40, strict=True), expected)
+
+    async def test_cancelled_keyword_search_leaves_no_setting_or_transaction(self):
+        # A pool rolls back and resets a connection on release, which would hide a leak, so this one never goes back.
+        conn = await asyncpg.connect(local_url("STORAGE_TEST_DSN"), server_settings={"search_path": "storage_test,public"})
+        self.addAsyncCleanup(conn.close)
+        class Pool:
+            def acquire(self): return nullcontext(conn)
+        started, fetch = asyncio.Event(), asyncpg.Connection.fetch
+        async def slow(conn, query, *args, **kwargs):
+            self.assertTrue(conn.is_in_transaction())
+            self.assertEqual(await conn.fetchval("SHOW enable_seqscan"), "off")
+            started.set()
+            return await fetch(conn, "SELECT pg_sleep(30)")
+        with patch.object(self.store, "pool", Pool()), patch.object(asyncpg.Connection, "fetch", slow):
+            search = asyncio.create_task(self.store.keyword_search("premium due", strict=True))
+            await asyncio.wait_for(started.wait(), 5)
+            search.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await search
+        self.assertFalse(conn.is_in_transaction())
+        self.assertEqual(await conn.fetchval("SHOW enable_seqscan"), "on")
 
     async def test_historical_index_query_uses_raw_completed_unflagged_sources(self):
         from app.history_coverage import subject_terms, choose_documents

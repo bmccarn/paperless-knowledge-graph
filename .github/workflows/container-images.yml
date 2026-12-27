@@ -99,6 +99,14 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Report npm advisories including development dependencies
+        timeout-minutes: 2
+        continue-on-error: true
+        working-directory: frontend
+        run: |
+          npm audit --package-lock-only --include=dev --audit-level=none --fetch-timeout=30000 ||
+            echo "::warning::npm could not complete the full dependency audit."
+
       - name: Build the frontend for the real-API browser check
         working-directory: frontend
         env:
@@ -148,7 +156,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      # The npm cache is keyed on the lockfile, so npm need not check the registry again.
+      # npm prefers cached packages and fetches missing ones from the registry.
       - name: Install locked frontend dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 

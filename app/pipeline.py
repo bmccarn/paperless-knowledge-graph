@@ -582,7 +582,8 @@ async def _resolve_entity(name: str, entity_type: str, doc_id: int, *, allowed_t
         return ""
     # Source-less compatibility callers retain their explicit type and get only
     # conservative canonical/reviewed matching, with no type model or cache.
-    uuid = await entity_resolver.resolve(name, entity_type, doc_id, description="")
+    # With bindings, _store_entity_embeddings writes this entity's row.
+    uuid = await entity_resolver.resolve(name, entity_type, doc_id, description="", embed=bindings is None)
     resolved = ResolvedEntity(uuid, entity_type, name)
     if bindings is not None:
         key = f"legacy:{entity_type}:{name.casefold()}"

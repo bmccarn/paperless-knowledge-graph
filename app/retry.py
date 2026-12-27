@@ -101,7 +101,8 @@ def _is_transient(exc: Exception) -> bool:
     )):
         return True
     exc_str = str(exc).lower()
-    if any(kw in exc_str for kw in ("connection", "timeout", "unavailable", "reset", "refused")):
+    # The database rolls back the transaction it picks as a deadlock victim.
+    if any(kw in exc_str for kw in ("connection", "timeout", "unavailable", "reset", "refused", "deadlock")):
         return True
     return False
 

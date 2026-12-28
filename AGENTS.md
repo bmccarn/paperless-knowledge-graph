@@ -21,3 +21,7 @@ Use one root `CONTEXT.md` and `docs/adr/` for accepted decisions. Read `docs/age
 ## Validation and audit
 
 Read `docs/agents/validation.md` before running checks or evaluating performance. Keep audit findings grounded in the checked-out revision, with file/line evidence and a way to verify each proposed fix. Separate reproduced defects from architecture candidates and unmeasured optimization hypotheses.
+
+## Deployment
+
+The Paperless KG workspace rules in the workspace’s `AGENTS.md` document the deployment procedure under “Deploy path”.
